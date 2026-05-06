@@ -1,0 +1,41 @@
+# Python
+__pycache__/
+*.pyc
+.ipynb_checkpoints/
+
+# Environment
+.env
+.venv/
+venv/
+.envrc
+.history
+
+# Raw and processed data
+data/raw/
+data/interim/
+data/processed/
+data/external/
+*.nc
+*.h5
+*.hdf5
+*.zarr
+*.parquet
+*.feather
+*.pkl
+
+# Model artifacts
+models/
+checkpoints/
+*.joblib
+*.pt
+*.pth
+*.onnx
+*.bin
+
+# Outputs
+outputs/
+logs/
+submissions/*.zip
+
+# OS
+.DS_Store

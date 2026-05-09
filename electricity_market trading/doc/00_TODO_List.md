@@ -1,7 +1,21 @@
+
+# 记录
+
+# Ying 
+TCN
+
+# Jingting
+Transformer 及其变体
+
+
+
+
+
 # Wanjin
 - [x] git仓库搭建
 - [x] ml，dl 和 prescriptive analysis 技术文档初步整理
 - [ ]  项目涉及的算法的技术细节（用以准备面试）
+- [ ] 数据管线搭好
 - [ ] 回测
  
 

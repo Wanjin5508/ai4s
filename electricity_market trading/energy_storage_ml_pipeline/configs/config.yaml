@@ -1,0 +1,93 @@
+project:
+  name: energy_storage_revenue_optimization
+  random_seed: 42
+
+paths:
+  train_features_path: data/raw/train_features.csv
+  train_labels_path: data/raw/train_labels.csv
+  test_features_path: data/raw/test_features.csv
+  weather_dir: data/external/weather_nc
+  processed_dir: data/processed
+  output_dir: outputs
+  model_dir: outputs/models
+  prediction_dir: outputs/predictions
+  report_dir: outputs/reports
+  backtest_dir: outputs/backtests
+
+data:
+  # 真实竞赛数据接入时，优先检查这些字段名。
+  datetime_col: timestamp
+  merge_on: timestamp
+  target_col: price
+  drop_duplicate_timestamps: true
+  fill_method: ffill
+  generate_demo_data_if_missing: true
+
+features:
+  time_features: true
+  lag_features: true
+  rolling_features: true
+  lag_windows: [1, 2, 4, 24]
+  rolling_windows: [4, 24, 96]
+
+split:
+  method: time
+  validation_ratio: 0.2
+
+models:
+  - name: baseline_mean
+    class_key: baseline_mean
+    enabled: true
+    params: {}
+
+  - name: random_forest
+    class_key: random_forest
+    enabled: true
+    params:
+      n_estimators: 50
+      max_depth: 12
+      min_samples_leaf: 3
+      n_jobs: -1
+      random_state: 42
+
+  - name: gradient_boosting
+    class_key: gradient_boosting
+    enabled: true
+    params:
+      n_estimators: 80
+      learning_rate: 0.05
+      max_depth: 3
+      random_state: 42
+
+training:
+  sort_by_datetime: true
+  save_models: true
+
+evaluation:
+  metrics: [rmse, mae, mape]
+  select_by: rmse
+  lower_is_better: true
+
+backtest:
+  enabled: true
+  strategy: daily_spread
+  datetime_col: timestamp
+  price_col: price
+  prediction_col: y_pred
+  timestep_hours: 0.25
+
+  battery:
+    capacity_mwh: 10.0
+    max_power_mw: 5.0
+    min_soc_mwh: 0.0
+    max_soc_mwh: 10.0
+    initial_soc_mwh: 5.0
+    charge_efficiency: 0.95
+    discharge_efficiency: 0.95
+
+  strategy_params:
+    # 每天选预测价格最低的若干时间点充电，最高的若干时间点放电。
+    # 对于 15 分钟粒度，4 个 interval = 1 小时。
+    charge_intervals_per_day: 4
+    discharge_intervals_per_day: 4
+    min_spread: 0.0

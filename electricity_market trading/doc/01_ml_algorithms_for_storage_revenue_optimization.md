@@ -55,7 +55,7 @@
 
 ### 3.1 技术原理
 
-LightGBM、XGBoost 和 CatBoost 都属于 **Gradient Boosting Decision Tree, GBDT** 系列。它们通过串行训练多棵决策树，每一棵新树都尝试修正前面模型的残差，从而逐步提升预测能力。
+LightGBM、XGBoost 和 CatBoost 都属于 **Gradient Boosting Decision Tree, GBDT** 系列。它们通过串行训练多棵决策树，*每一棵新树都尝试修正前面模型的残差*，从而逐步提升预测能力。
 
 核心思想可以概括为：
 

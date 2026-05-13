@@ -2,21 +2,17 @@
 特征工程模块。
 
 职责：
-- 构造时间特征，例如小时、星期、月份以及周期编码；
-- 构造目标价格的滞后特征；
-- 构造滚动统计特征；
-- 输出训练/验证可直接使用的特征矩阵。
+- 构造竞赛安全特征；
+- 只使用测试集也会提供的预测边界条件列；
+- 构造时间周期特征、电力系统供需特征、日内上下文特征、价格画像特征；
+- 显式返回模型特征列，避免把训练集中的“实际值”列误加入模型；
+- 生成训练/验证/测试所需的模型矩阵。
 
 与其他模块的联动：
-- DataCleaner 输出清洗后的时间序列表；
-- FeatureEngineer.fit_transform() 在训练阶段生成建模表；
-- TimeSeriesSplitter 根据本模块输出进行训练/验证切分；
-- Trainer 使用 feature_cols 和 target_col 训练模型。
-
-重要说明：
-- 滞后和滚动特征会引入 NaN，因此本模块会在最后 dropna；
-- 在真实竞赛测试集上，如果目标价格不可见，应避免使用未来真实 target 构造特征；
-- 对于线上预测，应扩展成严格的 transform 接口，并通过历史价格缓存生成 lag 特征。
+- DataPipeline 先调用 build_basic_features()；
+- Splitter 完整日期切分之后，再调用 fit_price_profile() 和 apply_price_profile()；
+- Trainer 使用 prepare_matrix() 输出的 X_train/y_train；
+- 测试集推理复用全量训练集得到的 profile 和 fill_values。
 """
 
 from __future__ import annotations
@@ -28,61 +24,349 @@ import pandas as pd
 class FeatureEngineer:
     def __init__(self, config):
         self.config = config
-        self.feature_cols_: list[str] = []
 
-    def fit_transform(self, df: pd.DataFrame) -> tuple[pd.DataFrame, list[str]]:
+    # =========================
+    # 主特征构造入口
+    # =========================
+    def build_basic_features(self, df: pd.DataFrame) -> pd.DataFrame:
         output = df.copy()
+        output = self.add_time_features(output)
+        output = self.add_power_system_features(output)
+        output = self.add_intraday_context_features(output)
+        output = self.add_intraday_rank_features(output)
+        output = self.add_interaction_features(output)
+        return output
+
+    # =========================
+    # 时间特征
+    # =========================
+    def add_time_features(self, df: pd.DataFrame) -> pd.DataFrame:
+        df = df.copy()
         datetime_col = self.config.data.datetime_col
-        target_col = self.config.data.target_col
 
-        if self.config.features.time_features:
-            output = self._add_time_features(output, datetime_col)
+        df[datetime_col] = pd.to_datetime(df[datetime_col])
 
-        if self.config.features.lag_features:
-            output = self._add_lag_features(output, target_col)
+        df["hour"] = df[datetime_col].dt.hour
+        df["minute"] = df[datetime_col].dt.minute
+        df["dayofweek"] = df[datetime_col].dt.dayofweek
+        df["month"] = df[datetime_col].dt.month
+        df["day"] = df[datetime_col].dt.day
+        df["is_weekend"] = (df["dayofweek"] >= 5).astype(int)
 
-        if self.config.features.rolling_features:
-            output = self._add_rolling_features(output, target_col)
+        # 15 分钟分辨率下，一天 96 个点。
+        df["slot"] = df["hour"] * 4 + df["minute"] // 15
 
-        protected_cols = {datetime_col, target_col}
-        feature_cols = [
-            col
-            for col in output.columns
-            if col not in protected_cols and pd.api.types.is_numeric_dtype(output[col])
+        df["slot_sin"] = np.sin(2 * np.pi * df["slot"] / 96)
+        df["slot_cos"] = np.cos(2 * np.pi * df["slot"] / 96)
+        df["dow_sin"] = np.sin(2 * np.pi * df["dayofweek"] / 7)
+        df["dow_cos"] = np.cos(2 * np.pi * df["dayofweek"] / 7)
+        df["month_sin"] = np.sin(2 * np.pi * df["month"] / 12)
+        df["month_cos"] = np.cos(2 * np.pi * df["month"] / 12)
+
+        # 简单峰段标记，后续可根据赛题业务规则进一步细化。
+        df["is_morning_peak"] = df["hour"].between(7, 10).astype(int)
+        df["is_evening_peak"] = df["hour"].between(17, 21).astype(int)
+        df["is_peak_hour"] = ((df["is_morning_peak"] == 1) | (df["is_evening_peak"] == 1)).astype(int)
+
+        return df
+
+    # =========================
+    # 电力系统供需结构特征
+    # =========================
+    def add_power_system_features(self, df: pd.DataFrame) -> pd.DataFrame:
+        df = df.copy()
+        eps = 1e-6
+
+        load = df["系统负荷预测值"]
+        wind_solar = df["风光总加预测值"]
+        tie = df["联络线预测值"]
+        wind = df["风电预测值"]
+        pv = df["光伏预测值"]
+        hydro = df["水电预测值"]
+        non_market = df["非市场化机组预测值"]
+
+        df["net_load_pred"] = load - wind_solar
+        df["supply_pred"] = wind + pv + hydro + non_market + tie
+        df["supply_demand_gap"] = load - df["supply_pred"]
+
+        df["renewable_ratio"] = wind_solar / (np.abs(load) + eps)
+        df["wind_ratio_in_renewable"] = wind / (np.abs(wind_solar) + eps)
+        df["pv_ratio_in_renewable"] = pv / (np.abs(wind_solar) + eps)
+
+        df["tie_load_ratio"] = tie / (np.abs(load) + eps)
+        df["hydro_load_ratio"] = hydro / (np.abs(load) + eps)
+        df["non_market_load_ratio"] = non_market / (np.abs(load) + eps)
+
+        df["wind_pv_consistency_gap"] = wind_solar - wind - pv
+
+        return df
+
+    # =========================
+    # 日内上下文特征
+    # =========================
+    def add_intraday_context_features(self, df: pd.DataFrame) -> pd.DataFrame:
+        df = df.copy()
+        datetime_col = self.config.data.datetime_col
+        df["date_tmp"] = pd.to_datetime(df[datetime_col]).dt.date
+
+        context_cols = [
+            "系统负荷预测值",
+            "风光总加预测值",
+            "风电预测值",
+            "光伏预测值",
+            "net_load_pred",
+            "supply_demand_gap",
         ]
 
-        output = output.dropna(subset=feature_cols + [target_col]).reset_index(drop=True)
-        self.feature_cols_ = feature_cols
-        return output, feature_cols
+        for col in context_cols:
+            daily_mean = df.groupby("date_tmp")[col].transform("mean")
+            daily_std = df.groupby("date_tmp")[col].transform("std").replace(0, np.nan)
+            daily_min = df.groupby("date_tmp")[col].transform("min")
+            daily_max = df.groupby("date_tmp")[col].transform("max")
 
-    def _add_time_features(self, df: pd.DataFrame, datetime_col: str) -> pd.DataFrame:
-        output = df.copy()
-        dt = output[datetime_col]
+            df[f"{col}_daily_mean"] = daily_mean
+            df[f"{col}_daily_z"] = (df[col] - daily_mean) / (daily_std + 1e-6)
+            df[f"{col}_daily_range_pos"] = (df[col] - daily_min) / (daily_max - daily_min + 1e-6)
 
-        output["hour"] = dt.dt.hour
-        output["dayofweek"] = dt.dt.dayofweek
-        output["month"] = dt.dt.month
-        output["is_weekend"] = (dt.dt.dayofweek >= 5).astype(int)
+            df[f"{col}_diff1"] = df.groupby("date_tmp")[col].diff(1).fillna(0)
+            df[f"{col}_diff4"] = df.groupby("date_tmp")[col].diff(4).fillna(0)
+            df[f"{col}_diff8"] = df.groupby("date_tmp")[col].diff(8).fillna(0)
+            df[f"{col}_diff16"] = df.groupby("date_tmp")[col].diff(16).fillna(0)
 
-        output["hour_sin"] = np.sin(2 * np.pi * output["hour"] / 24)
-        output["hour_cos"] = np.cos(2 * np.pi * output["hour"] / 24)
-        output["dow_sin"] = np.sin(2 * np.pi * output["dayofweek"] / 7)
-        output["dow_cos"] = np.cos(2 * np.pi * output["dayofweek"] / 7)
+        df = df.drop(columns=["date_tmp"])
+        return df
 
-        return output
+    # =========================
+    # 日内 rank / top-bottom 特征
+    # =========================
+    def add_intraday_rank_features(self, df: pd.DataFrame) -> pd.DataFrame:
+        df = df.copy()
+        datetime_col = self.config.data.datetime_col
+        df["date_tmp"] = pd.to_datetime(df[datetime_col]).dt.date
 
-    def _add_lag_features(self, df: pd.DataFrame, target_col: str) -> pd.DataFrame:
-        output = df.copy()
-        for window in self.config.features.lag_windows:
-            output[f"{target_col}_lag_{window}"] = output[target_col].shift(window)
-        return output
+        rank_cols = [
+            "系统负荷预测值",
+            "风光总加预测值",
+            "net_load_pred",
+            "supply_demand_gap",
+            "renewable_ratio",
+        ]
 
-    def _add_rolling_features(self, df: pd.DataFrame, target_col: str) -> pd.DataFrame:
-        output = df.copy()
-        for window in self.config.features.rolling_windows:
-            shifted = output[target_col].shift(1)
-            output[f"{target_col}_roll_mean_{window}"] = shifted.rolling(window).mean()
-            output[f"{target_col}_roll_std_{window}"] = shifted.rolling(window).std()
-            output[f"{target_col}_roll_min_{window}"] = shifted.rolling(window).min()
-            output[f"{target_col}_roll_max_{window}"] = shifted.rolling(window).max()
-        return output
+        for col in rank_cols:
+            df[f"{col}_daily_rank_pct"] = df.groupby("date_tmp")[col].rank(pct=True)
+
+            daily_rank_desc = df.groupby("date_tmp")[col].rank(method="first", ascending=False)
+            daily_rank_asc = df.groupby("date_tmp")[col].rank(method="first", ascending=True)
+
+            df[f"{col}_is_daily_top8"] = (daily_rank_desc <= 8).astype(int)
+            df[f"{col}_is_daily_bottom8"] = (daily_rank_asc <= 8).astype(int)
+
+        df = df.drop(columns=["date_tmp"])
+        return df
+
+    # =========================
+    # 交互特征
+    # =========================
+    def add_interaction_features(self, df: pd.DataFrame) -> pd.DataFrame:
+        df = df.copy()
+
+        df["net_load_x_slot_sin"] = df["net_load_pred"] * df["slot_sin"]
+        df["net_load_x_slot_cos"] = df["net_load_pred"] * df["slot_cos"]
+        df["renewable_ratio_x_slot_sin"] = df["renewable_ratio"] * df["slot_sin"]
+        df["renewable_ratio_x_slot_cos"] = df["renewable_ratio"] * df["slot_cos"]
+        df["supply_gap_x_is_peak_hour"] = df["supply_demand_gap"] * df["is_peak_hour"]
+
+        return df
+
+    # =========================
+    # 历史价格画像
+    # =========================
+    def fit_price_profile(self, df: pd.DataFrame) -> dict:
+        target_col = self.config.data.target_col
+
+        return {
+            "global_median": float(df[target_col].median()),
+            "slot_median": df.groupby("slot")[target_col].median().to_dict(),
+            "dow_slot_median": df.groupby(["dayofweek", "slot"])[target_col].median().to_dict(),
+            "month_slot_median": df.groupby(["month", "slot"])[target_col].median().to_dict(),
+        }
+
+    def apply_price_profile(self, df: pd.DataFrame, profile: dict) -> pd.DataFrame:
+        df = df.copy()
+        global_median = profile["global_median"]
+
+        df["price_profile_slot"] = df["slot"].map(profile["slot_median"]).fillna(global_median)
+
+        df["price_profile_dow_slot"] = [
+            profile["dow_slot_median"].get((dow, slot), global_median)
+            for dow, slot in zip(df["dayofweek"], df["slot"])
+        ]
+
+        df["price_profile_month_slot"] = [
+            profile["month_slot_median"].get((month, slot), global_median)
+            for month, slot in zip(df["month"], df["slot"])
+        ]
+
+        df["price_profile_blend"] = (
+            0.40 * df["price_profile_slot"]
+            + 0.35 * df["price_profile_dow_slot"]
+            + 0.25 * df["price_profile_month_slot"]
+        )
+
+        df["price_profile_slot_minus_global"] = df["price_profile_slot"] - global_median
+        df["price_profile_dow_slot_minus_slot"] = (
+            df["price_profile_dow_slot"] - df["price_profile_slot"]
+        )
+        df["price_profile_month_slot_minus_slot"] = (
+            df["price_profile_month_slot"] - df["price_profile_slot"]
+        )
+
+        # slot 历史价格画像在一天 96 个点中的相对排序。
+        slot_profile = pd.Series(profile["slot_median"])
+        slot_rank = slot_profile.rank(pct=True).to_dict()
+        df["price_profile_rank_by_slot"] = df["slot"].map(slot_rank).fillna(0.5)
+
+        return df
+
+    # =========================
+    # 显式特征列
+    # =========================
+    def get_model_features(self) -> list[str]:
+        raw_feature_cols = list(self.config.competition_features.raw_feature_cols)
+
+        time_features = [
+            "hour",
+            "minute",
+            "dayofweek",
+            "month",
+            "day",
+            "is_weekend",
+            "slot",
+            "slot_sin",
+            "slot_cos",
+            "dow_sin",
+            "dow_cos",
+            "month_sin",
+            "month_cos",
+            "is_morning_peak",
+            "is_evening_peak",
+            "is_peak_hour",
+        ]
+
+        system_features = [
+            "net_load_pred",
+            "supply_pred",
+            "supply_demand_gap",
+            "renewable_ratio",
+            "wind_ratio_in_renewable",
+            "pv_ratio_in_renewable",
+            "tie_load_ratio",
+            "hydro_load_ratio",
+            "non_market_load_ratio",
+            "wind_pv_consistency_gap",
+        ]
+
+        context_base_cols = [
+            "系统负荷预测值",
+            "风光总加预测值",
+            "风电预测值",
+            "光伏预测值",
+            "net_load_pred",
+            "supply_demand_gap",
+        ]
+
+        context_features = []
+        for col in context_base_cols:
+            context_features.extend(
+                [
+                    f"{col}_daily_mean",
+                    f"{col}_daily_z",
+                    f"{col}_daily_range_pos",
+                    f"{col}_diff1",
+                    f"{col}_diff4",
+                    f"{col}_diff8",
+                    f"{col}_diff16",
+                ]
+            )
+
+        rank_features = []
+        for col in [
+            "系统负荷预测值",
+            "风光总加预测值",
+            "net_load_pred",
+            "supply_demand_gap",
+            "renewable_ratio",
+        ]:
+            rank_features.extend(
+                [
+                    f"{col}_daily_rank_pct",
+                    f"{col}_is_daily_top8",
+                    f"{col}_is_daily_bottom8",
+                ]
+            )
+
+        interaction_features = [
+            "net_load_x_slot_sin",
+            "net_load_x_slot_cos",
+            "renewable_ratio_x_slot_sin",
+            "renewable_ratio_x_slot_cos",
+            "supply_gap_x_is_peak_hour",
+        ]
+
+        profile_features = [
+            "price_profile_slot",
+            "price_profile_dow_slot",
+            "price_profile_month_slot",
+            "price_profile_blend",
+            "price_profile_slot_minus_global",
+            "price_profile_dow_slot_minus_slot",
+            "price_profile_month_slot_minus_slot",
+            "price_profile_rank_by_slot",
+        ]
+
+        features = (
+            raw_feature_cols
+            + time_features
+            + system_features
+            + context_features
+            + rank_features
+            + interaction_features
+            + profile_features
+        )
+
+        forbidden_keywords = list(
+            getattr(self.config.competition_features, "forbidden_keywords", ["实际值"])
+        )
+
+        bad_features = [
+            col
+            for col in features
+            if any(keyword in col for keyword in forbidden_keywords)
+        ]
+
+        if bad_features:
+            raise ValueError(f"模型特征中不允许包含这些列: {bad_features}")
+
+        return features
+
+    # =========================
+    # 模型矩阵准备
+    # =========================
+    def prepare_matrix(
+        self,
+        df: pd.DataFrame,
+        features: list[str],
+        fill_values: pd.Series | None = None,
+    ) -> tuple[pd.DataFrame, pd.Series]:
+        missing = [col for col in features if col not in df.columns]
+        if missing:
+            raise KeyError(f"当前数据缺少以下模型特征列: {missing}")
+
+        X = df[features].replace([np.inf, -np.inf], np.nan)
+
+        if fill_values is None:
+            fill_values = X.median(numeric_only=True).fillna(0)
+
+        X = X.fillna(fill_values)
+
+        return X, fill_values

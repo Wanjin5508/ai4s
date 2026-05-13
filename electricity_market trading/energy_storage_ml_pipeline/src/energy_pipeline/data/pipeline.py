@@ -3,21 +3,39 @@
 
 职责：
 - 串联 DataLoader、DataCleaner、FeatureEngineer 和 TimeSeriesSplitter；
-- 对外暴露 build() 方法，隐藏内部处理细节；
-- 为训练模块提供标准化 DatasetBundle。
+- 构建训练/验证 DatasetBundle；
+- 构建全量训练集和测试集推理所需的数据；
+- 保证价格画像不泄漏验证集标签；
+- 保证验证集和测试集复用训练集 fill_values。
 
 与其他模块的联动：
-- run_pipeline.py 调用 DataPipeline.build()；
-- Trainer、Evaluator、Backtester 均基于 DatasetBundle 或其派生结果运行；
-- 如果新增天气数据、节假日数据或外部市场数据，推荐在 DataLoader/FeatureEngineer 中扩展，然后继续由本模块统一编排。
+- run_pipeline.py 调用 build_validation_dataset() 进行验证训练；
+- run_pipeline.py 调用 build_full_train_and_test() 进行全量重训和测试集推理；
+- Trainer、Evaluator 和 Backtester 均依赖本模块输出。
 """
 
 from __future__ import annotations
 
-from .loader import DataLoader
+from dataclasses import dataclass
+
+import pandas as pd
+
 from .cleaner import DataCleaner
 from .feature_engineering import FeatureEngineer
+from .loader import DataLoader
 from .splitter import DatasetBundle, TimeSeriesSplitter
+
+
+@dataclass
+class FullTrainTestBundle:
+    train_frame: pd.DataFrame
+    test_frame: pd.DataFrame
+    X_train: pd.DataFrame
+    y_train: pd.Series
+    X_test: pd.DataFrame
+    feature_cols: list[str]
+    fill_values: pd.Series
+    price_profile: dict
 
 
 class DataPipeline:
@@ -28,8 +46,94 @@ class DataPipeline:
         self.feature_engineer = FeatureEngineer(config)
         self.splitter = TimeSeriesSplitter(config)
 
-    def build(self) -> DatasetBundle:
-        raw = self.loader.load_training_data()
-        cleaned = self.cleaner.clean(raw)
-        featured, feature_cols = self.feature_engineer.fit_transform(cleaned)
-        return self.splitter.split(featured, feature_cols)
+    def build_validation_dataset(self) -> DatasetBundle:
+        raw_train = self.loader.load_training_data()
+        clean_train = self.cleaner.clean(raw_train, require_target=True)
+
+        base_train = self.feature_engineer.build_basic_features(clean_train)
+
+        train_part, valid_part = self.splitter.split_frames_by_complete_days(base_train)
+
+        # ! 关键：验证阶段只能使用 train_part 拟合价格画像，不能使用 valid_part 的真实 A。
+        profile_for_valid = self.feature_engineer.fit_price_profile(train_part)
+        train_part = self.feature_engineer.apply_price_profile(train_part, profile_for_valid)
+        valid_part = self.feature_engineer.apply_price_profile(valid_part, profile_for_valid)
+
+        feature_cols = self.feature_engineer.get_model_features()
+
+        X_train, fill_values = self.feature_engineer.prepare_matrix(
+            train_part,
+            feature_cols,
+            fill_values=None,
+        )
+
+        X_valid, _ = self.feature_engineer.prepare_matrix(
+            valid_part,
+            feature_cols,
+            fill_values=fill_values,
+        )
+
+        target_col = self.config.data.target_col
+        datetime_col = self.config.data.datetime_col
+
+        y_train = train_part[target_col]
+        y_valid = valid_part[target_col]
+
+        valid_meta = valid_part[[datetime_col, target_col]].copy()
+
+        return DatasetBundle(
+            train_frame=train_part,
+            valid_frame=valid_part,
+            X_train=X_train,
+            y_train=y_train,
+            X_valid=X_valid,
+            y_valid=y_valid,
+            valid_meta=valid_meta,
+            feature_cols=feature_cols,
+            target_col=target_col,
+            datetime_col=datetime_col,
+            fill_values=fill_values,
+            price_profile=profile_for_valid,
+        )
+
+    def build_full_train_and_test(self) -> FullTrainTestBundle:
+        raw_train = self.loader.load_training_data()
+        clean_train = self.cleaner.clean(raw_train, require_target=True)
+        train_full = self.feature_engineer.build_basic_features(clean_train)
+
+        # 全量重训阶段：可以使用所有训练集拟合价格画像。
+        profile_full = self.feature_engineer.fit_price_profile(train_full)
+        train_full = self.feature_engineer.apply_price_profile(train_full, profile_full)
+
+        raw_test = self.loader.load_test_data()
+        clean_test = self.cleaner.clean(raw_test, require_target=False)
+        test_full = self.feature_engineer.build_basic_features(clean_test)
+        test_full = self.feature_engineer.apply_price_profile(test_full, profile_full)
+
+        feature_cols = self.feature_engineer.get_model_features()
+
+        X_train, fill_values = self.feature_engineer.prepare_matrix(
+            train_full,
+            feature_cols,
+            fill_values=None,
+        )
+
+        X_test, _ = self.feature_engineer.prepare_matrix(
+            test_full,
+            feature_cols,
+            fill_values=fill_values,
+        )
+
+        target_col = self.config.data.target_col
+        y_train = train_full[target_col]
+
+        return FullTrainTestBundle(
+            train_frame=train_full,
+            test_frame=test_full,
+            X_train=X_train,
+            y_train=y_train,
+            X_test=X_test,
+            feature_cols=feature_cols,
+            fill_values=fill_values,
+            price_profile=profile_full,
+        )

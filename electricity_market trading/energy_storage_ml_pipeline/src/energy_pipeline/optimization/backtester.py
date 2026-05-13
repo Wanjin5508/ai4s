@@ -26,7 +26,7 @@ from dataclasses import dataclass
 import pandas as pd
 
 from .battery import BatterySpec
-from .strategy import DailySpreadStrategy, DispatchStrategy
+from .strategy import DispatchStrategy
 
 
 @dataclass

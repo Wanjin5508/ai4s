@@ -93,12 +93,18 @@ class Evaluator:
 
         metric_names = set(self.config.evaluation.metrics)
 
+        y_true_arr = y_true.to_numpy()
+        y_pred_arr = y_pred.to_numpy()
+
         if "rmse" in metric_names:
-            result["rmse"] = float(np.sqrt(mean_squared_error(y_true, y_pred)))
+            mse = mean_squared_error(y_true_arr, y_pred_arr)
+            result["rmse"] = float(np.sqrt(mse))
+
         if "mae" in metric_names:
-            result["mae"] = float(mean_absolute_error(y_true, y_pred))
+            result["mae"] = float(mean_absolute_error(y_true_arr, y_pred_arr))
+
         if "mape" in metric_names:
-            denominator = np.maximum(np.abs(y_true.to_numpy()), 1e-8)
-            result["mape"] = float(np.mean(np.abs((y_true.to_numpy() - y_pred.to_numpy()) / denominator)))
+            denominator = np.maximum(np.abs(y_true_arr), 1e-8)
+            result["mape"] = float(np.mean(np.abs((y_true_arr - y_pred_arr) / denominator)))
 
         return result

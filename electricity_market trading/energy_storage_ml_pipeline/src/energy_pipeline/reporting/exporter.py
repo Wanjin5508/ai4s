@@ -29,8 +29,15 @@ class ExperimentExporter:
         self.prediction_dir = Path(config.paths.prediction_dir)
         self.report_dir = Path(config.paths.report_dir)
         self.backtest_dir = Path(config.paths.backtest_dir)
+        self.submission_dir = Path(config.paths.submission_dir)
 
-        for path in [self.output_dir, self.prediction_dir, self.report_dir, self.backtest_dir]:
+        for path in [
+            self.output_dir, 
+            self.prediction_dir, 
+            self.report_dir, 
+            self.backtest_dir, 
+            self.submission_dir
+            ]:
             path.mkdir(parents=True, exist_ok=True)
 
     def export_evaluation(self, result: EvaluationResult) -> None:
@@ -58,3 +65,76 @@ class ExperimentExporter:
 
         with (self.backtest_dir / "backtest_summary.json").open("w", encoding="utf-8") as f:
             json.dump(summary, f, indent=2)
+            
+    def export_threshold_search(self, threshold_result) -> None:
+        self.report_dir.mkdir(parents=True, exist_ok=True)
+        threshold_result.to_csv(
+            self.report_dir / "threshold_search.csv",
+            index=False,
+        )
+
+
+    def export_price_prediction_for_submission(
+        self,
+        prediction_df,
+        filename: str = "sklearn_baseline_output.csv",
+    ) -> None:
+        self.prediction_dir.mkdir(parents=True, exist_ok=True)
+        prediction_df.to_csv(
+            self.prediction_dir / filename,
+            index=False,
+        )
+
+
+    def export_power_submission(
+        self,
+        submission_df,
+        filename: str = "output.csv",
+    ) -> None:
+        """
+        导出最终提交文件。
+
+        输出格式：
+        - times
+        - 实时价格
+        - power
+
+        其中：
+        - times 来自测试集时间戳；
+        - 实时价格 实际上是模型预测出来的实时价格；
+        - power 是根据预测价格生成的充放电策略。
+        """
+        required_cols = [
+            self.config.data.datetime_col,
+            "实时价格",
+            "power",
+        ]
+
+        missing_cols = [
+            col for col in required_cols
+            if col not in submission_df.columns
+        ]
+
+        if missing_cols:
+            raise KeyError(f"提交结果缺少必要列: {missing_cols}")
+
+        output = submission_df[required_cols].copy()
+
+        output.to_csv(
+            self.submission_dir / filename,
+            index=False,
+        )
+
+
+    def export_best_threshold(self, best_threshold: float) -> None:
+        import json
+
+        self.report_dir.mkdir(parents=True, exist_ok=True)
+
+        with (self.report_dir / "best_threshold.json").open("w", encoding="utf-8") as f:
+            json.dump(
+                {"best_threshold": float(best_threshold)},
+                f,
+                ensure_ascii=False,
+                indent=2,
+            )

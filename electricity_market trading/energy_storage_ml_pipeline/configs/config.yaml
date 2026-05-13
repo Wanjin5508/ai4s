@@ -14,6 +14,7 @@ paths:
   prediction_dir: outputs/predictions
   report_dir: outputs/reports
   backtest_dir: outputs/backtests
+  submission_dir: outputs/submissions
 
 data:
   datetime_col: times

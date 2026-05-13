@@ -47,7 +47,8 @@ class Trainer:
                 continue
 
             self.logger.info("Training model: %s", model_cfg.name)
-            params = vars(model_cfg.params) if hasattr(model_cfg, "params") else {}
+            # params = vars(model_cfg.params) if hasattr(model_cfg, "params") else {}
+            params = self._namespace_to_dict(getattr(model_cfg, "params", {})) or {}
             model = ModelRegistry.create(
                 key=model_cfg.class_key,
                 name=model_cfg.name,
@@ -75,3 +76,54 @@ class Trainer:
             raise RuntimeError("No enabled models were trained. Check config.models.")
 
         return trained
+    
+    def _namespace_to_dict(self, obj):
+        """
+        将 SimpleNamespace 递归转换为 dict。
+
+        注意：
+        YAML 中的 null 会被解析成 Python None。
+        这里必须保留 None，不能把 None 转成 {}。
+        否则 sklearn 参数如 max_depth: null 会错误变成 max_depth={}。
+        """
+        if obj is None:
+            return None
+
+        if isinstance(obj, dict):
+            return {
+                k: self._namespace_to_dict(v)
+                for k, v in obj.items()
+            }
+
+        if isinstance(obj, list):
+            return [self._namespace_to_dict(v) for v in obj]
+
+        if hasattr(obj, "__dict__"):
+            return {
+                k: self._namespace_to_dict(v)
+                for k, v in vars(obj).items()
+            }
+
+        return obj
+    
+    def fit_one(
+        self,
+        model_name: str,
+        class_key: str,
+        params: dict,
+        X,
+        y,
+        save_path=None,
+    ):
+        model = ModelRegistry.create(
+            key=class_key,
+            name=model_name,
+            params=params,
+        )
+
+        model.fit(X, y)
+
+        if save_path is not None:
+            model.save(save_path)
+
+        return model

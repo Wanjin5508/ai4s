@@ -24,7 +24,7 @@ data/external/
 *.pkl
 
 # Model artifacts
-models/
+# models/
 checkpoints/
 *.joblib
 *.pt

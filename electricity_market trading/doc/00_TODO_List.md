@@ -5,8 +5,8 @@
 TCN
 
 # Jingting
-Transformer 及其变体
-
+- [] Transformer 及其变体
+- [x] 尝试前三个方向
 
 
 

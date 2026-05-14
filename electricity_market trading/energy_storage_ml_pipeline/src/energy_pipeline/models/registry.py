@@ -48,12 +48,14 @@ def register_builtin_models() -> None:
         RandomForestPriceModel,
         SafeSklearnVotingPriceModel,
     )
+    from .tcn_model import TCNPriceModel
 
     builtin = {
         "baseline_mean": BaselineMeanModel,
         "random_forest": RandomForestPriceModel,
         "gradient_boosting": GradientBoostingPriceModel,
         "safe_sklearn_voting": SafeSklearnVotingPriceModel,
+        "tcn": TCNPriceModel,
     }
 
     for key, model_cls in builtin.items():

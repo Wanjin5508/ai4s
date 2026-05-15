@@ -22,8 +22,9 @@ import pandas as pd
 
 
 class FeatureEngineer:
-    def __init__(self, config):
+    def __init__(self, config, nwp_builder=None):
         self.config = config
+        self.nwp_builder = nwp_builder
 
     # =========================
     # 主特征构造入口
@@ -323,6 +324,30 @@ class FeatureEngineer:
             "price_profile_month_slot_minus_slot",
             "price_profile_rank_by_slot",
         ]
+        
+        # ── NWP slot 级气象特征 ─────────────────────────────
+        nwp_slot_features = []
+
+        nwp_cfg = getattr(self.config, "nwp", None)
+        nwp_enabled = bool(getattr(nwp_cfg, "enabled", False)) if nwp_cfg is not None else False
+
+        if nwp_enabled:
+            cfg_cols = getattr(
+                self.config.competition_features,
+                "nwp_slot_feature_cols",
+                [],
+            )
+
+            if cfg_cols:
+                nwp_slot_features = list(cfg_cols)
+            elif self.nwp_builder is not None:
+                nwp_slot_features = self.nwp_builder.get_slot_feature_cols()
+
+            # NWP 合并时生成的缺失标记也进入模型
+            nwp_slot_features.append("nwp_missing_flag")
+
+            # 去重，避免 config 里以后也手动写入 nwp_missing_flag
+            nwp_slot_features = list(dict.fromkeys(nwp_slot_features))
 
         features = (
             raw_feature_cols
@@ -332,6 +357,7 @@ class FeatureEngineer:
             + rank_features
             + interaction_features
             + profile_features
+            + nwp_slot_features
         )
 
         forbidden_keywords = list(

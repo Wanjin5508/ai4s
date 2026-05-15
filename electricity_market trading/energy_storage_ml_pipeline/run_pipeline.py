@@ -70,6 +70,12 @@ def run_legacy_rmse_pipeline(config) -> None:
 
     logger.info("构建训练/验证数据集...")
     dataset = data_pipeline.build_validation_dataset()
+    log_nwp_dataset_check(
+        logger=logger,
+        config=config,
+        dataset=dataset,
+        name="validation",
+    )
 
     logger.info("训练所有 enabled 模型...")
     trained_models = trainer.fit_all(dataset)
@@ -106,6 +112,11 @@ def run_legacy_rmse_pipeline(config) -> None:
 
     logger.info("构建全量训练集和测试集...")
     full_bundle = data_pipeline.build_full_train_and_test()
+    log_nwp_full_bundle_check(
+        logger=logger,
+        config=config,
+        full_bundle=full_bundle,
+    )
 
     best_model_cfg = get_model_cfg_by_name(config, best_model_name, section="models")
     best_model_params = namespace_to_dict(getattr(best_model_cfg, "params", {})) or {}
@@ -146,6 +157,12 @@ def run_profit_pipeline(config, algorithm: str) -> None:
 
     logger.info("构建训练/验证数据集...")
     dataset = data_pipeline.build_validation_dataset()
+    log_nwp_dataset_check(
+        logger=logger,
+        config=config,
+        dataset=dataset,
+        name="validation",
+    )
 
     cv_datasets = None
     if bool(get_config(config, "profit_pipeline.validation.rolling.enabled", False)):
@@ -233,6 +250,11 @@ def run_profit_pipeline(config, algorithm: str) -> None:
     # =========================
     logger.info("构建全量训练集和测试集...")
     full_bundle = data_pipeline.build_full_train_and_test()
+    log_nwp_full_bundle_check(
+        logger=logger,
+        config=config,
+        full_bundle=full_bundle,
+    )
 
     logger.info("全量重训价格 backbone...")
     refit_price = price_selector.refit_candidate(
@@ -357,6 +379,202 @@ def run_profit_pipeline(config, algorithm: str) -> None:
     exporter.export_power_submission(main_submission, "output.csv")
     logger.info("收益导向管线运行完成。最终提交: outputs/submissions/output.csv")
 
+def _config_to_list(value, field_name: str) -> list[str]:
+    """
+    将 YAML 配置项安全转换成 list[str]。
+
+    兼容：
+    - list
+    - tuple
+    - str
+    - dict
+    - SimpleNamespace
+
+    目的：
+    避免 config.yaml 写法稍有变化时，debug 或特征列解析直接崩溃。
+    """
+    if value is None:
+        return []
+
+    if isinstance(value, list):
+        return [str(x) for x in value]
+
+    if isinstance(value, tuple):
+        return [str(x) for x in value]
+
+    if isinstance(value, str):
+        return [value]
+
+    if isinstance(value, dict):
+        return [str(k) for k in value.keys()]
+
+    if hasattr(value, "__dict__"):
+        return [str(k) for k in vars(value).keys()]
+
+    raise TypeError(
+        f"{field_name} 必须是 list / tuple / str / dict / SimpleNamespace，"
+        f"但当前类型是 {type(value)}"
+    )
+
+
+def get_configured_nwp_feature_cols(config) -> list[str]:
+    """
+    返回真正进入模型的 NWP 特征列。
+
+    注意：
+    - 不用前缀猜测；
+    - 只读取 config.competition_features.nwp_slot_feature_cols；
+    - 如果 nwp.enabled=false，则返回空列表；
+    - 自动追加 nwp_missing_flag。
+    """
+    nwp_cfg = getattr(config, "nwp", None)
+    nwp_enabled = bool(getattr(nwp_cfg, "enabled", False)) if nwp_cfg is not None else False
+
+    if not nwp_enabled:
+        return []
+
+    raw_cols = getattr(
+        config.competition_features,
+        "nwp_slot_feature_cols",
+        [],
+    )
+
+    cols = _config_to_list(
+        raw_cols,
+        "competition_features.nwp_slot_feature_cols",
+    )
+
+    cols.append("nwp_missing_flag")
+
+    # 去重，保持顺序
+    return list(dict.fromkeys(cols))
+
+
+def log_nwp_dataset_check(logger, config, dataset, name: str) -> None:
+    """
+    检查验证阶段 DatasetBundle 中 NWP 特征是否进入模型矩阵。
+    """
+    nwp_cols = get_configured_nwp_feature_cols(config)
+
+    existing_feature_cols = [c for c in nwp_cols if c in dataset.feature_cols]
+    train_existing = [c for c in nwp_cols if c in dataset.X_train.columns]
+    valid_existing = [c for c in nwp_cols if c in dataset.X_valid.columns]
+
+    logger.info(
+        "[NWP-CHECK] %s feature_cols=%d, configured_nwp_cols=%d, existing_nwp_cols=%d",
+        name,
+        len(dataset.feature_cols),
+        len(nwp_cols),
+        len(existing_feature_cols),
+    )
+
+    logger.info(
+        "[NWP-CHECK] %s configured nwp cols: %s",
+        name,
+        nwp_cols,
+    )
+
+    logger.info(
+        "[NWP-CHECK] %s X_train=%s, X_valid=%s, train_nwp_cols=%d, valid_nwp_cols=%d",
+        name,
+        dataset.X_train.shape,
+        dataset.X_valid.shape,
+        len(train_existing),
+        len(valid_existing),
+    )
+
+    missing_in_feature_cols = [c for c in nwp_cols if c not in dataset.feature_cols]
+    missing_in_train = [c for c in nwp_cols if c not in dataset.X_train.columns]
+    missing_in_valid = [c for c in nwp_cols if c not in dataset.X_valid.columns]
+
+    if missing_in_feature_cols:
+        logger.warning(
+            "[NWP-CHECK] %s NWP cols missing in feature_cols: %s",
+            name,
+            missing_in_feature_cols,
+        )
+
+    if missing_in_train or missing_in_valid:
+        logger.warning(
+            "[NWP-CHECK] %s NWP cols missing in matrices: train_missing=%s, valid_missing=%s",
+            name,
+            missing_in_train,
+            missing_in_valid,
+        )
+
+    if "nwp_missing_flag" in dataset.train_frame.columns:
+        logger.info(
+            "[NWP-CHECK] %s train nwp_missing_flag_mean=%.4f",
+            name,
+            float(dataset.train_frame["nwp_missing_flag"].mean()),
+        )
+
+    if "nwp_missing_flag" in dataset.valid_frame.columns:
+        logger.info(
+            "[NWP-CHECK] %s valid nwp_missing_flag_mean=%.4f",
+            name,
+            float(dataset.valid_frame["nwp_missing_flag"].mean()),
+        )
+
+
+def log_nwp_full_bundle_check(logger, config, full_bundle) -> None:
+    """
+    检查全量训练 + 测试阶段 NWP 特征是否进入模型矩阵。
+    """
+    nwp_cols = get_configured_nwp_feature_cols(config)
+
+    existing_feature_cols = [c for c in nwp_cols if c in full_bundle.feature_cols]
+    train_existing = [c for c in nwp_cols if c in full_bundle.X_train.columns]
+    test_existing = [c for c in nwp_cols if c in full_bundle.X_test.columns]
+
+    logger.info(
+        "[NWP-CHECK] full feature_cols=%d, configured_nwp_cols=%d, existing_nwp_cols=%d",
+        len(full_bundle.feature_cols),
+        len(nwp_cols),
+        len(existing_feature_cols),
+    )
+
+    logger.info(
+        "[NWP-CHECK] full configured nwp cols: %s",
+        nwp_cols,
+    )
+
+    logger.info(
+        "[NWP-CHECK] full X_train=%s, X_test=%s, train_nwp_cols=%d, test_nwp_cols=%d",
+        full_bundle.X_train.shape,
+        full_bundle.X_test.shape,
+        len(train_existing),
+        len(test_existing),
+    )
+
+    missing_in_feature_cols = [c for c in nwp_cols if c not in full_bundle.feature_cols]
+    missing_in_train = [c for c in nwp_cols if c not in full_bundle.X_train.columns]
+    missing_in_test = [c for c in nwp_cols if c not in full_bundle.X_test.columns]
+
+    if missing_in_feature_cols:
+        logger.warning(
+            "[NWP-CHECK] full NWP cols missing in feature_cols: %s",
+            missing_in_feature_cols,
+        )
+
+    if missing_in_train or missing_in_test:
+        logger.warning(
+            "[NWP-CHECK] full NWP cols missing in matrices: train_missing=%s, test_missing=%s",
+            missing_in_train,
+            missing_in_test,
+        )
+
+    if "nwp_missing_flag" in full_bundle.train_frame.columns:
+        logger.info(
+            "[NWP-CHECK] full train nwp_missing_flag_mean=%.4f",
+            float(full_bundle.train_frame["nwp_missing_flag"].mean()),
+        )
+
+    if "nwp_missing_flag" in full_bundle.test_frame.columns:
+        logger.info(
+            "[NWP-CHECK] test nwp_missing_flag_mean=%.4f",
+            float(full_bundle.test_frame["nwp_missing_flag"].mean()),
+        )
 
 def export_price_and_price_only_submission(
     config,

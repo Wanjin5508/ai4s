@@ -18,6 +18,10 @@ import pandas as pd
 
 from .cleaner import DataCleaner
 from .feature_engineering import FeatureEngineer
+from .nwp_feature_engineer import (
+    build_or_load_nwp_features,
+    merge_nwp_into_main_df,
+)
 from .loader import DataLoader
 from .splitter import DatasetBundle, TimeSeriesSplitter
 
@@ -39,32 +43,65 @@ class DataPipeline:
         self.config = config
         self.loader = DataLoader(config)
         self.cleaner = DataCleaner(config)
-        self.feature_engineer = FeatureEngineer(config)
+        
+        # ── NWP parquet 特征初始化 ─────────────────────────────
+        self.nwp_builder = None
+        nwp_cfg = getattr(config, "nwp", None)
+        nwp_enabled = bool(getattr(nwp_cfg, "enabled", False)) if nwp_cfg is not None else False
+
+        if nwp_enabled:
+            self.nwp_builder = build_or_load_nwp_features(
+                nwp_dir=getattr(nwp_cfg, "dir"),
+                parquet_dir=getattr(nwp_cfg, "parquet_dir", "data/processed/nwp"),
+                force_rebuild=bool(getattr(nwp_cfg, "force_rebuild", False)),
+                nc_date_format=getattr(nwp_cfg, "nc_date_format", "%Y%m%d"),
+            )
+        # ─────────────────────────────────────────────────────
+
+        self.feature_engineer = FeatureEngineer(
+            config,
+            nwp_builder=self.nwp_builder,
+        )
         self.splitter = TimeSeriesSplitter(config)
 
     def build_validation_dataset(self) -> DatasetBundle:
         raw_train = self.loader.load_training_data()
         clean_train = self.cleaner.clean(raw_train, require_target=True)
+        
         base_train = self.feature_engineer.build_basic_features(clean_train)
+        base_train = self._append_nwp_slot_features(base_train, name="Validation_all_train")
+        
         train_part, valid_part = self.splitter.split_frames_by_complete_days(base_train)
         return self._make_dataset_bundle(train_part, valid_part, fold_name="single_holdout")
 
     def build_rolling_validation_datasets(self) -> list[DatasetBundle]:
         """构建 rolling / walk-forward 验证折。
 
-        这些折主要用于：
-        - 价格候选收益的稳定性重排；
-        - 检查某个 rerank/gate 是否只是在单折验证集上过拟合；
-        - 生成可复盘的 CV 报告。
-
-        注意：每一折都会独立 fit price_profile，并只使用该折 train_part 的真实价格，
-        因此不会泄漏对应 valid_part 的标签。
+        注意：
+        - rolling validation 也必须和 single holdout 使用同一套特征；
+        - 如果 nwp.enabled=true，这里也必须先合并 NWP，否则 prepare_matrix 会缺列。
         """
         raw_train = self.loader.load_training_data()
         clean_train = self.cleaner.clean(raw_train, require_target=True)
+
         base_train = self.feature_engineer.build_basic_features(clean_train)
+
+        # 关键修复：rolling validation 也要合并 NWP
+        base_train = self._append_nwp_slot_features(
+            base_train,
+            name="rolling_all_train",
+        )
+
         folds = self.splitter.split_frames_by_rolling_windows(base_train)
-        return [self._make_dataset_bundle(train_part, valid_part, fold_name=fold_name) for fold_name, train_part, valid_part in folds]
+
+        return [
+            self._make_dataset_bundle(
+                train_part,
+                valid_part,
+                fold_name=fold_name,
+            )
+            for fold_name, train_part, valid_part in folds
+        ]
 
     def _make_dataset_bundle(
         self,
@@ -108,6 +145,7 @@ class DataPipeline:
         raw_train = self.loader.load_training_data()
         clean_train = self.cleaner.clean(raw_train, require_target=True)
         train_full = self.feature_engineer.build_basic_features(clean_train)
+        train_full = self._append_nwp_slot_features(train_full, name="full_train")
 
         # 全量重训阶段：可以使用所有训练集拟合价格画像。
         profile_full = self.feature_engineer.fit_price_profile(train_full)
@@ -116,6 +154,7 @@ class DataPipeline:
         raw_test = self.loader.load_test_data()
         clean_test = self.cleaner.clean(raw_test, require_target=False)
         test_full = self.feature_engineer.build_basic_features(clean_test)
+        test_full = self._append_nwp_slot_features(test_full, name="test")
         test_full = self.feature_engineer.apply_price_profile(test_full, profile_full)
 
         feature_cols = self.feature_engineer.get_model_features()
@@ -135,3 +174,59 @@ class DataPipeline:
             fill_values=fill_values,
             price_profile=profile_full,
         )
+        
+    def _append_nwp_slot_features(
+        self,
+        df: pd.DataFrame,
+        name: str = "frame",
+    ) -> pd.DataFrame:
+        """
+        将 slot 级 NWP 特征合并到主特征表。
+
+        要求：
+        - 主表已有 slot 列；
+        - 主表已有 datetime_col；
+        - NWP parquet 中按 date + slot 对齐。
+        """
+        if self.nwp_builder is None:
+            print(f"[NWP-CHECK] {name}: nwp_builder=None，跳过 NWP 合并")
+            return df
+
+        datetime_col = self.config.data.datetime_col
+
+        output = df.copy()
+        output["date"] = pd.to_datetime(output[datetime_col]).dt.date
+
+        output = merge_nwp_into_main_df(
+            main_df=output,
+            nwp_builder=self.nwp_builder,
+            date_col="date",
+            slot_col="slot",
+        )
+
+        nwp_cols = self.nwp_builder.get_slot_feature_cols()
+        existing = [c for c in nwp_cols if c in output.columns]
+
+        print(f"[NWP-CHECK] {name}: rows={len(output)}, nwp_cols={len(existing)}")
+
+        if existing:
+            print(
+                f"[NWP-CHECK] {name}: all_missing_ratio="
+                f"{output[existing].isna().all(axis=1).mean():.4f}"
+            )
+            print(
+                f"[NWP-CHECK] {name}: any_missing_ratio="
+                f"{output[existing].isna().any(axis=1).mean():.4f}"
+            )
+            print(
+                f"[NWP-CHECK] {name}: date_range="
+                f"{output['date'].min()} ~ {output['date'].max()}"
+            )
+
+        if "nwp_missing_flag" in output.columns:
+            print(
+                f"[NWP-CHECK] {name}: nwp_missing_flag_mean="
+                f"{output['nwp_missing_flag'].mean():.4f}"
+            )
+
+        return output

@@ -25,6 +25,13 @@ data:
   drop_duplicate_timestamps: true
   fill_method: ffill
 
+nwp:
+  enabled: false
+  dir: "data/external/all_nc"
+  parquet_dir: "data/processed/nwp"
+  force_rebuild: false  # 是否强制重建 NWP 特征，默认 false 以节省时间。只有在 nc 文件更新或新增时才需要设置为 true。
+  nc_date_format: "%Y%m%d"
+
 competition_features:
   raw_feature_cols:
     - 系统负荷预测值
@@ -34,6 +41,25 @@ competition_features:
     - 光伏预测值
     - 水电预测值
     - 非市场化机组预测值
+
+  # 共有 54 个 slot 特征，此处为了降低过拟合风险只用如下几个物理意义最强的列
+  nwp_slot_feature_cols:
+    - wind_speed_100m
+    - wind_power_proxy
+    - wind_dir_sin
+    - wind_dir_cos
+
+    - effective_ghi
+    - ghi_diff4
+    - effective_ghi_diff4
+
+    - tcc_mean
+    - is_heavy_cloud
+
+    - t2m_celsius
+    - cooling_load_proxy
+    - heating_load_proxy
+
   forbidden_keywords:
     - 实际值
 
@@ -75,8 +101,8 @@ profit_pipeline:
   # - v2_price_only: v2，按验证集套利收益选择价格模型/融合模型，只导出 price-only
   # - v3_window_rerank: v3，在 v2 backbone 上增加 pure window rerank
   # - v3_1_hybrid_rerank: v3.1，增加 residual hybrid rerank，并自动选择主提交
-  algorithm:  v3_1_hybrid_rerank
-  final_mode: price_only  # auto / price_only / window_rerank / hybrid_residual
+  algorithm:  v2_price_only
+  final_mode: auto  # auto / price_only / window_rerank / hybrid_residual
 
   # A. rolling / walk-forward validation。默认关闭以节省训练时间；正式提交前建议打开做稳定性重排。
   validation:
@@ -99,7 +125,7 @@ profit_pipeline:
 
   price_selection:
     select_by: mean_daily_profit  # mean_daily_profit / rmse / mae
-    include_blends: false
+    include_blends: true
     blend_candidates:
       - blend_top2_equal
       - blend_top2_70_30
@@ -184,7 +210,7 @@ models:
 
   - name: extra_trees
     class_key: extra_trees
-    enabled: false
+    enabled: true
     params:
       n_estimators: 450
       max_depth: null

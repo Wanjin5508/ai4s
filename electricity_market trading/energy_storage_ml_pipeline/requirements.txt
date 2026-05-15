@@ -3,6 +3,11 @@ pandas
 scikit-learn
 pyyaml
 joblib
+
 # Optional high-score models:
-# lightgbm
-# catboost
+lightgbm
+catboost
+
+xarray
+netCDF4
+pyarrow

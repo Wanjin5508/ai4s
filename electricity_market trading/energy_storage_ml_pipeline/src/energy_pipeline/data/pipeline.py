@@ -4,14 +4,10 @@
 职责：
 - 串联 DataLoader、DataCleaner、FeatureEngineer 和 TimeSeriesSplitter；
 - 构建训练/验证 DatasetBundle；
+- 构建 rolling validation 数据集，用于收益导向模型选择的稳定性评估；
 - 构建全量训练集和测试集推理所需的数据；
 - 保证价格画像不泄漏验证集标签；
 - 保证验证集和测试集复用训练集 fill_values。
-
-与其他模块的联动：
-- run_pipeline.py 调用 build_validation_dataset() 进行验证训练；
-- run_pipeline.py 调用 build_full_train_and_test() 进行全量重训和测试集推理；
-- Trainer、Evaluator 和 Backtester 均依赖本模块输出。
 """
 
 from __future__ import annotations
@@ -49,11 +45,33 @@ class DataPipeline:
     def build_validation_dataset(self) -> DatasetBundle:
         raw_train = self.loader.load_training_data()
         clean_train = self.cleaner.clean(raw_train, require_target=True)
-
         base_train = self.feature_engineer.build_basic_features(clean_train)
-
         train_part, valid_part = self.splitter.split_frames_by_complete_days(base_train)
+        return self._make_dataset_bundle(train_part, valid_part, fold_name="single_holdout")
 
+    def build_rolling_validation_datasets(self) -> list[DatasetBundle]:
+        """构建 rolling / walk-forward 验证折。
+
+        这些折主要用于：
+        - 价格候选收益的稳定性重排；
+        - 检查某个 rerank/gate 是否只是在单折验证集上过拟合；
+        - 生成可复盘的 CV 报告。
+
+        注意：每一折都会独立 fit price_profile，并只使用该折 train_part 的真实价格，
+        因此不会泄漏对应 valid_part 的标签。
+        """
+        raw_train = self.loader.load_training_data()
+        clean_train = self.cleaner.clean(raw_train, require_target=True)
+        base_train = self.feature_engineer.build_basic_features(clean_train)
+        folds = self.splitter.split_frames_by_rolling_windows(base_train)
+        return [self._make_dataset_bundle(train_part, valid_part, fold_name=fold_name) for fold_name, train_part, valid_part in folds]
+
+    def _make_dataset_bundle(
+        self,
+        train_part: pd.DataFrame,
+        valid_part: pd.DataFrame,
+        fold_name: str,
+    ) -> DatasetBundle:
         # ! 关键：验证阶段只能使用 train_part 拟合价格画像，不能使用 valid_part 的真实 A。
         profile_for_valid = self.feature_engineer.fit_price_profile(train_part)
         train_part = self.feature_engineer.apply_price_profile(train_part, profile_for_valid)
@@ -61,24 +79,13 @@ class DataPipeline:
 
         feature_cols = self.feature_engineer.get_model_features()
 
-        X_train, fill_values = self.feature_engineer.prepare_matrix(
-            train_part,
-            feature_cols,
-            fill_values=None,
-        )
-
-        X_valid, _ = self.feature_engineer.prepare_matrix(
-            valid_part,
-            feature_cols,
-            fill_values=fill_values,
-        )
+        X_train, fill_values = self.feature_engineer.prepare_matrix(train_part, feature_cols, fill_values=None)
+        X_valid, _ = self.feature_engineer.prepare_matrix(valid_part, feature_cols, fill_values=fill_values)
 
         target_col = self.config.data.target_col
         datetime_col = self.config.data.datetime_col
-
         y_train = train_part[target_col]
         y_valid = valid_part[target_col]
-
         valid_meta = valid_part[[datetime_col, target_col]].copy()
 
         return DatasetBundle(
@@ -94,6 +101,7 @@ class DataPipeline:
             datetime_col=datetime_col,
             fill_values=fill_values,
             price_profile=profile_for_valid,
+            fold_name=fold_name,
         )
 
     def build_full_train_and_test(self) -> FullTrainTestBundle:
@@ -111,18 +119,8 @@ class DataPipeline:
         test_full = self.feature_engineer.apply_price_profile(test_full, profile_full)
 
         feature_cols = self.feature_engineer.get_model_features()
-
-        X_train, fill_values = self.feature_engineer.prepare_matrix(
-            train_full,
-            feature_cols,
-            fill_values=None,
-        )
-
-        X_test, _ = self.feature_engineer.prepare_matrix(
-            test_full,
-            feature_cols,
-            fill_values=fill_values,
-        )
+        X_train, fill_values = self.feature_engineer.prepare_matrix(train_full, feature_cols, fill_values=None)
+        X_test, _ = self.feature_engineer.prepare_matrix(test_full, feature_cols, fill_values=fill_values)
 
         target_col = self.config.data.target_col
         y_train = train_full[target_col]

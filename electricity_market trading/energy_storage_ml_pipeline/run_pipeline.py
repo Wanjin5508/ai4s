@@ -2,18 +2,22 @@
 项目主入口。
 
 职责：
-1. 读取配置；
-2. 构建验证数据集；
-3. 训练并评估所有 enabled 模型；
-4. 选择最佳模型；
-5. 用验证集预测结果搜索收益阈值；
-6. 使用全量训练集重训最佳模型；
-7. 对测试集预测实时价格；
-8. 根据预测价格生成最终提交文件 output.csv。
+1. 读取 configs/config.yaml；
+2. 构建训练/验证数据集；
+3. 根据 profit_pipeline.algorithm 选择运行模式；
+4. 支持 legacy_rmse、v2_price_only、v3_window_rerank、v3_1_hybrid_rerank；
+5. 统一导出价格预测、收益报告、对照提交和最终 output.csv。
 
-本文件不依赖命令行参数，默认读取 configs/config.yaml。
+设计原则：
+- 预测层和策略层解耦：价格模型只输出实时价格预测；策略模块负责窗口搜索和 power；
+- 最小侵入：保留原有 Trainer/Evaluator/FixedWindowDailySpreadStrategy 流程作为 legacy_rmse；
+- 可插拔：新增价格模型只改 config.models + 注册模型；新增窗口 rerank 模型只改
+  config.window_models + 注册模型；新增策略时扩展 optimization 模块。
 """
 
+from __future__ import annotations
+
+from dataclasses import asdict
 from pathlib import Path
 
 import pandas as pd
@@ -23,62 +27,47 @@ from src.energy_pipeline.data.pipeline import DataPipeline
 from src.energy_pipeline.models.registry import register_builtin_models
 from src.energy_pipeline.optimization.strategy import FixedWindowDailySpreadStrategy
 from src.energy_pipeline.optimization.threshold_search import search_best_threshold
+from src.energy_pipeline.optimization.window_rerank import WindowRerankSelector
 from src.energy_pipeline.reporting.exporter import ExperimentExporter
 from src.energy_pipeline.training.evaluator import Evaluator
+from src.energy_pipeline.training.profit_selection import ProfitPriceSelector
 from src.energy_pipeline.training.trainer import Trainer
+from src.energy_pipeline.utils.config_utils import get_config, get_model_cfg_by_name, namespace_to_dict
 from src.energy_pipeline.utils.logging import get_logger
 
 
 CONFIG_PATH = Path("configs/config.yaml")
 
 
-def _namespace_to_dict(obj):
-    """
-    将 SimpleNamespace 递归转换为 dict。
-
-    注意：
-    必须保留 None。
-    YAML 中 max_depth: null 应该传给 sklearn 为 None，
-    不能被错误转换为 {}。
-    """
-    if obj is None:
-        return None
-
-    if isinstance(obj, dict):
-        return {k: _namespace_to_dict(v) for k, v in obj.items()}
-
-    if isinstance(obj, list):
-        return [_namespace_to_dict(v) for v in obj]
-
-    if hasattr(obj, "__dict__"):
-        return {k: _namespace_to_dict(v) for k, v in vars(obj).items()}
-
-    return obj
-
-
-def _get_model_cfg_by_name(config, model_name: str):
-    for model_cfg in config.models:
-        if model_cfg.name == model_name:
-            return model_cfg
-    raise KeyError(f"找不到模型配置: {model_name}")
-
-
 def main() -> None:
     logger = get_logger(__name__)
-
     config = load_config(CONFIG_PATH)
 
     logger.info("注册模型...")
     register_builtin_models()
 
+    algorithm = str(get_config(config, "profit_pipeline.algorithm", "legacy_rmse"))
+    logger.info("运行模式: %s", algorithm)
+
+    if algorithm == "legacy_rmse":
+        run_legacy_rmse_pipeline(config)
+    elif algorithm in {"v2_price_only", "v3_window_rerank", "v3_1_hybrid_rerank"}:
+        run_profit_pipeline(config, algorithm)
+    else:
+        raise ValueError(
+            "未知 profit_pipeline.algorithm。可选: "
+            "legacy_rmse, v2_price_only, v3_window_rerank, v3_1_hybrid_rerank"
+        )
+
+
+def run_legacy_rmse_pipeline(config) -> None:
+    """保留原始管线行为：先按 evaluation.select_by 选价格模型，再搜索收益阈值。"""
+    logger = get_logger("legacy_rmse")
     data_pipeline = DataPipeline(config)
     trainer = Trainer(config)
     evaluator = Evaluator(config)
     exporter = ExperimentExporter(config)
 
-    # =========================
-    # 1. 验证集训练和评估
-    # =========================
     logger.info("构建训练/验证数据集...")
     dataset = data_pipeline.build_validation_dataset()
 
@@ -92,23 +81,15 @@ def main() -> None:
     best_model_name = evaluation_result.best_model_name
     logger.info("最佳模型: %s", best_model_name)
 
-    # =========================
-    # 2. 收益阈值搜索
-    # =========================
-    logger.info("在验证集上搜索收益阈值...")
-
-    best_prediction_frame = evaluation_result.best_prediction_frame.copy()
-
-    # 保证 threshold_search 看到的是统一列名。
     datetime_col = config.data.datetime_col
     target_col = config.data.target_col
     prediction_col = config.backtest.prediction_col
+    strategy_params = namespace_to_dict(config.backtest.strategy_params) or {}
 
+    logger.info("在验证集上搜索收益阈值...")
+    best_prediction_frame = evaluation_result.best_prediction_frame.copy()
     if prediction_col not in best_prediction_frame.columns:
-        # evaluator 默认生成 y_pred。
         best_prediction_frame[prediction_col] = best_prediction_frame["y_pred"]
-
-    strategy_params = _namespace_to_dict(config.backtest.strategy_params)
 
     best_threshold, threshold_result = search_best_threshold(
         prediction_frame=best_prediction_frame,
@@ -120,20 +101,14 @@ def main() -> None:
         discharge_window_size=int(strategy_params.get("discharge_window_size", 8)),
         power_abs=int(strategy_params.get("power_abs", 1000)),
     )
-
     exporter.export_threshold_search(threshold_result)
     exporter.export_best_threshold(best_threshold)
 
-    logger.info("最佳 min_predicted_profit: %.4f", best_threshold)
-
-    # =========================
-    # 3. 全量重训 + 测试集推理
-    # =========================
     logger.info("构建全量训练集和测试集...")
     full_bundle = data_pipeline.build_full_train_and_test()
 
-    best_model_cfg = _get_model_cfg_by_name(config, best_model_name)
-    best_model_params = _namespace_to_dict(getattr(best_model_cfg, "params", {}))
+    best_model_cfg = get_model_cfg_by_name(config, best_model_name, section="models")
+    best_model_params = namespace_to_dict(getattr(best_model_cfg, "params", {})) or {}
 
     logger.info("使用全量训练集重训最佳模型...")
     final_model = trainer.fit_one(
@@ -147,31 +122,261 @@ def main() -> None:
 
     logger.info("预测测试集价格...")
     y_test_pred = final_model.predict(full_bundle.X_test)
-
-    price_pred_df = pd.DataFrame(
-        {
-            datetime_col: full_bundle.test_frame[datetime_col].values,
-            target_col: y_test_pred.values,
-        }
+    export_price_and_price_only_submission(
+        config=config,
+        exporter=exporter,
+        test_frame=full_bundle.test_frame,
+        test_pred=y_test_pred.values,
+        threshold=best_threshold,
+        price_filename="sklearn_baseline_output.csv",
+        submission_filename="output.csv",
     )
 
-    exporter.export_price_prediction_for_submission(
-        price_pred_df,
-        filename="sklearn_baseline_output.csv",
-    )
+    logger.info("legacy_rmse 管线运行完成。")
+
+
+def run_profit_pipeline(config, algorithm: str) -> None:
+    """运行 v2/v3/v3.1 收益导向统一管线。"""
+    logger = get_logger("profit_pipeline")
+    data_pipeline = DataPipeline(config)
+    exporter = ExperimentExporter(config)
+
+    datetime_col = config.data.datetime_col
+    target_col = config.data.target_col
+
+    logger.info("构建训练/验证数据集...")
+    dataset = data_pipeline.build_validation_dataset()
+
+    cv_datasets = None
+    if bool(get_config(config, "profit_pipeline.validation.rolling.enabled", False)):
+        logger.info("构建 rolling validation 数据集，用于收益稳定性选择...")
+        cv_datasets = data_pipeline.build_rolling_validation_datasets()
+        logger.info("rolling validation 折数: %s", len(cv_datasets))
 
     # =========================
-    # 4. 根据预测价格生成提交策略
+    # 1. v2: 收益导向价格 backbone 选择
     # =========================
-    logger.info("根据测试集预测价格生成提交策略...")
+    price_selector = ProfitPriceSelector(config)
+    price_result = price_selector.fit_select(dataset, cv_datasets=cv_datasets)
+    best_price = price_result.best
 
-    strategy_input = pd.DataFrame(
-        {
-            datetime_col: full_bundle.test_frame[datetime_col].values,
-            prediction_col: y_test_pred.values,
-        }
+    price_selection_df = pd.DataFrame([asdict(r) for r in price_result.candidates])
+    exporter.export_dataframe(price_selection_df, "reports", "profit_price_model_selection.csv")
+    if price_result.cv_report is not None:
+        exporter.export_dataframe(price_result.cv_report, "reports", "profit_price_model_selection_cv_detail.csv")
+    exporter.export_json({"best_price_candidate": asdict(best_price)}, "reports", "best_price_candidate.json")
+
+    # v2 模式只做 price-only，不做 window rerank。
+    do_window = algorithm in {"v3_window_rerank", "v3_1_hybrid_rerank"}
+    if algorithm == "v3_window_rerank":
+        config.window_rerank.enable_hybrid_residual = False
+    elif algorithm == "v3_1_hybrid_rerank":
+        config.window_rerank.enable_hybrid_residual = True
+
+    window_selection = None
+    train_candidates = None
+    valid_candidates = None
+
+    if do_window:
+        # =========================
+        # 2. v3/v3.1: 构造验证阶段 top-k 候选并训练 reranker
+        # =========================
+        logger.info("生成验证阶段 train/valid top-k window candidates...")
+        window_selector = WindowRerankSelector(config)
+        train_candidates = window_selector.build_candidates(
+            frame=dataset.train_frame,
+            pred_price=price_result.train_predictions[best_price.name],
+            datetime_col=datetime_col,
+            target_col=target_col,
+        )
+        valid_candidates = window_selector.build_candidates(
+            frame=dataset.valid_frame,
+            pred_price=price_result.valid_predictions[best_price.name],
+            datetime_col=datetime_col,
+            target_col=target_col,
+        )
+
+        exporter.export_dataframe(train_candidates.head(2000), "reports", "window_train_candidates_sample.csv")
+        exporter.export_dataframe(valid_candidates, "reports", "window_valid_candidates.csv")
+
+        window_selection = window_selector.fit_select(
+            train_candidates=train_candidates,
+            valid_candidates=valid_candidates,
+            price_only=best_price,
+        )
+
+        if window_selection.pure_results:
+            exporter.export_dataframe(
+                pd.DataFrame([asdict(r) for r in window_selection.pure_results]),
+                "reports",
+                "profit_window_rerank_selection.csv",
+            )
+        if window_selection.hybrid_results:
+            exporter.export_dataframe(
+                pd.DataFrame([asdict(r) for r in window_selection.hybrid_results]),
+                "reports",
+                "profit_hybrid_residual_selection.csv",
+            )
+        exporter.export_json(
+            {
+                "final_mode": window_selection.final_mode,
+                "final_score": window_selection.final_score,
+                "best_window": asdict(window_selection.best_window) if window_selection.best_window else None,
+                "best_hybrid": asdict(window_selection.best_hybrid) if window_selection.best_hybrid else None,
+            },
+            "reports",
+            "final_strategy_selection.json",
+        )
+
+    # =========================
+    # 3. 全量重训价格 backbone + 测试集预测
+    # =========================
+    logger.info("构建全量训练集和测试集...")
+    full_bundle = data_pipeline.build_full_train_and_test()
+
+    logger.info("全量重训价格 backbone...")
+    refit_price = price_selector.refit_candidate(
+        candidate=best_price,
+        bundle=full_bundle,
+        save_dir=Path(config.paths.model_dir),
     )
 
+    price_only_submission = export_price_and_price_only_submission(
+        config=config,
+        exporter=exporter,
+        test_frame=full_bundle.test_frame,
+        test_pred=refit_price.test_prediction,
+        threshold=best_price.best_threshold,
+        price_filename="sklearn_baseline_output.csv",
+        submission_filename="output_price_only.csv" if do_window else "output.csv",
+    )
+
+    if not do_window:
+        logger.info("v2_price_only 管线运行完成。")
+        return
+
+    assert window_selection is not None
+    window_selector = WindowRerankSelector(config)
+
+    # =========================
+    # 4. 全量候选 + full/test rerank 推理
+    # =========================
+    logger.info("生成全量训练集与测试集 top-k window candidates...")
+    full_train_candidates = window_selector.build_candidates(
+        frame=full_bundle.train_frame,
+        pred_price=refit_price.train_prediction,
+        datetime_col=datetime_col,
+        target_col=target_col,
+    )
+    test_candidates = window_selector.build_candidates(
+        frame=full_bundle.test_frame,
+        pred_price=refit_price.test_prediction,
+        datetime_col=datetime_col,
+        target_col=None,
+    )
+
+    feature_cols = window_selection.window_feature_cols
+    missing_full = [c for c in feature_cols if c not in full_train_candidates.columns]
+    missing_test = [c for c in feature_cols if c not in test_candidates.columns]
+    if missing_full or missing_test:
+        raise KeyError(f"window 特征列不一致。full 缺失={missing_full}, test 缺失={missing_test}")
+
+    rerank_submission = None
+    hybrid_submission = None
+
+    test_gate_prob = None
+    if bool(get_config(config, "trade_gate.enabled", False)):
+        logger.info("全量重训 trade/no-trade gate，并预测测试候选盈利概率...")
+        test_gate_prob, _ = window_selector.refit_predict_trade_gate(
+            train_candidates=full_train_candidates,
+            test_candidates=test_candidates,
+            feature_cols=feature_cols,
+        )
+        gate_report = test_candidates[["date", "tc", "td", "price_pred_profit"]].copy()
+        gate_report["gate_profit_prob"] = test_gate_prob
+        exporter.export_dataframe(gate_report, "reports", "window_test_gate_probabilities.csv")
+
+    if window_selection.best_window is not None:
+        logger.info("全量重训 pure window rerank: %s", window_selection.best_window.window_model_name)
+        test_window_pred, _ = window_selector.refit_predict_window(
+            selected_model_name=window_selection.best_window.window_model_name,
+            train_candidates=full_train_candidates,
+            test_candidates=test_candidates,
+            feature_cols=feature_cols,
+            target_mode="target_profit",
+        )
+        rerank_submission = window_selector.make_submission(
+            test_frame=full_bundle.test_frame,
+            test_candidates=test_candidates,
+            window_score=test_window_pred,
+            threshold=window_selection.best_window.best_threshold,
+            pred_price=refit_price.test_prediction,
+            datetime_col=datetime_col,
+            gate_probability=test_gate_prob,
+        )
+        exporter.export_power_submission(rerank_submission, "output_window_rerank.csv")
+
+    if window_selection.best_hybrid is not None:
+        logger.info("全量重训 hybrid residual rerank: %s", window_selection.best_hybrid.window_model_name)
+        residual_pred, _ = window_selector.refit_predict_window(
+            selected_model_name=window_selection.best_hybrid.window_model_name,
+            train_candidates=full_train_candidates,
+            test_candidates=test_candidates,
+            feature_cols=feature_cols,
+            target_mode="residual_profit",
+        )
+        hybrid_score = (
+            test_candidates["price_pred_profit"].values.astype(float)
+            + float(window_selection.best_hybrid.alpha) * residual_pred
+        )
+        hybrid_submission = window_selector.make_submission(
+            test_frame=full_bundle.test_frame,
+            test_candidates=test_candidates,
+            window_score=hybrid_score,
+            threshold=window_selection.best_hybrid.best_threshold,
+            pred_price=refit_price.test_prediction,
+            datetime_col=datetime_col,
+            gate_probability=test_gate_prob,
+        )
+        exporter.export_power_submission(hybrid_submission, "output_hybrid_residual.csv")
+
+    # =========================
+    # 5. 主提交文件选择
+    # =========================
+    if window_selection.final_mode == "hybrid_residual":
+        if hybrid_submission is None:
+            raise RuntimeError("final_mode=hybrid_residual，但 hybrid_submission 未生成。")
+        main_submission = hybrid_submission
+    elif window_selection.final_mode == "window_rerank":
+        if rerank_submission is None:
+            raise RuntimeError("final_mode=window_rerank，但 rerank_submission 未生成。")
+        main_submission = rerank_submission
+    else:
+        main_submission = price_only_submission
+
+    exporter.export_power_submission(main_submission, "output.csv")
+    logger.info("收益导向管线运行完成。最终提交: outputs/submissions/output.csv")
+
+
+def export_price_and_price_only_submission(
+    config,
+    exporter: ExperimentExporter,
+    test_frame: pd.DataFrame,
+    test_pred,
+    threshold: float,
+    price_filename: str,
+    submission_filename: str,
+) -> pd.DataFrame:
+    """导出预测价格文件，并用 fixed-window price-only 策略生成提交。"""
+    datetime_col = config.data.datetime_col
+    target_col = config.data.target_col
+    prediction_col = config.backtest.prediction_col
+    strategy_params = namespace_to_dict(config.backtest.strategy_params) or {}
+
+    price_pred_df = pd.DataFrame({datetime_col: test_frame[datetime_col].values, target_col: test_pred})
+    exporter.export_price_prediction_for_submission(price_pred_df, filename=price_filename)
+
+    strategy_input = pd.DataFrame({datetime_col: test_frame[datetime_col].values, prediction_col: test_pred})
     strategy = FixedWindowDailySpreadStrategy(
         datetime_col=datetime_col,
         prediction_col=prediction_col,
@@ -179,19 +384,11 @@ def main() -> None:
         charge_window_size=int(strategy_params.get("charge_window_size", 8)),
         discharge_window_size=int(strategy_params.get("discharge_window_size", 8)),
         power_abs=int(strategy_params.get("power_abs", 1000)),
-        min_predicted_profit=best_threshold,
+        min_predicted_profit=float(threshold),
     )
-
     submission_df = strategy.generate_actions(strategy_input)
-
-    exporter.export_power_submission(
-        submission_df,
-        filename="output.csv",
-    )
-
-    logger.info("管线运行完成。")
-    logger.info("价格预测文件: outputs/predictions/sklearn_baseline_output.csv")
-    logger.info("提交文件: outputs/submissions/output.csv")
+    exporter.export_power_submission(submission_df, filename=submission_filename)
+    return submission_df
 
 
 if __name__ == "__main__":

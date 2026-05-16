@@ -358,15 +358,59 @@ def build_basic_features(df: pd.DataFrame, datetime_col: str) -> pd.DataFrame:
 
 
 def fit_price_profile(df: pd.DataFrame, target_col: str) -> dict:
+    """
+    在训练部分上拟合历史价格画像。
+
+    注意：
+      - 这里可以使用训练集真实价格 A，因为这些画像只在训练部分拟合；
+      - apply 到验证集 / 测试集时只按 slot、dayofweek-slot、month-slot 做映射，
+        不会读取验证集 / 测试集真实价格；
+      - 独立脚本路径需要与模块化 FeatureEngineer 保持一致，补齐负电价和极端价画像。
+    """
+    tmp = df.copy()
+    price = pd.to_numeric(tmp[target_col], errors="coerce")
+
+    global_median = float(price.median())
+    global_p01 = float(price.quantile(0.01))
+    global_p99 = float(price.quantile(0.99))
+
+    tmp["is_negative_price"] = (price < 0).astype(float)
+    tmp["is_extreme_low_price"] = (price <= global_p01).astype(float)
+    tmp["is_extreme_high_price"] = (price >= global_p99).astype(float)
+
     return {
-        "global_median": float(df[target_col].median()),
-        "slot_median": df.groupby("slot")[target_col].median().to_dict(),
-        "dow_slot_median": df.groupby(["dayofweek", "slot"])[target_col].median().to_dict(),
-        "month_slot_median": df.groupby(["month", "slot"])[target_col].median().to_dict(),
+        "global_median": global_median,
+        "global_negative_rate": float(tmp["is_negative_price"].mean()),
+        "global_extreme_low_rate": float(tmp["is_extreme_low_price"].mean()),
+        "global_extreme_high_rate": float(tmp["is_extreme_high_price"].mean()),
+        "global_p01": global_p01,
+        "global_p99": global_p99,
+
+        "slot_median": tmp.groupby("slot")[target_col].median().to_dict(),
+        "dow_slot_median": tmp.groupby(["dayofweek", "slot"])[target_col].median().to_dict(),
+        "month_slot_median": tmp.groupby(["month", "slot"])[target_col].median().to_dict(),
+
+        "slot_negative_rate": tmp.groupby("slot")["is_negative_price"].mean().to_dict(),
+        "dow_slot_negative_rate": tmp.groupby(["dayofweek", "slot"])["is_negative_price"].mean().to_dict(),
+        "month_slot_negative_rate": tmp.groupby(["month", "slot"])["is_negative_price"].mean().to_dict(),
+
+        "slot_extreme_low_rate": tmp.groupby("slot")["is_extreme_low_price"].mean().to_dict(),
+        "dow_slot_extreme_low_rate": tmp.groupby(["dayofweek", "slot"])["is_extreme_low_price"].mean().to_dict(),
+        "month_slot_extreme_low_rate": tmp.groupby(["month", "slot"])["is_extreme_low_price"].mean().to_dict(),
+
+        "slot_extreme_high_rate": tmp.groupby("slot")["is_extreme_high_price"].mean().to_dict(),
+        "dow_slot_extreme_high_rate": tmp.groupby(["dayofweek", "slot"])["is_extreme_high_price"].mean().to_dict(),
+        "month_slot_extreme_high_rate": tmp.groupby(["month", "slot"])["is_extreme_high_price"].mean().to_dict(),
     }
 
 
 def apply_price_profile(df: pd.DataFrame, profile: dict) -> pd.DataFrame:
+    """
+    将训练部分拟合出的历史价格画像映射到当前 DataFrame。
+
+    所有画像特征都只依赖时间键：slot、dayofweek+slot、month+slot。
+    因此可安全用于验证集和测试集。
+    """
     df = df.copy()
     global_median = profile["global_median"]
 
@@ -396,10 +440,190 @@ def apply_price_profile(df: pd.DataFrame, profile: dict) -> pd.DataFrame:
     slot_rank = slot_profile.rank(pct=True).to_dict()
     df["price_profile_rank_by_slot"] = df["slot"].map(slot_rank).fillna(0.5)
 
+    # =========================
+    # 负电价历史画像
+    # =========================
+    global_neg_rate = profile.get("global_negative_rate", 0.0)
+
+    df["price_profile_negative_rate_slot"] = (
+        df["slot"].map(profile.get("slot_negative_rate", {})).fillna(global_neg_rate)
+    )
+
+    df["price_profile_negative_rate_dow_slot"] = [
+        profile.get("dow_slot_negative_rate", {}).get((dow, slot), global_neg_rate)
+        for dow, slot in zip(df["dayofweek"], df["slot"])
+    ]
+
+    df["price_profile_negative_rate_month_slot"] = [
+        profile.get("month_slot_negative_rate", {}).get((month, slot), global_neg_rate)
+        for month, slot in zip(df["month"], df["slot"])
+    ]
+
+    df["price_profile_negative_rate_blend"] = (
+        0.40 * df["price_profile_negative_rate_slot"]
+        + 0.35 * df["price_profile_negative_rate_dow_slot"]
+        + 0.25 * df["price_profile_negative_rate_month_slot"]
+    )
+
+    # =========================
+    # 极端低价 / 极端高价历史画像
+    # =========================
+    global_low_rate = profile.get("global_extreme_low_rate", 0.0)
+    global_high_rate = profile.get("global_extreme_high_rate", 0.0)
+
+    df["price_profile_extreme_low_rate_slot"] = (
+        df["slot"].map(profile.get("slot_extreme_low_rate", {})).fillna(global_low_rate)
+    )
+
+    df["price_profile_extreme_low_rate_dow_slot"] = [
+        profile.get("dow_slot_extreme_low_rate", {}).get((dow, slot), global_low_rate)
+        for dow, slot in zip(df["dayofweek"], df["slot"])
+    ]
+
+    df["price_profile_extreme_low_rate_month_slot"] = [
+        profile.get("month_slot_extreme_low_rate", {}).get((month, slot), global_low_rate)
+        for month, slot in zip(df["month"], df["slot"])
+    ]
+
+    df["price_profile_extreme_low_rate_blend"] = (
+        0.40 * df["price_profile_extreme_low_rate_slot"]
+        + 0.35 * df["price_profile_extreme_low_rate_dow_slot"]
+        + 0.25 * df["price_profile_extreme_low_rate_month_slot"]
+    )
+
+    df["price_profile_extreme_high_rate_slot"] = (
+        df["slot"].map(profile.get("slot_extreme_high_rate", {})).fillna(global_high_rate)
+    )
+
+    df["price_profile_extreme_high_rate_dow_slot"] = [
+        profile.get("dow_slot_extreme_high_rate", {}).get((dow, slot), global_high_rate)
+        for dow, slot in zip(df["dayofweek"], df["slot"])
+    ]
+
+    df["price_profile_extreme_high_rate_month_slot"] = [
+        profile.get("month_slot_extreme_high_rate", {}).get((month, slot), global_high_rate)
+        for month, slot in zip(df["month"], df["slot"])
+    ]
+
+    df["price_profile_extreme_high_rate_blend"] = (
+        0.40 * df["price_profile_extreme_high_rate_slot"]
+        + 0.35 * df["price_profile_extreme_high_rate_dow_slot"]
+        + 0.25 * df["price_profile_extreme_high_rate_month_slot"]
+    )
+
     return df
 
+def get_nwp_slot_features(
+    config: dict,
+    available_columns=None,
+    nwp_builder=None,
+) -> list[str]:
+    """
+    返回真正进入价格模型矩阵的 NWP slot 特征列。
 
-def get_model_features(config: dict) -> list[str]:
+    修复点：
+    旧逻辑只读取 config.competition_features.nwp_slot_feature_cols。
+    如果 config 没有手动列出全部 NWP 特征，模型通常只看到 nwp_missing_flag，
+    即 NWP 列虽然已经 merge 到 DataFrame，却没有进入 prepare_matrix() 的白名单。
+
+    优先级：
+      1. config.competition_features.nwp_slot_feature_cols
+         适合你手动精选少量物理特征；
+      2. nwp_builder.get_slot_feature_cols()
+         config 为空时，自动使用 parquet / builder 中的全部 slot 特征；
+      3. available_columns 自动发现
+         兜底识别已经 merge 到 DataFrame 的 NWP 列。
+
+    注意：
+      - nwp_missing_flag 会单独加入；
+      - date、slot、valid_time_utc、valid_time_local 等辅助列不会进入模型；
+      - 如果传入 available_columns，会自动过滤当前 DataFrame 中不存在的列。
+    """
+    if not bool(get_nested(config, ["nwp", "enabled"], False)):
+        return []
+
+    cfg_cols = get_nested(
+        config,
+        ["competition_features", "nwp_slot_feature_cols"],
+        [],
+    ) or []
+
+    nwp_cols = list(cfg_cols)
+
+    # config 没有手动列出时，优先从 builder 读取真实构建出的 NWP 列。
+    if not nwp_cols and nwp_builder is not None:
+        nwp_cols = list(nwp_builder.get_slot_feature_cols())
+
+    # 最后兜底：从已 merge 的 DataFrame 列名中自动发现 NWP 特征。
+    if not nwp_cols and available_columns is not None:
+        exclude = {
+            "times", "A", "date", "slot",
+            "hour", "minute", "day", "month", "dayofweek",
+            "is_weekend", "nwp_missing_flag",
+            "valid_time_utc", "valid_time_local",
+        }
+
+        known_nwp_prefixes = (
+            "u100_", "v100_", "t2m_", "tp_", "tcc_", "sp_", "ghi_",
+            "wind_", "effective_ghi", "cooling_", "heating_",
+            "is_heavy_cloud",
+        )
+
+        known_nwp_exact = {
+            "wind_speed_100m",
+            "wind_power_proxy",
+            "wind_dir_sin",
+            "wind_dir_cos",
+            "effective_ghi",
+            "t2m_celsius",
+            "cooling_load_proxy",
+            "heating_load_proxy",
+            "is_heavy_cloud",
+        }
+
+        nwp_cols = [
+            c for c in available_columns
+            if c not in exclude
+            and (
+                c.startswith(known_nwp_prefixes)
+                or c in known_nwp_exact
+            )
+        ]
+
+    # 辅助缺失标记单独加入。它本身不是气象物理量，但对缺失日期有用。
+    nwp_cols.append("nwp_missing_flag")
+
+    # 去重并保持顺序。
+    nwp_cols = list(dict.fromkeys(nwp_cols))
+
+    # 避免 datetime / object 辅助列进入模型。
+    forbidden_aux_cols = {
+        "date",
+        "slot",
+        "valid_time_utc",
+        "valid_time_local",
+    }
+    nwp_cols = [c for c in nwp_cols if c not in forbidden_aux_cols]
+
+    if available_columns is not None:
+        nwp_cols = [c for c in nwp_cols if c in available_columns]
+
+    return nwp_cols
+
+
+def get_model_features(
+    config: dict,
+    available_columns=None,
+    nwp_builder=None,
+) -> list[str]:
+    """
+    构造价格模型特征白名单。
+
+    关键修复：
+    当 nwp.enabled=true 时，NWP slot 特征必须进入 features。
+    否则它们虽然存在于 DataFrame 中，但 prepare_matrix() 不会取这些列，
+    模型实际只会看到非 NWP 特征，甚至只看到 nwp_missing_flag。
+    """
     raw_feature_cols = get_nested(
         config,
         ["competition_features", "raw_feature_cols"],
@@ -470,21 +694,29 @@ def get_model_features(config: dict) -> list[str]:
         "price_profile_dow_slot_minus_slot",
         "price_profile_month_slot_minus_slot",
         "price_profile_rank_by_slot",
+
+        # 负电价历史画像。蒙西负电价不是脏数据，而是重要低价/充电机会信号。
+        "price_profile_negative_rate_slot",
+        "price_profile_negative_rate_dow_slot",
+        "price_profile_negative_rate_month_slot",
+        "price_profile_negative_rate_blend",
+
+        # 极端低价 / 极端高价历史画像。
+        "price_profile_extreme_low_rate_slot",
+        "price_profile_extreme_low_rate_dow_slot",
+        "price_profile_extreme_low_rate_month_slot",
+        "price_profile_extreme_low_rate_blend",
+        "price_profile_extreme_high_rate_slot",
+        "price_profile_extreme_high_rate_dow_slot",
+        "price_profile_extreme_high_rate_month_slot",
+        "price_profile_extreme_high_rate_blend",
     ]
 
-    # 第一阶段只把 slot 级 NWP 特征接入价格模型；
-    # day 级 NWP 特征暂不进入 window rerank，避免一次改动过多。
-    nwp_slot_features: list[str] = []
-    if bool(get_nested(config, ["nwp", "enabled"], False)):
-        nwp_slot_features = list(
-            get_nested(
-                config,
-                ["competition_features", "nwp_slot_feature_cols"],
-                [],
-            )
-        )
-        if "nwp_missing_flag" not in nwp_slot_features:
-            nwp_slot_features.append("nwp_missing_flag")
+    nwp_slot_features = get_nwp_slot_features(
+        config=config,
+        available_columns=available_columns,
+        nwp_builder=nwp_builder,
+    )
 
     features = (
         list(raw_feature_cols)
@@ -496,6 +728,12 @@ def get_model_features(config: dict) -> list[str]:
         + profile_features
         + nwp_slot_features
     )
+
+    # 去重，防止手动 config 与自动 builder 重复。
+    features = list(dict.fromkeys(features))
+
+    if available_columns is not None:
+        features = [c for c in features if c in available_columns]
 
     forbidden_keywords = get_nested(config, ["competition_features", "forbidden_keywords"], ["实际值"])
     bad = [c for c in features if any(k in c for k in forbidden_keywords)]
@@ -521,6 +759,70 @@ def prepare_matrix(
 
     X = X.fillna(fill_values)
     return X, fill_values
+
+
+def check_nwp_features_used(
+    stage: str,
+    frame: pd.DataFrame,
+    features: list[str],
+    nwp_builder=None,
+) -> None:
+    """
+    硬检查：确认 NWP 列不仅存在于 DataFrame 中，而且真实进入模型特征白名单。
+
+    目标日志：
+      frame_nwp_cols > 0 且 used_nwp_cols > 1
+
+    如果 frame 中有大量 NWP 列，但 features 里只有 nwp_missing_flag，
+    说明气象特征仍然被 prepare_matrix() 白名单过滤掉，必须立刻报错。
+    """
+    if nwp_builder is not None:
+        expected_nwp_cols = list(nwp_builder.get_slot_feature_cols())
+    else:
+        expected_nwp_cols = []
+
+    if not expected_nwp_cols:
+        known_nwp_prefixes = (
+            "u100_", "v100_", "t2m_", "tp_", "tcc_", "sp_", "ghi_",
+            "wind_", "effective_ghi", "cooling_", "heating_",
+            "is_heavy_cloud",
+        )
+        known_nwp_exact = {
+            "wind_speed_100m",
+            "wind_power_proxy",
+            "wind_dir_sin",
+            "wind_dir_cos",
+            "effective_ghi",
+            "t2m_celsius",
+            "cooling_load_proxy",
+            "heating_load_proxy",
+            "is_heavy_cloud",
+        }
+        expected_nwp_cols = [
+            c for c in frame.columns
+            if c.startswith(known_nwp_prefixes) or c in known_nwp_exact
+        ]
+
+    frame_nwp_cols = [c for c in expected_nwp_cols if c in frame.columns]
+    used_nwp_cols = [c for c in features if c in frame_nwp_cols]
+    used_missing_flag = "nwp_missing_flag" in features
+
+    print(
+        f"[NWP-FEATURE-CHECK] {stage}: "
+        f"frame_nwp_cols={len(frame_nwp_cols)}, "
+        f"used_nwp_cols={len(used_nwp_cols)}, "
+        f"used_nwp_missing_flag={int(used_missing_flag)}"
+    )
+    if used_nwp_cols:
+        print(f"[NWP-FEATURE-CHECK] {stage}: used_nwp_cols_sample={used_nwp_cols[:20]}")
+
+    if frame_nwp_cols and len(used_nwp_cols) == 0:
+        raise RuntimeError(
+            f"{stage}: NWP 物理特征已存在于 DataFrame，但没有进入模型 features。"
+            f"frame_nwp_cols={len(frame_nwp_cols)}, used_nwp_cols={len(used_nwp_cols)}"
+        )
+
+
 
 
 # =========================
@@ -959,6 +1261,26 @@ def get_window_curve_cols(df: pd.DataFrame) -> list[str]:
         "renewable_ratio",
         "price_profile_blend",
         "price_profile_rank_by_slot",
+        "price_profile_negative_rate_blend",
+        "price_profile_extreme_low_rate_blend",
+        "price_profile_extreme_high_rate_blend",
+
+        # NWP slot 级曲线特征：只选物理意义强、可做窗口统计的少量列，
+        # 避免把所有 NWP 统计列都展开成窗口特征导致过拟合。
+        "wind_speed_100m",
+        "wind_power_proxy",
+        "wind_speed_100m_daily_z",
+        "wind_speed_100m_daily_rank_pct",
+        "effective_ghi",
+        "effective_ghi_daily_z",
+        "effective_ghi_daily_rank_pct",
+        "ghi_mean",
+        "tcc_mean",
+        "is_heavy_cloud",
+        "t2m_celsius",
+        "cooling_load_proxy",
+        "heating_load_proxy",
+
         "系统负荷预测值_daily_z",
         "风光总加预测值_daily_z",
         "net_load_pred_daily_z",
@@ -1393,7 +1715,17 @@ def main():
     train_part = apply_price_profile(train_part, profile_for_val)
     val_part = apply_price_profile(val_part, profile_for_val)
 
-    features = get_model_features(config)
+    features = get_model_features(
+        config=config,
+        available_columns=train_part.columns,
+        nwp_builder=nwp_builder,
+    )
+    check_nwp_features_used(
+        stage="validation",
+        frame=train_part,
+        features=features,
+        nwp_builder=nwp_builder,
+    )
     print(f"[features] price model 特征数量: {len(features)}")
     print("[features] 安全检查通过：显式特征，不包含实际值列。")
 
@@ -1677,6 +2009,19 @@ def main():
         name="test",
     )
     df_test_full = apply_price_profile(df_test_full, profile_full)
+
+    check_nwp_features_used(
+        stage="full_train",
+        frame=df_train_full,
+        features=features,
+        nwp_builder=nwp_builder,
+    )
+    check_nwp_features_used(
+        stage="test",
+        frame=df_test_full,
+        features=features,
+        nwp_builder=nwp_builder,
+    )
 
     X_full, full_fill_values = prepare_matrix(df_train_full, features)
     y_full = df_train_full[target_col].values

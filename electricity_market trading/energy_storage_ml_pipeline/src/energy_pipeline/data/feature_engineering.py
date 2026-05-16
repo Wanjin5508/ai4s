@@ -185,11 +185,44 @@ class FeatureEngineer:
     def fit_price_profile(self, df: pd.DataFrame) -> dict:
         target_col = self.config.data.target_col
 
+        tmp = df.copy()
+        price = pd.to_numeric(tmp[target_col], errors="coerce")
+
+        # 注意：
+        # 这里仅用训练集真实价格构造历史画像；
+        # apply 到验证/测试时只按 slot/dow/month 映射，不使用验证/测试真实 A。
+        global_median = float(price.median())
+
+        global_p01 = float(price.quantile(0.01))
+        global_p99 = float(price.quantile(0.99))
+
+        tmp["is_negative_price"] = (price < 0).astype(float)
+        tmp["is_extreme_low_price"] = (price <= global_p01).astype(float)
+        tmp["is_extreme_high_price"] = (price >= global_p99).astype(float)
+
         return {
-            "global_median": float(df[target_col].median()),
-            "slot_median": df.groupby("slot")[target_col].median().to_dict(),
-            "dow_slot_median": df.groupby(["dayofweek", "slot"])[target_col].median().to_dict(),
-            "month_slot_median": df.groupby(["month", "slot"])[target_col].median().to_dict(),
+            "global_median": global_median,
+            "global_negative_rate": float(tmp["is_negative_price"].mean()),
+            "global_extreme_low_rate": float(tmp["is_extreme_low_price"].mean()),
+            "global_extreme_high_rate": float(tmp["is_extreme_high_price"].mean()),
+            "global_p01": global_p01,
+            "global_p99": global_p99,
+
+            "slot_median": tmp.groupby("slot")[target_col].median().to_dict(),
+            "dow_slot_median": tmp.groupby(["dayofweek", "slot"])[target_col].median().to_dict(),
+            "month_slot_median": tmp.groupby(["month", "slot"])[target_col].median().to_dict(),
+
+            "slot_negative_rate": tmp.groupby("slot")["is_negative_price"].mean().to_dict(),
+            "dow_slot_negative_rate": tmp.groupby(["dayofweek", "slot"])["is_negative_price"].mean().to_dict(),
+            "month_slot_negative_rate": tmp.groupby(["month", "slot"])["is_negative_price"].mean().to_dict(),
+
+            "slot_extreme_low_rate": tmp.groupby("slot")["is_extreme_low_price"].mean().to_dict(),
+            "dow_slot_extreme_low_rate": tmp.groupby(["dayofweek", "slot"])["is_extreme_low_price"].mean().to_dict(),
+            "month_slot_extreme_low_rate": tmp.groupby(["month", "slot"])["is_extreme_low_price"].mean().to_dict(),
+
+            "slot_extreme_high_rate": tmp.groupby("slot")["is_extreme_high_price"].mean().to_dict(),
+            "dow_slot_extreme_high_rate": tmp.groupby(["dayofweek", "slot"])["is_extreme_high_price"].mean().to_dict(),
+            "month_slot_extreme_high_rate": tmp.groupby(["month", "slot"])["is_extreme_high_price"].mean().to_dict(),
         }
 
     def apply_price_profile(self, df: pd.DataFrame, profile: dict) -> pd.DataFrame:
@@ -222,10 +255,80 @@ class FeatureEngineer:
             df["price_profile_month_slot"] - df["price_profile_slot"]
         )
 
-        # slot 历史价格画像在一天 96 个点中的相对排序。
         slot_profile = pd.Series(profile["slot_median"])
         slot_rank = slot_profile.rank(pct=True).to_dict()
         df["price_profile_rank_by_slot"] = df["slot"].map(slot_rank).fillna(0.5)
+
+        # =========================
+        # 负电价历史画像
+        # =========================
+        global_neg_rate = profile.get("global_negative_rate", 0.0)
+
+        df["price_profile_negative_rate_slot"] = (
+            df["slot"].map(profile.get("slot_negative_rate", {})).fillna(global_neg_rate)
+        )
+
+        df["price_profile_negative_rate_dow_slot"] = [
+            profile.get("dow_slot_negative_rate", {}).get((dow, slot), global_neg_rate)
+            for dow, slot in zip(df["dayofweek"], df["slot"])
+        ]
+
+        df["price_profile_negative_rate_month_slot"] = [
+            profile.get("month_slot_negative_rate", {}).get((month, slot), global_neg_rate)
+            for month, slot in zip(df["month"], df["slot"])
+        ]
+
+        df["price_profile_negative_rate_blend"] = (
+            0.40 * df["price_profile_negative_rate_slot"]
+            + 0.35 * df["price_profile_negative_rate_dow_slot"]
+            + 0.25 * df["price_profile_negative_rate_month_slot"]
+        )
+
+        # =========================
+        # 极端低价 / 极端高价历史画像
+        # =========================
+        global_low_rate = profile.get("global_extreme_low_rate", 0.0)
+        global_high_rate = profile.get("global_extreme_high_rate", 0.0)
+
+        df["price_profile_extreme_low_rate_slot"] = (
+            df["slot"].map(profile.get("slot_extreme_low_rate", {})).fillna(global_low_rate)
+        )
+
+        df["price_profile_extreme_low_rate_dow_slot"] = [
+            profile.get("dow_slot_extreme_low_rate", {}).get((dow, slot), global_low_rate)
+            for dow, slot in zip(df["dayofweek"], df["slot"])
+        ]
+
+        df["price_profile_extreme_low_rate_month_slot"] = [
+            profile.get("month_slot_extreme_low_rate", {}).get((month, slot), global_low_rate)
+            for month, slot in zip(df["month"], df["slot"])
+        ]
+
+        df["price_profile_extreme_low_rate_blend"] = (
+            0.40 * df["price_profile_extreme_low_rate_slot"]
+            + 0.35 * df["price_profile_extreme_low_rate_dow_slot"]
+            + 0.25 * df["price_profile_extreme_low_rate_month_slot"]
+        )
+
+        df["price_profile_extreme_high_rate_slot"] = (
+            df["slot"].map(profile.get("slot_extreme_high_rate", {})).fillna(global_high_rate)
+        )
+
+        df["price_profile_extreme_high_rate_dow_slot"] = [
+            profile.get("dow_slot_extreme_high_rate", {}).get((dow, slot), global_high_rate)
+            for dow, slot in zip(df["dayofweek"], df["slot"])
+        ]
+
+        df["price_profile_extreme_high_rate_month_slot"] = [
+            profile.get("month_slot_extreme_high_rate", {}).get((month, slot), global_high_rate)
+            for month, slot in zip(df["month"], df["slot"])
+        ]
+
+        df["price_profile_extreme_high_rate_blend"] = (
+            0.40 * df["price_profile_extreme_high_rate_slot"]
+            + 0.35 * df["price_profile_extreme_high_rate_dow_slot"]
+            + 0.25 * df["price_profile_extreme_high_rate_month_slot"]
+        )
 
         return df
 
@@ -234,6 +337,32 @@ class FeatureEngineer:
     # =========================
     def get_model_features(self) -> list[str]:
         raw_feature_cols = list(self.config.competition_features.raw_feature_cols)
+        anomaly_features = []
+
+        anomaly_cfg = getattr(self.config, "anomaly", None)
+        anomaly_enabled = bool(getattr(anomaly_cfg, "enabled", False))
+
+        if anomaly_enabled:
+            add_indicator_features = bool(
+                getattr(anomaly_cfg, "add_indicator_features", True)
+            )
+            add_robust_z_features = bool(
+                getattr(anomaly_cfg, "add_robust_z_features", True)
+            )
+
+            for col in raw_feature_cols:
+                if add_indicator_features:
+                    anomaly_features.extend(
+                        [
+                            f"{col}_was_missing",
+                            f"{col}_is_low_outlier",
+                            f"{col}_is_high_outlier",
+                            f"{col}_is_outlier",
+                        ]
+                    )
+
+                if add_robust_z_features:
+                    anomaly_features.append(f"{col}_robust_z")
 
         time_features = [
             "hour",
@@ -323,6 +452,24 @@ class FeatureEngineer:
             "price_profile_dow_slot_minus_slot",
             "price_profile_month_slot_minus_slot",
             "price_profile_rank_by_slot",
+
+            # 负电价历史画像
+            "price_profile_negative_rate_slot",
+            "price_profile_negative_rate_dow_slot",
+            "price_profile_negative_rate_month_slot",
+            "price_profile_negative_rate_blend",
+
+            # 极端低价历史画像
+            "price_profile_extreme_low_rate_slot",
+            "price_profile_extreme_low_rate_dow_slot",
+            "price_profile_extreme_low_rate_month_slot",
+            "price_profile_extreme_low_rate_blend",
+
+            # 极端高价历史画像
+            "price_profile_extreme_high_rate_slot",
+            "price_profile_extreme_high_rate_dow_slot",
+            "price_profile_extreme_high_rate_month_slot",
+            "price_profile_extreme_high_rate_blend",
         ]
         
         # ── NWP slot 级气象特征 ─────────────────────────────
@@ -351,6 +498,7 @@ class FeatureEngineer:
 
         features = (
             raw_feature_cols
+            + anomaly_features
             + time_features
             + system_features
             + context_features
@@ -358,6 +506,7 @@ class FeatureEngineer:
             + interaction_features
             + profile_features
             + nwp_slot_features
+
         )
 
         forbidden_keywords = list(

@@ -49,7 +49,7 @@ data:
   fill_method: none # ffill
 
 nwp:
-  enabled: true
+  enabled: false
   dir: "data/external/all_nc"
   parquet_dir: "data/processed/nwp"
   force_rebuild: true  # 是否强制重建 NWP 特征，默认 false 以节省时间。只有在 nc 文件更新或新增时才需要设置为 true。
@@ -103,6 +103,16 @@ evaluation:
   metrics: [rmse, mae, mape]
   select_by: rmse
   lower_is_better: true
+
+feature_flags:
+  use_market_logic_features: true
+  use_market_logic_context_features: true
+  use_market_logic_rank_features: true
+  use_market_logic_interactions: true
+
+experiment:
+  name: v4_1_market_logic
+  compare_with_baseline_features: true
 
 backtest:
   prediction_col: pred_price

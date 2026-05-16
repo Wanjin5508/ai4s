@@ -20,11 +20,46 @@ from __future__ import annotations
 import numpy as np
 import pandas as pd
 
+from ..features.market_logic import (
+    add_market_logic_features,
+    get_market_logic_context_cols,
+    get_market_logic_feature_cols,
+    get_market_logic_interaction_cols,
+    get_market_logic_rank_cols,
+)
+
 
 class FeatureEngineer:
     def __init__(self, config, nwp_builder=None):
         self.config = config
         self.nwp_builder = nwp_builder
+        
+    # =========================
+    # v4.1 feature flags
+    # =========================
+    def _feature_flag(self, name: str, default: bool = True) -> bool:
+        """
+        从 config.feature_flags 读取特征开关。
+
+        如果 config.yaml 里暂时没有 feature_flags，则使用 default。
+        这样可以保证旧配置文件仍然能运行。
+        """
+        feature_flags = getattr(self.config, "feature_flags", None)
+        if feature_flags is None:
+            return default
+        return bool(getattr(feature_flags, name, default))
+
+    def _use_market_logic_features(self) -> bool:
+        return self._feature_flag("use_market_logic_features", True)
+
+    def _use_market_logic_context_features(self) -> bool:
+        return self._feature_flag("use_market_logic_context_features", True)
+
+    def _use_market_logic_rank_features(self) -> bool:
+        return self._feature_flag("use_market_logic_rank_features", True)
+
+    def _use_market_logic_interactions(self) -> bool:
+        return self._feature_flag("use_market_logic_interactions", True)
 
     # =========================
     # 主特征构造入口
@@ -33,6 +68,14 @@ class FeatureEngineer:
         output = df.copy()
         output = self.add_time_features(output)
         output = self.add_power_system_features(output)
+
+        # v4.1: 在基础电力系统特征之后，加入市场逻辑特征。
+        # 原因：
+        # - market_logic 会复用 net_load_pred / supply_demand_gap 等旧特征；
+        # - 后续 intraday context / rank / interaction 会继续基于 market_logic 特征派生。
+        if self._use_market_logic_features():
+            output = add_market_logic_features(output)
+
         output = self.add_intraday_context_features(output)
         output = self.add_intraday_rank_features(output)
         output = self.add_interaction_features(output)
@@ -119,6 +162,13 @@ class FeatureEngineer:
             "supply_demand_gap",
         ]
 
+        # v4.1: 对竞价空间、火电需求压力、新能源过剩程度做日内上下文统计。
+        # 这些变量真正决定套利窗口的相对位置，因此必须做 daily_z / rank / diff。
+        if self._use_market_logic_features() and self._use_market_logic_context_features():
+            context_cols.extend(
+                [col for col in get_market_logic_context_cols() if col in df.columns]
+            )
+
         for col in context_cols:
             daily_mean = df.groupby("date_tmp")[col].transform("mean")
             daily_std = df.groupby("date_tmp")[col].transform("std").replace(0, np.nan)
@@ -153,6 +203,16 @@ class FeatureEngineer:
             "renewable_ratio",
         ]
 
+        # v4.1: 新增市场逻辑变量的日内排序。
+        # 例如：
+        # - bidding_space 当日最低窗口更可能适合充电；
+        # - bidding_space 当日最高窗口更可能适合放电；
+        # - zero_marginal_ratio 高时更可能出现低价/负价。
+        if self._use_market_logic_features() and self._use_market_logic_rank_features():
+            rank_cols.extend(
+                [col for col in get_market_logic_rank_cols() if col in df.columns]
+            )
+
         for col in rank_cols:
             df[f"{col}_daily_rank_pct"] = df.groupby("date_tmp")[col].rank(pct=True)
 
@@ -176,6 +236,25 @@ class FeatureEngineer:
         df["renewable_ratio_x_slot_sin"] = df["renewable_ratio"] * df["slot_sin"]
         df["renewable_ratio_x_slot_cos"] = df["renewable_ratio"] * df["slot_cos"]
         df["supply_gap_x_is_peak_hour"] = df["supply_demand_gap"] * df["is_peak_hour"]
+
+        # v4.1: 市场逻辑特征与日内时段/峰段的交互。
+        # 电价不是只由供需压力决定，也强烈依赖“同样的供需压力发生在一天中的哪个时段”。
+        if self._use_market_logic_features() and self._use_market_logic_interactions():
+            if "bidding_space" in df.columns:
+                df["bidding_space_x_slot_sin"] = df["bidding_space"] * df["slot_sin"]
+                df["bidding_space_x_slot_cos"] = df["bidding_space"] * df["slot_cos"]
+
+            if "thermal_need_ratio" in df.columns:
+                df["thermal_need_x_is_peak_hour"] = df["thermal_need_ratio"] * df["is_peak_hour"]
+
+            if "zero_marginal_ratio" in df.columns:
+                df["zero_marginal_x_slot_sin"] = df["zero_marginal_ratio"] * df["slot_sin"]
+                df["zero_marginal_x_slot_cos"] = df["zero_marginal_ratio"] * df["slot_cos"]
+
+            if "renewable_surplus_score" in df.columns:
+                df["renewable_surplus_x_is_peak_hour"] = (
+                    df["renewable_surplus_score"] * df["is_peak_hour"]
+                )
 
         return df
 
@@ -395,6 +474,10 @@ class FeatureEngineer:
             "non_market_load_ratio",
             "wind_pv_consistency_gap",
         ]
+        
+        market_logic_features = []
+        if self._use_market_logic_features():
+            market_logic_features = get_market_logic_feature_cols()
 
         context_base_cols = [
             "系统负荷预测值",
@@ -404,6 +487,9 @@ class FeatureEngineer:
             "net_load_pred",
             "supply_demand_gap",
         ]
+
+        if self._use_market_logic_features() and self._use_market_logic_context_features():
+            context_base_cols.extend(get_market_logic_context_cols())
 
         context_features = []
         for col in context_base_cols:
@@ -419,14 +505,19 @@ class FeatureEngineer:
                 ]
             )
 
-        rank_features = []
-        for col in [
+        rank_base_cols = [
             "系统负荷预测值",
             "风光总加预测值",
             "net_load_pred",
             "supply_demand_gap",
             "renewable_ratio",
-        ]:
+        ]
+
+        if self._use_market_logic_features() and self._use_market_logic_rank_features():
+            rank_base_cols.extend(get_market_logic_rank_cols())
+
+        rank_features = []
+        for col in rank_base_cols:
             rank_features.extend(
                 [
                     f"{col}_daily_rank_pct",
@@ -442,6 +533,9 @@ class FeatureEngineer:
             "renewable_ratio_x_slot_cos",
             "supply_gap_x_is_peak_hour",
         ]
+
+        if self._use_market_logic_features() and self._use_market_logic_interactions():
+            interaction_features.extend(get_market_logic_interaction_cols())
 
         profile_features = [
             "price_profile_slot",
@@ -497,16 +591,14 @@ class FeatureEngineer:
             nwp_slot_features = list(dict.fromkeys(nwp_slot_features))
 
         features = (
-            raw_feature_cols
-            + anomaly_features
+            list(raw_feature_cols)
             + time_features
             + system_features
+            + market_logic_features
             + context_features
             + rank_features
             + interaction_features
             + profile_features
-            + nwp_slot_features
-
         )
 
         forbidden_keywords = list(

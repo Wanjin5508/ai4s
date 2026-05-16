@@ -403,6 +403,15 @@ def run_feature_compare_price_only_pipeline(
     logger = get_logger("profit_pipeline.feature_compare")
     original_feature_set_name = str(get_config(config, "profit_pipeline.feature_set_name", "full"))
     datetime_col = config.data.datetime_col
+    nwp_enabled = bool(get_config(config, "nwp.enabled", False))
+
+    logger.info(
+        "feature compare 启动: nwp.enabled=%s, feature_sets=%s",
+        nwp_enabled,
+        feature_set_names,
+    )
+    if not nwp_enabled:
+        logger.info("当前为非气象实验：compact preset 不会包含 NWP 特征。")
 
     results: dict[str, dict] = {}
     summary_rows: list[dict] = []

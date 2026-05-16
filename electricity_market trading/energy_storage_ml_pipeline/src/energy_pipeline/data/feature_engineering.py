@@ -121,6 +121,19 @@ class FeatureEngineer:
     def _make_rank_feature_cols(base_cols: list[str]) -> list[str]:
         return [f"{col}_{suffix}" for col in base_cols for suffix in RANK_SUFFIXES]
 
+    def _get_nwp_slot_feature_cols_from_available(self, available_cols: list[str]) -> list[str]:
+        nwp_cfg = getattr(self.config, "nwp", None)
+        nwp_enabled = bool(getattr(nwp_cfg, "enabled", False)) if nwp_cfg is not None else False
+        if not nwp_enabled:
+            return []
+
+        available = set(available_cols)
+        cfg_cols = list(getattr(self.config.competition_features, "nwp_slot_feature_cols", []))
+        nwp_cols = [col for col in cfg_cols if col in available]
+        if "nwp_missing_flag" in available:
+            nwp_cols.append("nwp_missing_flag")
+        return self._dedupe_keep_order(nwp_cols)
+
     def get_feature_set_columns(
         self,
         available_cols: list[str],
@@ -135,14 +148,19 @@ class FeatureEngineer:
         rank_cols = [
             col for col in self._make_rank_feature_cols(D_RANK_BASE_COLS) if col in available
         ]
+        nwp_cols = self._get_nwp_slot_feature_cols_from_available(available_cols)
+        compact_include_nwp = bool(
+            getattr(getattr(self.config, "profit_pipeline", None), "compact_include_nwp_when_enabled", True)
+        )
+        compact_tail_cols = nwp_cols if compact_include_nwp else []
 
         presets = {
             "full": list(available_cols),
             "A_raw_forecast": raw_cols,
-            "B_raw_time": raw_cols + time_cols,
-            "C_market_core_compact": raw_cols + time_cols + core_cols,
-            "D_rank_compact_40": raw_cols + time_cols + core_cols + rank_cols,
-            "D_market_rank_compact": raw_cols + time_cols + core_cols + rank_cols,
+            "B_raw_time": raw_cols + time_cols + compact_tail_cols,
+            "C_market_core_compact": raw_cols + time_cols + core_cols + compact_tail_cols,
+            "D_rank_compact_40": raw_cols + time_cols + core_cols + rank_cols + compact_tail_cols,
+            "D_market_rank_compact": raw_cols + time_cols + core_cols + rank_cols + compact_tail_cols,
         }
 
         if feature_set_name not in presets:

@@ -143,6 +143,7 @@ profit_pipeline:
   algorithm:  v2_price_only
   final_mode: price_only  # auto / price_only / window_rerank / hybrid_residual
   feature_set_name: D_rank_compact_40
+  compact_include_nwp_when_enabled: true
 
   compare_feature_sets:
     enabled: true

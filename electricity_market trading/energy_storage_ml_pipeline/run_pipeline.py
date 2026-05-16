@@ -149,8 +149,22 @@ def run_legacy_rmse_pipeline(config) -> None:
 def run_profit_pipeline(config, algorithm: str) -> None:
     """运行 v2/v3/v3.1 收益导向统一管线。"""
     logger = get_logger("profit_pipeline")
-    data_pipeline = DataPipeline(config)
     exporter = ExperimentExporter(config)
+
+    compare_enabled = bool(get_config(config, "profit_pipeline.compare_feature_sets.enabled", False))
+    compare_names = _config_to_list(
+        get_config(config, "profit_pipeline.compare_feature_sets.names", []),
+        "profit_pipeline.compare_feature_sets.names",
+    )
+    if algorithm == "v2_price_only" and compare_enabled and compare_names:
+        run_feature_compare_price_only_pipeline(
+            config=config,
+            exporter=exporter,
+            feature_set_names=compare_names,
+        )
+        return
+
+    data_pipeline = DataPipeline(config)
 
     datetime_col = config.data.datetime_col
     target_col = config.data.target_col
@@ -378,6 +392,229 @@ def run_profit_pipeline(config, algorithm: str) -> None:
 
     exporter.export_power_submission(main_submission, "output.csv")
     logger.info("收益导向管线运行完成。最终提交: outputs/submissions/output.csv")
+
+
+def run_feature_compare_price_only_pipeline(
+    config,
+    exporter: ExperimentExporter,
+    feature_set_names: list[str],
+) -> None:
+    """在正式 pipeline 中对多个 compact feature preset 做收益导向选模，并可选生成按天融合提交。"""
+    logger = get_logger("profit_pipeline.feature_compare")
+    original_feature_set_name = str(get_config(config, "profit_pipeline.feature_set_name", "full"))
+    datetime_col = config.data.datetime_col
+
+    results: dict[str, dict] = {}
+    summary_rows: list[dict] = []
+
+    for feature_set_name in feature_set_names:
+        config.profit_pipeline.feature_set_name = feature_set_name
+        logger.info("运行 feature_set=%s", feature_set_name)
+
+        data_pipeline = DataPipeline(config)
+        dataset = data_pipeline.build_validation_dataset()
+        log_nwp_dataset_check(logger=logger, config=config, dataset=dataset, name=f"validation_{feature_set_name}")
+
+        cv_datasets = None
+        if bool(get_config(config, "profit_pipeline.validation.rolling.enabled", False)):
+            cv_datasets = data_pipeline.build_rolling_validation_datasets()
+            logger.info("%s rolling validation 折数: %s", feature_set_name, len(cv_datasets))
+
+        price_selector = ProfitPriceSelector(config)
+        price_result = price_selector.fit_select(dataset, cv_datasets=cv_datasets)
+        best_price = price_result.best
+
+        safe_name = _safe_feature_set_name(feature_set_name)
+        exporter.export_dataframe(
+            pd.DataFrame([asdict(r) for r in price_result.candidates]),
+            "reports",
+            f"profit_price_model_selection_{safe_name}.csv",
+        )
+        if price_result.cv_report is not None:
+            exporter.export_dataframe(
+                price_result.cv_report,
+                "reports",
+                f"profit_price_model_selection_cv_detail_{safe_name}.csv",
+            )
+        exporter.export_json(
+            {"feature_set_name": feature_set_name, "best_price_candidate": asdict(best_price)},
+            "reports",
+            f"best_price_candidate_{safe_name}.json",
+        )
+
+        full_bundle = data_pipeline.build_full_train_and_test()
+        log_nwp_full_bundle_check(logger=logger, config=config, full_bundle=full_bundle)
+        refit_price = price_selector.refit_candidate(
+            candidate=best_price,
+            bundle=full_bundle,
+            save_dir=Path(config.paths.model_dir),
+        )
+
+        submission = export_price_and_price_only_submission(
+            config=config,
+            exporter=exporter,
+            test_frame=full_bundle.test_frame,
+            test_pred=refit_price.test_prediction,
+            threshold=best_price.best_threshold,
+            price_filename=f"sklearn_baseline_output_{safe_name}.csv",
+            submission_filename=f"output_price_only_{safe_name}.csv",
+        )
+
+        results[feature_set_name] = {
+            "dataset": dataset,
+            "price_result": price_result,
+            "best_price": best_price,
+            "full_bundle": full_bundle,
+            "refit_price": refit_price,
+            "submission": submission,
+        }
+        summary_rows.append(
+            {
+                "feature_set_name": feature_set_name,
+                "feature_count": len(dataset.feature_cols),
+                "selected_model": best_price.name,
+                "selected_kind": best_price.kind,
+                "best_threshold": best_price.best_threshold,
+                "mean_daily_profit": best_price.mean_daily_profit,
+                "negative_profit_days": best_price.negative_profit_days,
+                "trade_days": best_price.trade_days,
+                "rmse": best_price.rmse,
+                "mae": best_price.mae,
+                "stability_score": best_price.stability_score,
+                "cv_mean_daily_profit": best_price.cv_mean_daily_profit,
+                "cv_std_daily_profit": best_price.cv_std_daily_profit,
+                "cv_mean_negative_profit_days": best_price.cv_mean_negative_profit_days,
+            }
+        )
+
+    exporter.export_dataframe(
+        pd.DataFrame(summary_rows).sort_values(
+            ["mean_daily_profit", "negative_profit_days"],
+            ascending=[False, True],
+        ),
+        "reports",
+        "profit_feature_set_comparison.csv",
+    )
+
+    final_submission = None
+    final_label = original_feature_set_name if original_feature_set_name in results else feature_set_names[0]
+    day_ensemble_enabled = bool(get_config(config, "profit_pipeline.day_ensemble.enabled", False))
+    if day_ensemble_enabled:
+        preferred_feature_set = str(
+            get_config(config, "profit_pipeline.day_ensemble.preferred_feature_set", feature_set_names[0])
+        )
+        fallback_feature_set = str(
+            get_config(config, "profit_pipeline.day_ensemble.fallback_feature_set", feature_set_names[-1])
+        )
+        if preferred_feature_set in results and fallback_feature_set in results:
+            final_submission, ensemble_summary = build_day_ensemble_submission(
+                preferred_name=preferred_feature_set,
+                preferred_submission=results[preferred_feature_set]["submission"],
+                fallback_name=fallback_feature_set,
+                fallback_submission=results[fallback_feature_set]["submission"],
+                datetime_col=datetime_col,
+                min_predicted_profit_lift_abs=float(
+                    get_config(config, "profit_pipeline.day_ensemble.min_predicted_profit_lift_abs", 0.0)
+                ),
+                min_predicted_profit_lift_ratio=float(
+                    get_config(config, "profit_pipeline.day_ensemble.min_predicted_profit_lift_ratio", 1.0)
+                ),
+            )
+            exporter.export_dataframe(
+                ensemble_summary,
+                "reports",
+                "profit_day_ensemble_selection.csv",
+            )
+            exporter.export_power_submission(final_submission, "output_day_ensemble.csv")
+            final_label = f"day_ensemble_{preferred_feature_set}_vs_{fallback_feature_set}"
+
+    if final_submission is None:
+        final_submission = results[final_label]["submission"]
+
+    exporter.export_power_submission(final_submission, "output.csv")
+    exporter.export_json(
+        {
+            "selected_feature_set": final_label,
+            "candidate_feature_sets": feature_set_names,
+            "day_ensemble_enabled": day_ensemble_enabled,
+        },
+        "reports",
+        "final_feature_set_selection.json",
+    )
+    logger.info("feature compare price-only 管线运行完成。最终提交: outputs/submissions/output.csv")
+    config.profit_pipeline.feature_set_name = original_feature_set_name
+
+
+def build_day_ensemble_submission(
+    preferred_name: str,
+    preferred_submission: pd.DataFrame,
+    fallback_name: str,
+    fallback_submission: pd.DataFrame,
+    datetime_col: str,
+    min_predicted_profit_lift_abs: float = 0.0,
+    min_predicted_profit_lift_ratio: float = 1.0,
+) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """按天在两套 price-only 提交之间做选择，优先保留稳健方案，只在机会足够大时切到激进方案。"""
+    preferred_df = preferred_submission.copy()
+    fallback_df = fallback_submission.copy()
+    preferred_df[datetime_col] = pd.to_datetime(preferred_df[datetime_col])
+    fallback_df[datetime_col] = pd.to_datetime(fallback_df[datetime_col])
+
+    preferred_df["date"] = preferred_df[datetime_col].dt.date
+    fallback_df["date"] = fallback_df[datetime_col].dt.date
+
+    preferred_daily = (
+        preferred_df.groupby("date", as_index=False)["predicted_day_profit"]
+        .first()
+        .rename(columns={"predicted_day_profit": "preferred_predicted_day_profit"})
+    )
+    fallback_daily = (
+        fallback_df.groupby("date", as_index=False)["predicted_day_profit"]
+        .first()
+        .rename(columns={"predicted_day_profit": "fallback_predicted_day_profit"})
+    )
+    selection = pd.merge(preferred_daily, fallback_daily, on="date", how="inner")
+    selection["choose_preferred"] = (
+        selection["preferred_predicted_day_profit"]
+        >= selection["fallback_predicted_day_profit"] * float(min_predicted_profit_lift_ratio)
+        + float(min_predicted_profit_lift_abs)
+    )
+    selection["selected_feature_set"] = selection["choose_preferred"].map(
+        {True: preferred_name, False: fallback_name}
+    )
+
+    merged = pd.merge(
+        preferred_df,
+        fallback_df,
+        on=[datetime_col, "date"],
+        how="inner",
+        suffixes=("_preferred", "_fallback"),
+    )
+    merged = pd.merge(selection[["date", "selected_feature_set"]], merged, on="date", how="inner")
+
+    use_preferred = merged["selected_feature_set"] == preferred_name
+    output = pd.DataFrame(
+        {
+            datetime_col: merged[datetime_col],
+            "实时价格": merged["实时价格_preferred"].where(use_preferred, merged["实时价格_fallback"]),
+            "power": merged["power_preferred"].where(use_preferred, merged["power_fallback"]),
+            "predicted_day_profit": merged["predicted_day_profit_preferred"].where(
+                use_preferred,
+                merged["predicted_day_profit_fallback"],
+            ),
+        }
+    ).sort_values(datetime_col).reset_index(drop=True)
+
+    return output, selection.sort_values("date").reset_index(drop=True)
+
+
+def _safe_feature_set_name(name: str) -> str:
+    return (
+        str(name)
+        .replace("/", "_")
+        .replace("\\", "_")
+        .replace(" ", "_")
+    )
 
 def _config_to_list(value, field_name: str) -> list[str]:
     """

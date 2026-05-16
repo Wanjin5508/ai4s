@@ -28,6 +28,48 @@ from ..features.market_logic import (
     get_market_logic_rank_cols,
 )
 
+MINIMAL_TIME_COLS = [
+    "hour",
+    "minute",
+    "dayofweek",
+    "month",
+    "day",
+    "is_weekend",
+    "slot",
+    "slot_sin",
+    "slot_cos",
+    "dow_sin",
+    "dow_cos",
+    "month_sin",
+    "month_cos",
+    "is_morning_peak",
+    "is_evening_peak",
+    "is_peak_hour",
+]
+
+CORE_MARKET_COLS = [
+    "bidding_space",
+    "bidding_space_ratio",
+    "zero_marginal_supply",
+    "zero_marginal_ratio",
+    "thermal_need_ratio",
+    "renewable_surplus_score",
+    "renewable_surplus_ratio",
+    "tie_pressure_ratio",
+]
+
+D_RANK_BASE_COLS = [
+    "bidding_space",
+    "thermal_need_ratio",
+    "zero_marginal_ratio",
+]
+
+RANK_SUFFIXES = [
+    "daily_rank_pct",
+    "is_daily_top8",
+    "is_daily_bottom8",
+]
+
 
 class FeatureEngineer:
     def __init__(self, config, nwp_builder=None):
@@ -60,6 +102,54 @@ class FeatureEngineer:
 
     def _use_market_logic_interactions(self) -> bool:
         return self._feature_flag("use_market_logic_interactions", True)
+
+    def _get_feature_set_name(self) -> str:
+        feature_set_name = getattr(getattr(self.config, "profit_pipeline", None), "feature_set_name", "full")
+        return str(feature_set_name or "full")
+
+    @staticmethod
+    def _dedupe_keep_order(cols: list[str]) -> list[str]:
+        seen = set()
+        output = []
+        for col in cols:
+            if col not in seen:
+                seen.add(col)
+                output.append(col)
+        return output
+
+    @staticmethod
+    def _make_rank_feature_cols(base_cols: list[str]) -> list[str]:
+        return [f"{col}_{suffix}" for col in base_cols for suffix in RANK_SUFFIXES]
+
+    def get_feature_set_columns(
+        self,
+        available_cols: list[str],
+        feature_set_name: str | None = None,
+    ) -> list[str]:
+        """按配置返回正式 pipeline 可用的特征 preset。"""
+        feature_set_name = str(feature_set_name or self._get_feature_set_name())
+        available = set(available_cols)
+        raw_cols = [col for col in list(self.config.competition_features.raw_feature_cols) if col in available]
+        time_cols = [col for col in MINIMAL_TIME_COLS if col in available]
+        core_cols = [col for col in CORE_MARKET_COLS if col in available]
+        rank_cols = [
+            col for col in self._make_rank_feature_cols(D_RANK_BASE_COLS) if col in available
+        ]
+
+        presets = {
+            "full": list(available_cols),
+            "A_raw_forecast": raw_cols,
+            "B_raw_time": raw_cols + time_cols,
+            "C_market_core_compact": raw_cols + time_cols + core_cols,
+            "D_rank_compact_40": raw_cols + time_cols + core_cols + rank_cols,
+            "D_market_rank_compact": raw_cols + time_cols + core_cols + rank_cols,
+        }
+
+        if feature_set_name not in presets:
+            valid = ", ".join(sorted(presets))
+            raise ValueError(f"未知 feature_set_name: {feature_set_name}。可选: {valid}")
+
+        return self._dedupe_keep_order(presets[feature_set_name])
 
     # =========================
     # 主特征构造入口
@@ -599,6 +689,7 @@ class FeatureEngineer:
             + rank_features
             + interaction_features
             + profile_features
+            + nwp_slot_features
         )
 
         forbidden_keywords = list(
@@ -614,7 +705,10 @@ class FeatureEngineer:
         if bad_features:
             raise ValueError(f"模型特征中不允许包含这些列: {bad_features}")
 
-        return features
+        return self.get_feature_set_columns(
+            available_cols=self._dedupe_keep_order(features),
+            feature_set_name=self._get_feature_set_name(),
+        )
 
     # =========================
     # 模型矩阵准备

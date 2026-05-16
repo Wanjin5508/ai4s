@@ -140,14 +140,28 @@ profit_pipeline:
   # - v2_price_only: v2，按验证集套利收益选择价格模型/融合模型，只导出 price-only
   # - v3_window_rerank: v3，在 v2 backbone 上增加 pure window rerank
   # - v3_1_hybrid_rerank: v3.1，增加 residual hybrid rerank，并自动选择主提交
-  algorithm:  v3_1_hybrid_rerank
+  algorithm:  v2_price_only
   final_mode: price_only  # auto / price_only / window_rerank / hybrid_residual
+  feature_set_name: D_rank_compact_40
+
+  compare_feature_sets:
+    enabled: true
+    names:
+      - A_raw_forecast
+      - D_rank_compact_40
+
+  day_ensemble:
+    enabled: true
+    preferred_feature_set: A_raw_forecast
+    fallback_feature_set: D_rank_compact_40
+    min_predicted_profit_lift_abs: 0.0
+    min_predicted_profit_lift_ratio: 1.03
 
   # A. rolling / walk-forward validation。默认关闭以节省训练时间；正式提交前建议打开做稳定性重排。
   validation:
     rolling:
-      enabled: false
-      use_for_selection: false
+      enabled: true
+      use_for_selection: true
       n_folds: 3
       validation_days: 14
       min_train_days: 180
@@ -164,7 +178,7 @@ profit_pipeline:
 
   price_selection:
     select_by: mean_daily_profit  # mean_daily_profit / rmse / mae
-    include_blends: false
+    include_blends: true
     blend_candidates:
       - blend_top2_equal
       - blend_top2_70_30

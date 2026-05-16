@@ -222,18 +222,48 @@ class DataPipeline:
 
         # 先按完整日期切分，再在 train_part 上 fit 异常处理器，避免验证集泄漏。
         train_raw, valid_raw = self.splitter.split_frames_by_complete_days(clean_train)
+        return self._build_dataset_bundle_from_frames(
+            train_raw=train_raw,
+            valid_raw=valid_raw,
+            stage_prefix="validation",
+        )
+
+    def build_rolling_validation_datasets(self) -> list[DatasetBundle]:
+        raw_train = self.loader.load_training_data()
+        clean_train = self.cleaner.clean(raw_train, require_target=True)
+        folds = self.splitter.split_frames_by_rolling_windows(clean_train)
+
+        bundles: list[DatasetBundle] = []
+        for fold_name, train_raw, valid_raw in folds:
+            bundle = self._build_dataset_bundle_from_frames(
+                train_raw=train_raw,
+                valid_raw=valid_raw,
+                stage_prefix=fold_name,
+            )
+            bundle.fold_name = fold_name
+            bundles.append(bundle)
+        return bundles
+
+    def _build_dataset_bundle_from_frames(
+        self,
+        train_raw: pd.DataFrame,
+        valid_raw: pd.DataFrame,
+        stage_prefix: str,
+    ) -> DatasetBundle:
+        train_raw = train_raw.copy()
+        valid_raw = valid_raw.copy()
 
         if self.anomaly_processor.enabled:
             self.anomaly_processor.fit(train_raw)
 
             self.anomaly_processor.export_reports(
                 train_raw,
-                stage="validation_train_raw",
+                stage=f"{stage_prefix}_train_raw",
                 report_dir=self._report_dir(),
             )
             self.anomaly_processor.export_reports(
                 valid_raw,
-                stage="validation_valid_raw",
+                stage=f"{stage_prefix}_valid_raw",
                 report_dir=self._report_dir(),
             )
 
@@ -244,8 +274,8 @@ class DataPipeline:
         valid_part = self.feature_engineer.build_basic_features(valid_raw)
 
         # NWP 必须在 build_basic_features() 之后合并，因为 merge key 需要 slot。
-        train_part = self._merge_nwp_slot_features(train_part, stage="validation_train")
-        valid_part = self._merge_nwp_slot_features(valid_part, stage="validation_valid")
+        train_part = self._merge_nwp_slot_features(train_part, stage=f"{stage_prefix}_train")
+        valid_part = self._merge_nwp_slot_features(valid_part, stage=f"{stage_prefix}_valid")
 
         # 关键：验证阶段只能使用 train_part 拟合价格画像，不能使用 valid_part 的真实 A。
         profile_for_valid = self.feature_engineer.fit_price_profile(train_part)
@@ -253,7 +283,7 @@ class DataPipeline:
         valid_part = self.feature_engineer.apply_price_profile(valid_part, profile_for_valid)
 
         feature_cols = self.feature_engineer.get_model_features()
-        self._log_feature_usage(train_part, feature_cols, stage="validation")
+        self._log_feature_usage(train_part, feature_cols, stage=stage_prefix)
 
         X_train, fill_values = self.feature_engineer.prepare_matrix(
             train_part,
@@ -288,6 +318,7 @@ class DataPipeline:
             datetime_col=datetime_col,
             fill_values=fill_values,
             price_profile=profile_for_valid,
+            fold_name=stage_prefix,
         )
 
     def build_full_train_and_test(self) -> FullTrainTestBundle:

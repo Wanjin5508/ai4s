@@ -152,7 +152,7 @@ profit_pipeline:
       - D_rank_compact_40
 
   day_ensemble:
-    enabled: true
+    enabled: false
     preferred_feature_set: A_raw_forecast
     fallback_feature_set: D_rank_compact_40
     min_predicted_profit_lift_abs: 0.0
@@ -169,6 +169,10 @@ profit_pipeline:
       step_days: 14
       std_penalty: 0.25
       negative_day_penalty: 200.0
+      selection_guard:
+        enabled: true
+        max_main_val_profit_drop_abs: 250.0
+        max_main_val_profit_drop_ratio: 0.03
 
   # B. 保守 final mode 选择。避免 rerank/hybrid 只在单折验证集上小幅领先就替代 price-only。
   final_selection:

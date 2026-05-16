@@ -438,6 +438,9 @@ class ProfitPriceSelector:
         select_by = str(get_config(self.config, "profit_pipeline.price_selection.select_by", "mean_daily_profit"))
         rolling_use = bool(get_config(self.config, "profit_pipeline.validation.rolling.use_for_selection", False))
         if rolling_use and any(c.stability_score is not None for c in candidates):
+            guarded = self._sort_candidates_with_stability_guard(candidates)
+            if guarded is not None:
+                return guarded
             select_by = "stability_score"
 
         if select_by == "stability_score":
@@ -457,6 +460,65 @@ class ProfitPriceSelector:
         if select_by == "mae":
             return sorted(candidates, key=lambda r: r.mae)
         raise ValueError(f"未知价格候选选择指标: {select_by}")
+
+    def _sort_candidates_with_stability_guard(
+        self,
+        candidates: list[PriceCandidateResult],
+    ) -> list[PriceCandidateResult] | None:
+        """rolling 选择保护：
+        若稳定性最优候选在主验证集收益上明显落后 raw best，则退回 raw best。
+        """
+        valid = [c for c in candidates if c.stability_score is not None]
+        if not valid:
+            return None
+
+        stability_sorted = sorted(
+            candidates,
+            key=lambda r: (
+                -np.inf if r.stability_score is None else r.stability_score,
+                r.mean_daily_profit,
+                -r.negative_profit_days,
+            ),
+            reverse=True,
+        )
+        profit_sorted = sorted(
+            candidates,
+            key=lambda r: (r.mean_daily_profit, -r.negative_profit_days),
+            reverse=True,
+        )
+
+        stability_best = stability_sorted[0]
+        profit_best = profit_sorted[0]
+
+        guard_enabled = bool(
+            get_config(self.config, "profit_pipeline.validation.rolling.selection_guard.enabled", True)
+        )
+        if not guard_enabled:
+            return stability_sorted
+
+        max_drop_abs = float(
+            get_config(self.config, "profit_pipeline.validation.rolling.selection_guard.max_main_val_profit_drop_abs", 250.0)
+        )
+        max_drop_ratio = float(
+            get_config(self.config, "profit_pipeline.validation.rolling.selection_guard.max_main_val_profit_drop_ratio", 0.03)
+        )
+
+        profit_gap = float(profit_best.mean_daily_profit - stability_best.mean_daily_profit)
+        ratio_gap = profit_gap / (abs(float(profit_best.mean_daily_profit)) + 1e-6)
+        if profit_gap > max_drop_abs or ratio_gap > max_drop_ratio:
+            reordered = [profit_best] + [c for c in stability_sorted if c.name != profit_best.name]
+            self.logger.info(
+                "rolling selection guard 生效: raw_best=%s(%.4f) 替代 stability_best=%s(%.4f), gap=%.4f, ratio=%.4f",
+                profit_best.name,
+                profit_best.mean_daily_profit,
+                stability_best.name,
+                stability_best.mean_daily_profit,
+                profit_gap,
+                ratio_gap,
+            )
+            return reordered
+
+        return stability_sorted
 
     def _strategy_params(self) -> dict[str, Any]:
         params = namespace_to_dict(get_config(self.config, "backtest.strategy_params", {})) or {}

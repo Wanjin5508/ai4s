@@ -506,7 +506,8 @@ def run_feature_compare_price_only_pipeline(
     )
 
     final_submission = None
-    final_label = original_feature_set_name if original_feature_set_name in results else feature_set_names[0]
+    selected_feature_set = select_best_feature_set_from_summary(config, summary_rows)
+    final_label = selected_feature_set
     day_ensemble_enabled = bool(get_config(config, "profit_pipeline.day_ensemble.enabled", False))
     if day_ensemble_enabled:
         preferred_feature_set = str(
@@ -624,6 +625,53 @@ def _safe_feature_set_name(name: str) -> str:
         .replace("\\", "_")
         .replace(" ", "_")
     )
+
+
+def select_best_feature_set_from_summary(config, summary_rows: list[dict]) -> str:
+    if not summary_rows:
+        raise RuntimeError("feature set comparison 为空，无法选择最终提交。")
+
+    rows = [dict(r) for r in summary_rows]
+    rolling_use = bool(get_config(config, "profit_pipeline.validation.rolling.use_for_selection", False))
+    guard_enabled = bool(
+        get_config(config, "profit_pipeline.validation.rolling.selection_guard.enabled", True)
+    )
+    max_drop_abs = float(
+        get_config(config, "profit_pipeline.validation.rolling.selection_guard.max_main_val_profit_drop_abs", 250.0)
+    )
+    max_drop_ratio = float(
+        get_config(config, "profit_pipeline.validation.rolling.selection_guard.max_main_val_profit_drop_ratio", 0.03)
+    )
+
+    profit_sorted = sorted(
+        rows,
+        key=lambda r: (float(r["mean_daily_profit"]), -int(r["negative_profit_days"])),
+        reverse=True,
+    )
+    profit_best = profit_sorted[0]
+
+    if not rolling_use or not any(r.get("stability_score") is not None for r in rows):
+        return str(profit_best["feature_set_name"])
+
+    stability_sorted = sorted(
+        rows,
+        key=lambda r: (
+            -float("inf") if r.get("stability_score") is None else float(r["stability_score"]),
+            float(r["mean_daily_profit"]),
+            -int(r["negative_profit_days"]),
+        ),
+        reverse=True,
+    )
+    stability_best = stability_sorted[0]
+
+    if not guard_enabled:
+        return str(stability_best["feature_set_name"])
+
+    profit_gap = float(profit_best["mean_daily_profit"]) - float(stability_best["mean_daily_profit"])
+    ratio_gap = profit_gap / (abs(float(profit_best["mean_daily_profit"])) + 1e-6)
+    if profit_gap > max_drop_abs or ratio_gap > max_drop_ratio:
+        return str(profit_best["feature_set_name"])
+    return str(stability_best["feature_set_name"])
 
 def _config_to_list(value, field_name: str) -> list[str]:
     """

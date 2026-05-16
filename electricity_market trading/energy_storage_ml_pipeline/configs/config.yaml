@@ -18,18 +18,41 @@ paths:
   backtest_dir: outputs/backtests
   submission_dir: outputs/submissions
 
+anomaly:
+  enabled: true
+
+  # 一天 96 个 15 分钟点
+  points_per_day: 96
+
+  # 只对输入特征做分位数截尾，不处理目标电价 A
+  clip_input_features: false
+  lower_quantile: 0.005
+  upper_quantile: 0.995
+
+  # 是否生成异常标记特征
+  add_indicator_features: true
+  add_robust_z_features: true
+
+  # 缺失值处理顺序：
+  # 1. 同一天内部 ffill/bfill
+  # 2. 同 slot 历史中位数
+  # 3. 全局中位数
+  fill_within_day: true
+  fill_by_slot_median: true
+  fill_by_global_median: true
+
 data:
   datetime_col: times
   merge_on: times
   target_col: A
   drop_duplicate_timestamps: true
-  fill_method: ffill
+  fill_method: none # ffill
 
 nwp:
-  enabled: false
+  enabled: true
   dir: "data/external/all_nc"
   parquet_dir: "data/processed/nwp"
-  force_rebuild: false  # 是否强制重建 NWP 特征，默认 false 以节省时间。只有在 nc 文件更新或新增时才需要设置为 true。
+  force_rebuild: true  # 是否强制重建 NWP 特征，默认 false 以节省时间。只有在 nc 文件更新或新增时才需要设置为 true。
   nc_date_format: "%Y%m%d"
 
 competition_features:
@@ -44,21 +67,27 @@ competition_features:
 
   # 共有 54 个 slot 特征，此处为了降低过拟合风险只用如下几个物理意义最强的列
   nwp_slot_feature_cols:
-    - wind_speed_100m
-    - wind_power_proxy
-    - wind_dir_sin
-    - wind_dir_cos
+    - wind_speed_mean
+    - wind_speed_p90
+    - wind_speed_std
+    - wind_power_mean
+    - wind_power_p90
+    - wind_power_std
 
-    - effective_ghi
-    - ghi_diff4
-    - effective_ghi_diff4
+    - ghi_mean
+    - ghi_p50
+    - ghi_p90
+    - effective_ghi_mean
+    - effective_ghi_p50
+    - effective_ghi_p90
 
     - tcc_mean
-    - is_heavy_cloud
-
     - t2m_celsius
-    - cooling_load_proxy
-    - heating_load_proxy
+
+    - wind_speed_p90_daily_z
+    - wind_speed_p90_daily_rank_pct
+    - effective_ghi_p90_daily_z
+    - effective_ghi_p90_daily_rank_pct
 
   forbidden_keywords:
     - 实际值
@@ -101,8 +130,8 @@ profit_pipeline:
   # - v2_price_only: v2，按验证集套利收益选择价格模型/融合模型，只导出 price-only
   # - v3_window_rerank: v3，在 v2 backbone 上增加 pure window rerank
   # - v3_1_hybrid_rerank: v3.1，增加 residual hybrid rerank，并自动选择主提交
-  algorithm:  v2_price_only
-  final_mode: auto  # auto / price_only / window_rerank / hybrid_residual
+  algorithm:  v3_1_hybrid_rerank
+  final_mode: price_only  # auto / price_only / window_rerank / hybrid_residual
 
   # A. rolling / walk-forward validation。默认关闭以节省训练时间；正式提交前建议打开做稳定性重排。
   validation:
@@ -125,7 +154,7 @@ profit_pipeline:
 
   price_selection:
     select_by: mean_daily_profit  # mean_daily_profit / rmse / mae
-    include_blends: true
+    include_blends: false
     blend_candidates:
       - blend_top2_equal
       - blend_top2_70_30
@@ -137,11 +166,20 @@ profit_pipeline:
 
 window_rerank:
   # C. 多路候选召回。topk_candidates 保留旧版含义；candidate_recall 会从多个角度扩充候选池。
-  topk_candidates: 60
+  topk_candidates: 120
   candidate_recall:
-    methods: [price_spread, charge_low, discharge_high] # 可选 price_spread, charge_low, discharge_high, profit_spread, residual_error
-    topk_per_method: 25
-    max_total_candidates: 60
+    methods: # [price_spread, charge_low, discharge_high] 
+      - price_spread
+      - charge_low
+      - discharge_high
+      # - net_load_low_charge
+      # - net_load_high_discharge
+      # - renewable_high_charge
+      # - price_profile_low_charge
+      # - price_profile_high_discharge
+    # 可选 price_spread, charge_low, discharge_high, profit_spread, residual_error
+    topk_per_method: 40
+    max_total_candidates: 120
 
   enable_hybrid_residual: true
 
@@ -196,7 +234,7 @@ models:
 
   - name: hgb
     class_key: hist_gradient_boosting
-    enabled: false
+    enabled: true
     params:
       loss: squared_error
       learning_rate: 0.035
@@ -233,7 +271,7 @@ models:
 
   - name: safe_sklearn_voting
     class_key: safe_sklearn_voting
-    enabled: false
+    enabled: true
     params:
       use_ensemble: true
       hgb:
@@ -270,7 +308,7 @@ models:
   # 可选依赖模型。未安装对应库时请保持 enabled=false。
   - name: lightgbm_price
     class_key: lightgbm
-    enabled: false
+    enabled: true
     params:
       objective: regression
       n_estimators: 1200

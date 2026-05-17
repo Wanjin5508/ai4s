@@ -142,11 +142,11 @@ profit_pipeline:
   # - v3_1_hybrid_rerank: v3.1，增加 residual hybrid rerank，并自动选择主提交
   algorithm:  v2_price_only
   final_mode: price_only  # auto / price_only / window_rerank / hybrid_residual
-  feature_set_name: D_rank_compact_40
+  feature_set_name: full
   compact_include_nwp_when_enabled: true
 
   compare_feature_sets:
-    enabled: true
+    enabled: false
     names:
       - A_raw_forecast
       - D_rank_compact_40
@@ -161,8 +161,8 @@ profit_pipeline:
   # A. rolling / walk-forward validation。默认关闭以节省训练时间；正式提交前建议打开做稳定性重排。
   validation:
     rolling:
-      enabled: true
-      use_for_selection: true
+      enabled: false
+      use_for_selection: false
       n_folds: 3
       validation_days: 14
       min_train_days: 180

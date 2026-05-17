@@ -27,33 +27,42 @@ training:
   random_state: 42
   model_candidates:
     - slot_profile_residual
+    - hist_gradient_boosting
+    - gradient_boosting
     - extra_trees
     - lightgbm_price
-  amplitude_scales: [1.0, 2.2, 3.5]
+  amplitude_scales: [1.0, 1.4, 1.8, 2.2]
   enable_blend_top2_70_30: true
+  enable_blend_top3_equal: true
 
 selection:
-  rolling_folds: 2
+  rolling_folds: 4
   rolling_valid_days: 14
   rolling_step_days: 14
-  rolling_min_train_days: 180
+  rolling_min_train_days: 160
+  prefer_robust: true
+  profit_gap_override_threshold: 999999.0
   objective:
-    std_penalty: 0.20
-    negative_day_penalty: 180.0
+    std_penalty: 0.30
+    negative_day_penalty: 260.0
 
 strategy:
   window_size: 8
   power_abs: 1000
   threshold_grid:
-    num_linear: 45
-    percentiles: [10, 20, 30, 40, 50, 60, 70, 80, 85, 90, 95]
+    num_linear: 60
+    percentiles: [5, 10, 15, 20, 30, 40, 50, 60, 70, 80, 85, 90, 95, 97]
   robust_threshold:
     quantile: 0.60
-    floor_at_main_best: true
+    floor_at_main_best: false
   gate_search:
-    uncertainty_percentiles: [40, 50, 60, 70, 80, 90]
-    weather_risk_weight: 0.35
-    window_dispersion_weight: 0.15
+    uncertainty_percentiles: [45, 55, 65, 75, 85, 90, 95]
+    weather_risk_weight: 0.20
+    window_dispersion_weight: 0.20
+    min_trade_ratio: 0.45
+    select_by: robust_score
+    std_penalty: 0.20
+    negative_day_penalty: 220.0
   robust_gate:
     score_quantile: 0.60
-    uncertainty_quantile: 0.50
+    uncertainty_quantile: 0.65

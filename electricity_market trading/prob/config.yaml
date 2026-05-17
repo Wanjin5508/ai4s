@@ -10,15 +10,21 @@ data:
   datetime_col: times
   target_col: A
   validation_ratio: 0.2
+  # 主验证集贴近线上测试期。若训练集中没有 1-2 月，会自动回退到尾部验证集。
+  validation_months: [1, 2]
+  month_validation_min_train_days: 180
   points_per_day: 96
 
 features:
+  # 最后一次提交使用精简特征：强 baseline 核心 + 少量气象/竞价空间特征。
+  feature_mode: baseline_weather_lite
+  max_fallback_weather_features: 16
   use_time_features: true
   use_system_features: true
   use_slot_price_profile: true
   use_lag96_features: true
-  use_roll96_features: true
-  use_roll192_features: true
+  use_roll96_features: false
+  use_roll192_features: false
   use_daily_shape_features: true
   use_nwp_slot_cache: true
   use_nwp_day_cache: true
@@ -27,11 +33,10 @@ training:
   random_state: 42
   model_candidates:
     - slot_profile_residual
-    - hist_gradient_boosting
-    - gradient_boosting
     - extra_trees
     - lightgbm_price
-  amplitude_scales: [1.0, 1.4, 1.8, 2.2]
+  # 去掉 2.2/3.5 等强振幅，降低线上峰谷错位导致的误交易风险。
+  amplitude_scales: [1.0, 1.3, 1.6, 1.9]
   enable_blend_top2_70_30: true
   enable_blend_top3_equal: true
 
@@ -40,8 +45,9 @@ selection:
   rolling_valid_days: 14
   rolling_step_days: 14
   rolling_min_train_days: 160
-  prefer_robust: true
-  profit_gap_override_threshold: 999999.0
+  # 当前假设线上是 1-2 月：主验证集分布优先，不让年末 rolling folds 覆盖 Jan-Feb 判断。
+  prefer_robust: false
+  profit_gap_override_threshold: 0.0
   objective:
     std_penalty: 0.30
     negative_day_penalty: 260.0
@@ -61,6 +67,7 @@ strategy:
     window_dispersion_weight: 0.20
     min_trade_ratio: 0.45
     select_by: robust_score
+    prefer_main_validation: true
     std_penalty: 0.20
     negative_day_penalty: 220.0
   robust_gate:

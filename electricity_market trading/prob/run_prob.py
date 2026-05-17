@@ -10,12 +10,23 @@ import pandas as pd
 import yaml
 
 
-CONFIG_PATH = Path("config.yaml")
+SCRIPT_DIR = Path(__file__).resolve().parent
+CONFIG_CANDIDATES = [
+    Path("config.yaml"),
+    SCRIPT_DIR / "config.yaml",
+    SCRIPT_DIR / "configs" / "config.yaml",
+]
+CONFIG_PATH = CONFIG_CANDIDATES[0]
 
 
 def load_config(path: Path) -> dict[str, Any]:
-    with path.open("r", encoding="utf-8") as f:
-        return yaml.safe_load(f)
+    candidates = [path] + [p for p in CONFIG_CANDIDATES if p != path]
+    for candidate in candidates:
+        if candidate.exists():
+            with candidate.open("r", encoding="utf-8") as f:
+                return yaml.safe_load(f)
+    searched = ", ".join(str(p) for p in candidates)
+    raise FileNotFoundError(f"未找到配置文件，已搜索: {searched}")
 
 
 def ensure_dir(path: Path) -> None:
@@ -297,7 +308,7 @@ def add_lag_roll_features(df: pd.DataFrame, cols: list[str], lag: int, prefix: s
     return out
 
 
-def fit_price_profile(train_df: pd.DataFrame, target_col: str) -> dict[str, Any]:
+def fit_price_profile(train_df: pd.DataFrame, target_col: str, datetime_col: str = "times") -> dict[str, Any]:
     price = pd.to_numeric(train_df[target_col], errors="coerce")
     global_p10 = float(price.quantile(0.10))
     global_p90 = float(price.quantile(0.90))
@@ -316,7 +327,7 @@ def fit_price_profile(train_df: pd.DataFrame, target_col: str) -> dict[str, Any]
         "dow_profile_std": train_df.groupby("dayofweek")[target_col].std().fillna(0.0).to_dict(),
     }
     daily = train_df.copy()
-    daily["date_tmp"] = pd.to_datetime(daily["times"]).dt.date
+    daily["date_tmp"] = pd.to_datetime(daily[datetime_col]).dt.date
     daily_profit = daily.groupby("date_tmp")[target_col].agg(["mean", "std"]).reset_index(drop=True)
     profile["global_daily_mean"] = float(daily_profit["mean"].median())
     profile["global_daily_std"] = float(daily_profit["std"].median())
@@ -377,11 +388,12 @@ def load_nwp_bundle(config: dict[str, Any]) -> dict[str, pd.DataFrame | None]:
 def merge_nwp_features(
     df: pd.DataFrame,
     nwp_bundle: dict[str, pd.DataFrame | None] | None,
+    datetime_col: str = "times",
 ) -> pd.DataFrame:
     if not nwp_bundle:
         return df
     out = df.copy()
-    out["date"] = pd.to_datetime(out["times"]).dt.date
+    out["date"] = pd.to_datetime(out[datetime_col]).dt.date
     if nwp_bundle.get("slot") is not None:
         out = out.merge(nwp_bundle["slot"], on=["date", "slot"], how="left")
     if nwp_bundle.get("day") is not None:
@@ -471,7 +483,7 @@ def build_features(
     out = df.copy()
     out = add_time_features(out, datetime_col)
     out = add_system_features(out)
-    out = merge_nwp_features(out, nwp_bundle)
+    out = merge_nwp_features(out, nwp_bundle, datetime_col=datetime_col)
     out = add_weather_market_features(out)
     out = add_day_shape_features(out, datetime_col)
     out = add_weather_history_features(out)
@@ -529,6 +541,54 @@ def split_by_complete_days(df: pd.DataFrame, datetime_col: str, val_ratio: float
     return train_df, val_df
 
 
+def split_by_validation_months(
+    df: pd.DataFrame,
+    datetime_col: str,
+    validation_months: list[int],
+    min_train_days: int = 30,
+) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """按自然月份构造验证集。
+
+    用于测试集集中在 1-2 月时，让主验证集分布更接近线上。
+    训练集使用非验证月份；如果月份匹配为空或训练天数过少，调用方回退到时间尾部切分。
+    """
+    out = df.copy().sort_values(datetime_col).reset_index(drop=True)
+    ts = pd.to_datetime(out[datetime_col])
+    months = {int(m) for m in validation_months}
+    out["__date_tmp__"] = ts.dt.date
+    out["__month_tmp__"] = ts.dt.month
+
+    valid_df = out[out["__month_tmp__"].isin(months)].copy()
+    train_df = out[~out["__month_tmp__"].isin(months)].copy()
+
+    n_train_days = train_df["__date_tmp__"].nunique()
+    n_valid_days = valid_df["__date_tmp__"].nunique()
+    if n_valid_days <= 0 or n_train_days < int(min_train_days):
+        raise ValueError(
+            f"月份验证集不可用: validation_months={sorted(months)}, "
+            f"train_days={n_train_days}, valid_days={n_valid_days}"
+        )
+
+    drop_cols = ["__date_tmp__", "__month_tmp__"]
+    return (
+        train_df.drop(columns=drop_cols).reset_index(drop=True),
+        valid_df.drop(columns=drop_cols).reset_index(drop=True),
+    )
+
+
+def print_split_summary(name: str, train_df: pd.DataFrame, valid_df: pd.DataFrame, datetime_col: str) -> None:
+    def _summary(df: pd.DataFrame) -> str:
+        ts = pd.to_datetime(df[datetime_col])
+        months = sorted(ts.dt.month.unique().tolist())
+        return (
+            f"rows={len(df)}, days={ts.dt.date.nunique()}, "
+            f"range={ts.min().date()}~{ts.max().date()}, months={months}"
+        )
+    print(f"[split] {name}")
+    print(f"[split] train: {_summary(train_df)}")
+    print(f"[split] valid: {_summary(valid_df)}")
+
+
 def build_rolling_splits(
     df: pd.DataFrame,
     datetime_col: str,
@@ -557,11 +617,154 @@ def build_rolling_splits(
     return splits
 
 
+def _feature_exists(cols: set[str], name: str) -> bool:
+    return name in cols
+
+
+def filter_feature_columns_by_mode(cols: list[str], config: dict[str, Any]) -> list[str]:
+    """根据配置筛选最终进入模型的特征列。
+
+    默认 full 模式保留历史行为。
+    baseline_weather_lite 模式用于最后提交：
+    - 保留最强 baseline 中稳定的时间/系统/日内/价格画像特征；
+    - 只加入与新能源效率、负荷和竞价空间相关的少量气象特征；
+    - 避免把 NWP parquet 中所有派生列和过多 rolling 特征全部喂给模型。
+    """
+    mode = str(config.get("features", {}).get("feature_mode", "full")).strip().lower()
+    if mode in {"", "full", "all"}:
+        return cols
+    if mode != "baseline_weather_lite":
+        raise ValueError(f"未知 feature_mode: {mode}")
+
+    available = set(cols)
+
+    raw_features = [
+        "系统负荷预测值", "风光总加预测值", "联络线预测值",
+        "风电预测值", "光伏预测值", "水电预测值", "非市场化机组预测值",
+    ]
+
+    time_features = [
+        "hour", "minute", "dayofweek", "month", "day", "is_weekend", "slot",
+        "slot_sin", "slot_cos", "dow_sin", "dow_cos", "month_sin", "month_cos",
+        "is_morning_peak", "is_evening_peak", "is_peak_hour",
+    ]
+
+    system_features = [
+        "net_load_pred", "renewable_ratio", "wind_ratio_in_renewable", "pv_ratio_in_renewable",
+        "tie_load_ratio", "hydro_load_ratio", "non_market_load_ratio", "wind_pv_consistency_gap",
+        "bidding_space", "zero_marginal_supply", "zero_marginal_ratio", "thermal_need_ratio",
+    ]
+
+    # 日内形态只保留 z-score 和 rank，避免 daily mean/range/diff 过度膨胀。
+    day_shape_base = [
+        "系统负荷预测值", "风光总加预测值", "风电预测值", "光伏预测值",
+        "net_load_pred", "bidding_space", "zero_marginal_ratio", "thermal_need_ratio",
+    ]
+    day_shape_features = []
+    for base in day_shape_base:
+        day_shape_features.extend([f"{base}_daily_z", f"{base}_daily_rank_pct"])
+
+    profile_features = [
+        "price_profile_slot", "price_profile_dow_slot", "price_profile_blend",
+        "price_profile_rank_by_slot", "price_profile_low_rate_slot", "price_profile_high_rate_slot",
+        "price_profile_low_rate_dow_slot", "price_profile_high_rate_dow_slot",
+        "price_profile_dow_mean", "price_profile_dow_std", "price_profile_centered",
+        "price_profile_spread_hint", "price_profile_spike_hint",
+    ]
+
+    # 外生预测变量的前一天同刻信号：保留少量强信号，不使用 roll192。
+    lag_bases = [
+        "系统负荷预测值", "风光总加预测值", "风电预测值", "光伏预测值",
+        "net_load_pred", "bidding_space",
+    ]
+    lag_features = []
+    for base in lag_bases:
+        lag_features.extend([
+            f"{base}_d1_lag96",
+            f"{base}_d1_rollmean96",
+        ])
+    lag_features.extend([
+        "net_load_pred_d1_rollstd96",
+        "bidding_space_d1_rollstd96",
+    ])
+
+    # 气象特征：只保留能解释风电/光伏效率、负荷压力和竞价空间的列。
+    weather_features = [
+        # slot-level weather state
+        "wind_speed_100m", "wind_power_proxy", "effective_ghi", "tcc_mean", "tcc_std",
+        "t2m_celsius", "sp_mean", "tp_sum", "nwp_missing_flag",
+        # weather × market forecast interactions
+        "wind_power_x_wind_pred", "wind_proxy_x_wind_pred",
+        "effective_ghi_x_pv_pred", "pv_weather_boundary", "cloud_std_x_pv_pred",
+        "solar_cloud_balance", "renewable_weather_shape", "weather_netload_pressure",
+        "renewable_penetration_weather",
+        # ramp and regime risk
+        "wind_ramp_risk", "solar_ramp_risk", "is_night_like", "is_strong_solar", "is_high_wind",
+        # day-level weather summary for gate and model
+        "day_wind_mean", "day_wind_cv", "day_cloud_mean", "day_cloud_std",
+        "day_ghi_sum", "day_temp_range", "day_price_volatility_proxy",
+        "day_weather_risk", "day_regime_risk", "day_solar_confidence",
+        "day_wind_confidence", "day_renewable_confidence",
+    ]
+
+    weather_lag_bases = [
+        "wind_speed_100m", "effective_ghi", "tcc_mean",
+        "renewable_weather_shape", "weather_netload_pressure",
+        "wind_ramp_risk", "solar_ramp_risk",
+    ]
+    weather_lag_features = []
+    for base in weather_lag_bases:
+        weather_lag_features.extend([
+            f"{base}_wx_lag96",
+            f"{base}_wx_rollmean96",
+        ])
+
+    wanted = (
+        raw_features + time_features + system_features + day_shape_features
+        + profile_features + lag_features + weather_features + weather_lag_features
+    )
+
+    selected = []
+    seen = set()
+    for c in wanted:
+        if c in available and c not in seen:
+            selected.append(c)
+            seen.add(c)
+
+    # 兜底：如果 NWP cache 的字段命名与预期不同，补充少量包含关键词的气象列，但限制数量。
+    fallback_weather_keywords = (
+        "wind_speed", "wind_power", "effective_ghi", "ghi", "tcc", "cloud",
+        "t2m", "temp", "sp_", "tp_", "weather",
+    )
+    max_fallback_weather = int(config.get("features", {}).get("max_fallback_weather_features", 20))
+    fallback = []
+    for c in cols:
+        lc = c.lower()
+        if c in seen:
+            continue
+        if any(k in lc for k in fallback_weather_keywords):
+            # 不要把所有高阶历史气象滚动特征都捞进来。
+            if "roll192" in lc or "hist_roll" in lc:
+                continue
+            fallback.append(c)
+        if len(fallback) >= max_fallback_weather:
+            break
+
+    selected.extend(fallback)
+    if len(selected) < 40:
+        raise RuntimeError(
+            f"baseline_weather_lite 特征过少: {len(selected)}。"
+            "请检查原始特征和 NWP cache 是否正确合并。"
+        )
+    return selected
+
+
 def get_feature_columns(
     train_df: pd.DataFrame,
     test_df: pd.DataFrame,
     target_col: str,
     datetime_col: str,
+    config: dict[str, Any] | None = None,
 ) -> list[str]:
     excluded = {target_col, datetime_col}
     test_cols = set(test_df.columns)
@@ -576,6 +779,8 @@ def get_feature_columns(
         if not pd.api.types.is_numeric_dtype(train_df[c]):
             continue
         cols.append(c)
+    if config is not None:
+        cols = filter_feature_columns_by_mode(cols, config)
     return cols
 
 
@@ -803,6 +1008,9 @@ def attach_rolling_scores(
     fold_cache: dict[str, dict[str, Any]] = {}
     required_models = sorted({model_name for cand in candidates for model_name in cand.model_names})
     for fold_name, train_df, valid_df in folds:
+        fold_profile = fit_price_profile(train_df, target_col=target_col, datetime_col=datetime_col)
+        train_df = apply_price_profile(train_df, fold_profile)
+        valid_df = apply_price_profile(valid_df, fold_profile)
         x_train, x_valid = prepare_matrix(train_df, valid_df, feature_cols)
         y_train = train_df[target_col]
         y_valid = valid_df[target_col].to_numpy(dtype=float)
@@ -882,12 +1090,21 @@ def attach_rolling_scores(
         cand.robust_score = float(row["robust_score"])
 
 
-def choose_best_candidate(candidates: list[CandidateResult]) -> CandidateResult:
+def choose_best_candidate(
+    candidates: list[CandidateResult],
+    config: dict[str, Any] | None = None,
+) -> CandidateResult:
+    """选择最终候选。
+
+    最后一投更看重线上稳健性：如果 rolling robust_score 可用，默认优先选 robust_score
+    最高的候选，而不是单一验证集收益最高的候选。可以通过
+    selection.prefer_robust / selection.profit_gap_override_threshold 调整。
+    """
     valid_robust = [c for c in candidates if c.robust_score is not None]
     if valid_robust:
         best_robust = sorted(
             valid_robust,
-            key=lambda r: (r.robust_score, r.mean_daily_profit, -r.negative_profit_days),
+            key=lambda r: (r.robust_score, r.rolling_mean_profit or -np.inf, r.mean_daily_profit, -r.negative_profit_days),
             reverse=True,
         )[0]
         best_profit = sorted(
@@ -895,10 +1112,23 @@ def choose_best_candidate(candidates: list[CandidateResult]) -> CandidateResult:
             key=lambda r: (r.mean_daily_profit, -r.negative_profit_days),
             reverse=True,
         )[0]
+
+        selection_cfg = (config or {}).get("selection", {}) if isinstance(config, dict) else {}
+        prefer_robust = bool(selection_cfg.get("prefer_robust", True))
+        if prefer_robust:
+            return best_robust
+
         gap = float(best_profit.mean_daily_profit - best_robust.mean_daily_profit)
-        if gap > max(250.0, 0.03 * abs(best_profit.mean_daily_profit)):
+        override_threshold = float(
+            selection_cfg.get(
+                "profit_gap_override_threshold",
+                max(250.0, 0.03 * abs(best_profit.mean_daily_profit)),
+            )
+        )
+        if gap > override_threshold:
             return best_profit
         return best_robust
+
     return sorted(
         candidates,
         key=lambda r: (r.mean_daily_profit, -r.negative_profit_days),
@@ -952,6 +1182,9 @@ def build_daily_signal_frame(
     ]
     extra = frame.copy()
     extra["date"] = pd.to_datetime(extra[datetime_col]).dt.date
+    for col in day_level_cols:
+        if col not in extra.columns:
+            extra[col] = 0.0
     day_info = extra.groupby("date")[day_level_cols].first().reset_index()
 
     rows = []
@@ -996,7 +1229,7 @@ def build_daily_signal_frame(
         }
         row["window_dispersion"] = row["window_tc_std"] + row["window_td_std"]
         row["uncertainty_ratio"] = row["ensemble_profit_std"] / (abs(row["ensemble_profit_mean"]) + 1e-6)
-        row["lower_bound_profit"] = min(row["predicted_day_profit"], row["ensemble_profit_p25"])
+        row["lower_bound_profit"] = min(row["predicted_day_profit"], row["ensemble_profit_p10"])
         rows.append(row)
 
     signal = pd.DataFrame(rows)
@@ -1084,10 +1317,33 @@ def backtest_gate_rules(
                 )
     if not records:
         return pd.DataFrame()
-    return pd.DataFrame(records).sort_values(
-        ["mean_daily_profit", "negative_profit_days", "std_daily_profit"],
-        ascending=[False, True, True],
-    ).reset_index(drop=True)
+
+    out = pd.DataFrame(records)
+    gate_cfg = config["strategy"].get("gate_search", {})
+    min_trade_ratio = float(gate_cfg.get("min_trade_ratio", 0.0))
+    if min_trade_ratio > 0:
+        min_trade_days = np.ceil(out["total_days"].astype(float) * min_trade_ratio).astype(int)
+        filtered = out[out["trade_days"].astype(int) >= min_trade_days].copy()
+        if len(filtered) > 0:
+            out = filtered
+
+    std_penalty = float(gate_cfg.get("std_penalty", 0.0))
+    neg_penalty = float(gate_cfg.get("negative_day_penalty", 0.0))
+    out["gate_robust_score"] = (
+        out["mean_daily_profit"]
+        - std_penalty * out["std_daily_profit"]
+        - neg_penalty * out["negative_profit_days"]
+    )
+
+    select_by = str(gate_cfg.get("select_by", "robust_score"))
+    if select_by == "mean_profit":
+        sort_cols = ["mean_daily_profit", "negative_profit_days", "std_daily_profit"]
+        ascending = [False, True, True]
+    else:
+        sort_cols = ["gate_robust_score", "mean_daily_profit", "negative_profit_days", "std_daily_profit"]
+        ascending = [False, False, True, True]
+
+    return out.sort_values(sort_cols, ascending=ascending).reset_index(drop=True)
 
 
 def build_gate_grid(signal_df: pd.DataFrame, config: dict[str, Any]) -> tuple[np.ndarray, np.ndarray]:
@@ -1133,6 +1389,9 @@ def build_robust_gate_rule(
     score_thresholds = []
     uncertainty_thresholds = []
     for fold_name, train_df, valid_df in folds:
+        fold_profile = fit_price_profile(train_df, target_col=target_col, datetime_col=datetime_col)
+        train_df = apply_price_profile(train_df, fold_profile)
+        valid_df = apply_price_profile(valid_df, fold_profile)
         x_train, x_valid = prepare_matrix(train_df, valid_df, feature_cols)
         y_train = train_df[target_col]
         preds = {}
@@ -1240,7 +1499,7 @@ def make_submission(
     window_size = int(config["strategy"]["window_size"])
     power_abs = int(config["strategy"]["power_abs"])
     signal = build_daily_signal_frame(frame=frame, pred_map=pred_map, candidate=candidate, config=config)
-    pred_price = predict_candidate_from_models(candidate, pred_map)
+    pred_price = predict_candidate_from_models(candidate, pred_map, frame=frame, config=config)
     df = pd.DataFrame({datetime_col: pd.to_datetime(frame[datetime_col].to_numpy()), "pred": pred_price})
     df["date"] = df[datetime_col].dt.date
     signal_by_day = {row["date"]: row for _, row in signal.iterrows()}
@@ -1299,15 +1558,42 @@ def main() -> None:
     train_df, test_df = load_data(cfg)
     nwp_bundle = load_nwp_bundle(cfg)
     print("[step] building features...")
-    train_feat = build_features(train_df, cfg, nwp_bundle=nwp_bundle)
-    test_feat = build_features(test_df, cfg, nwp_bundle=nwp_bundle)
+    train_feat_base = build_features(train_df, cfg, nwp_bundle=nwp_bundle)
+    test_feat_base = build_features(test_df, cfg, nwp_bundle=nwp_bundle)
+    train_feat = train_feat_base.copy()
+    test_feat = test_feat_base.copy()
 
-    train_part, valid_part = split_by_complete_days(
-        train_feat,
+    datetime_col = cfg["data"]["datetime_col"]
+    validation_months = cfg["data"].get("validation_months")
+    if validation_months:
+        try:
+            train_part, valid_part = split_by_validation_months(
+                train_feat,
+                datetime_col=datetime_col,
+                validation_months=[int(m) for m in validation_months],
+                min_train_days=int(cfg["data"].get("month_validation_min_train_days", 30)),
+            )
+            print_split_summary("month_validation", train_part, valid_part, datetime_col)
+        except Exception as exc:
+            print(f"[warn] month validation failed: {exc}. fallback to tail validation_ratio.")
+            train_part, valid_part = split_by_complete_days(
+                train_feat,
+                datetime_col=datetime_col,
+                val_ratio=float(cfg["data"]["validation_ratio"]),
+            )
+            print_split_summary("tail_validation", train_part, valid_part, datetime_col)
+    else:
+        train_part, valid_part = split_by_complete_days(
+            train_feat,
+            datetime_col=datetime_col,
+            val_ratio=float(cfg["data"]["validation_ratio"]),
+        )
+        print_split_summary("tail_validation", train_part, valid_part, datetime_col)
+    profile = fit_price_profile(
+        train_part,
+        target_col=cfg["data"]["target_col"],
         datetime_col=cfg["data"]["datetime_col"],
-        val_ratio=float(cfg["data"]["validation_ratio"]),
     )
-    profile = fit_price_profile(train_part, target_col=cfg["data"]["target_col"])
     train_part = apply_price_profile(train_part, profile)
     valid_part = apply_price_profile(valid_part, profile)
     test_feat = apply_price_profile(test_feat, profile)
@@ -1318,6 +1604,7 @@ def main() -> None:
         test_df=test_feat,
         target_col=cfg["data"]["target_col"],
         datetime_col=cfg["data"]["datetime_col"],
+        config=cfg,
     )
     nwp_feature_count = sum(
         1 for c in feature_cols
@@ -1394,12 +1681,55 @@ def main() -> None:
                     )
                 )
 
-    attach_rolling_scores(candidates, train_feat, feature_cols, cfg)
-    best = choose_best_candidate(candidates)
+    if cfg["training"].get("enable_blend_top3_equal", True) and len(single_sorted) >= 3:
+        top3 = []
+        used_base_names = set()
+        for cand in sorted(candidates, key=lambda r: r.mean_daily_profit, reverse=True):
+            if cand.kind != "single":
+                continue
+            base_name = cand.model_names[0]
+            if base_name in used_base_names:
+                continue
+            if base_name not in valid_preds:
+                continue
+            top3.append(base_name)
+            used_base_names.add(base_name)
+            if len(top3) == 3:
+                break
+        if len(top3) == 3:
+            weights = [1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0]
+            blend_valid_base = sum(w * valid_preds[m] for m, w in zip(top3, weights))
+            for amplitude_scale in amplitude_scales:
+                cand_name = "blend_top3_equal" if abs(amplitude_scale - 1.0) < 1e-9 else f"blend_top3_equal_amp_{amplitude_scale:g}"
+                blend_valid = apply_amplitude_enhancement(valid_part, blend_valid_base, amplitude_scale, cfg)
+                candidates.append(
+                    evaluate_candidate(
+                        name=cand_name,
+                        kind="blend",
+                        model_names=top3,
+                        weights=weights,
+                        amplitude_scale=amplitude_scale,
+                        y_true=y_valid,
+                        y_pred=blend_valid,
+                        times=valid_part[cfg["data"]["datetime_col"]].to_numpy(),
+                        config=cfg,
+                    )
+                )
+
+    attach_rolling_scores(candidates, train_feat_base, feature_cols, cfg)
+    best = choose_best_candidate(candidates, cfg)
     print(f"[step] best candidate on selection: {best.name}")
 
-    full_x_train, full_x_test = prepare_matrix(train_feat, test_feat, feature_cols)
-    full_y_train = train_feat[cfg["data"]["target_col"]]
+    full_profile = fit_price_profile(
+        train_feat_base,
+        target_col=cfg["data"]["target_col"],
+        datetime_col=cfg["data"]["datetime_col"],
+    )
+    train_feat_full = apply_price_profile(train_feat_base.copy(), full_profile)
+    test_feat_full = apply_price_profile(test_feat_base.copy(), full_profile)
+
+    full_x_train, full_x_test = prepare_matrix(train_feat_full, test_feat_full, feature_cols)
+    full_y_train = train_feat_full[cfg["data"]["target_col"]]
     full_pred_map: dict[str, np.ndarray] = {}
     for model_name in cfg["training"]["model_candidates"]:
         model = make_optional_model(model_name, random_state)
@@ -1408,22 +1738,61 @@ def main() -> None:
         full_pred_map[model_name] = fit_predict_model(model, full_x_train, full_y_train, full_x_test)
     if not all(model_name in full_pred_map for model_name in best.model_names):
         raise RuntimeError(f"最终模型不可用: {best.model_names}")
-    full_test_pred = predict_candidate_from_models(best, full_pred_map, frame=test_feat, config=cfg)
+    full_test_pred = predict_candidate_from_models(best, full_pred_map, frame=test_feat_full, config=cfg)
 
-    gate_rule, rolling_thresholds = build_robust_gate_rule(best, train_feat, feature_cols, cfg)
+    gate_rule, rolling_thresholds = build_robust_gate_rule(best, train_feat_base, feature_cols, cfg)
     main_valid_signal = build_daily_signal_frame(valid_part, valid_preds, best, cfg)
+
+    # 当主验证集按 1-2 月构造时，优先用主验证集搜索门控阈值，避免 rolling tail folds
+    # 把 gate 拉回秋冬/年末分布。
+    if bool(cfg["strategy"].get("gate_search", {}).get("prefer_main_validation", False)):
+        score_grid, unc_grid = build_gate_grid(main_valid_signal, cfg)
+        main_gate_bt = backtest_gate_rules(
+            signal_df=main_valid_signal,
+            truth_frame=valid_part,
+            score_thresholds=score_grid,
+            uncertainty_thresholds=unc_grid,
+            config=cfg,
+        )
+        if len(main_gate_bt) > 0:
+            main_best_gate = main_gate_bt.iloc[0]
+            gate_rule = {
+                "score_threshold": float(main_best_gate["score_threshold"]),
+                "uncertainty_threshold": float(main_best_gate["uncertainty_threshold"]),
+            }
+            main_gate_bt.to_csv(report_dir / "main_validation_gate_search.csv", index=False, encoding="utf-8-sig")
+            print(
+                f"[gate] prefer main validation gate: "
+                f"score_th={gate_rule['score_threshold']:.2f}, "
+                f"unc_th={gate_rule['uncertainty_threshold']:.4f}"
+            )
+
     gate_rule = safeguard_gate_rule(gate_rule, main_valid_signal, valid_part, best, cfg)
     print(
         f"[step] gate rule score_th={gate_rule['score_threshold']:.2f}, "
         f"unc_th={gate_rule['uncertainty_threshold']:.4f}"
     )
     submission = make_submission(
-        frame=test_feat,
+        frame=test_feat_full,
         pred_map=full_pred_map,
         candidate=best,
         gate_rule=gate_rule,
         config=cfg,
     )
+
+    valid_signal = build_daily_signal_frame(valid_part, valid_preds, best, cfg)
+    test_signal = build_daily_signal_frame(test_feat_full, full_pred_map, best, cfg)
+    valid_gate_backtest = backtest_gate_rules(
+        signal_df=valid_signal,
+        truth_frame=valid_part,
+        score_thresholds=np.array([float(gate_rule["score_threshold"])]),
+        uncertainty_thresholds=np.array([float(gate_rule["uncertainty_threshold"])]),
+        config=cfg,
+    )
+    valid_signal.to_csv(report_dir / "valid_daily_signal.csv", index=False, encoding="utf-8-sig")
+    test_signal.to_csv(report_dir / "test_daily_signal.csv", index=False, encoding="utf-8-sig")
+    valid_gate_backtest.to_csv(report_dir / "valid_gate_backtest.csv", index=False, encoding="utf-8-sig")
+    submission.to_csv(report_dir / "submission_debug.csv", index=False, encoding="utf-8-sig")
 
     pd.DataFrame([c.__dict__ for c in sorted(candidates, key=lambda r: r.mean_daily_profit, reverse=True)]).to_csv(
         report_dir / "model_selection.csv",
@@ -1433,7 +1802,7 @@ def main() -> None:
     rolling_thresholds.to_csv(report_dir / "rolling_thresholds.csv", index=False, encoding="utf-8-sig")
     pd.DataFrame(
         {
-            cfg["data"]["datetime_col"]: test_feat[cfg["data"]["datetime_col"]].to_numpy(),
+            cfg["data"]["datetime_col"]: test_feat_full[cfg["data"]["datetime_col"]].to_numpy(),
             cfg["data"]["target_col"]: full_test_pred,
         }
     ).to_csv(pred_dir / "predicted_price.csv", index=False)
@@ -1446,6 +1815,7 @@ def main() -> None:
             {
                 "best_candidate": best.__dict__,
                 "feature_count": len(feature_cols),
+                "feature_mode": cfg.get("features", {}).get("feature_mode", "full"),
                 "gate_rule": gate_rule,
                 "used_nwp_slot_cache": bool(cfg["features"].get("use_nwp_slot_cache", False)),
                 "used_nwp_day_cache": bool(cfg["features"].get("use_nwp_day_cache", False)),

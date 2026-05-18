@@ -8,9 +8,9 @@
 # - profit_pipeline.algorithm 控制复现 v2、v3 或 v3.1。
 
 paths:
-  train_features_path: data/raw/train_features.csv
-  train_labels_path: data/raw/train_labels.csv
-  test_features_path: data/raw/test_features.csv
+  train_features_path: data/raw/train/mengxi_boundary_anon_filtered.csv
+  train_labels_path: data/raw/train/mengxi_node_price_selected.csv
+  test_features_path: data/raw/test/test_in_feature_ori.csv
   output_dir: outputs
   model_dir: outputs/models
   prediction_dir: outputs/predictions

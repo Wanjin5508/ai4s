@@ -1,15 +1,16 @@
 """
-内置 sklearn 模型模块。
+内置回归模型模块。
 
 职责：
-- 提供一组无需额外依赖的基础模型；
-- 作为后续接入 LightGBM、XGBoost、CatBoost、深度学习模型的模板；
-- 所有模型都遵守 BasePriceModel 接口。
+- 提供一组可直接用于价格预测和窗口收益 rerank 的回归器；
+- 作为后续接入 LightGBM、CatBoost、XGBoost、PyTorch/深度学习模型的模板；
+- 所有模型都遵守 BasePriceModel 接口，因此 Trainer、收益选模器和 reranker
+  都只依赖 fit()/predict()/save()/load()，不依赖具体算法实现。
 
-与其他模块的联动：
-- registry.py 中的 register_builtin_models() 会注册本模块模型；
-- Trainer 通过 ModelRegistry 创建这些模型；
-- Evaluator 对所有模型统一调用 predict()，不关心内部实现。
+设计约定：
+- class_key 控制“模型类型”，name 控制“一次实验配置”。同一个 class_key 可以
+  在 config.yaml 中出现多次，配不同 params，即可形成多个候选模型。
+- LightGBM/CatBoost 是可选依赖；只有启用对应 class_key 时才会导入。
 """
 
 from __future__ import annotations
@@ -21,15 +22,28 @@ import joblib
 import pandas as pd
 from sklearn.ensemble import (
     ExtraTreesRegressor,
+    GradientBoostingRegressor,
     HistGradientBoostingRegressor,
+    RandomForestRegressor,
     VotingRegressor,
-    GradientBoostingRegressor, 
-    RandomForestRegressor
 )
 
 from .base import BasePriceModel
 
-class BaselineMeanModel(BasePriceModel):
+
+class _JoblibMixin:
+    def save(self, path: str | Path) -> None:
+        Path(path).parent.mkdir(parents=True, exist_ok=True)
+        joblib.dump(self, path)
+
+    @classmethod
+    def load(cls, path: str | Path):
+        return joblib.load(path)
+
+
+class BaselineMeanModel(_JoblibMixin, BasePriceModel):
+    """最简单的均值基线，用于检查管线是否可运行。"""
+
     def __init__(self, name: str, params: dict[str, Any] | None = None):
         super().__init__(name, params)
         self.mean_: float | None = None
@@ -43,15 +57,8 @@ class BaselineMeanModel(BasePriceModel):
             raise RuntimeError("Model is not fitted.")
         return pd.Series([self.mean_] * len(X), index=X.index, name="y_pred")
 
-    def save(self, path: str | Path) -> None:
-        joblib.dump(self, path)
 
-    @classmethod
-    def load(cls, path: str | Path) -> "BaselineMeanModel":
-        return joblib.load(path)
-
-
-class RandomForestPriceModel(BasePriceModel):
+class RandomForestPriceModel(_JoblibMixin, BasePriceModel):
     def __init__(self, name: str, params: dict[str, Any] | None = None):
         super().__init__(name, params)
         self.model = RandomForestRegressor(**self.params)
@@ -63,15 +70,21 @@ class RandomForestPriceModel(BasePriceModel):
     def predict(self, X: pd.DataFrame) -> pd.Series:
         return pd.Series(self.model.predict(X), index=X.index, name="y_pred")
 
-    def save(self, path: str | Path) -> None:
-        joblib.dump(self, path)
 
-    @classmethod
-    def load(cls, path: str | Path) -> "RandomForestPriceModel":
-        return joblib.load(path)
+class ExtraTreesPriceModel(_JoblibMixin, BasePriceModel):
+    def __init__(self, name: str, params: dict[str, Any] | None = None):
+        super().__init__(name, params)
+        self.model = ExtraTreesRegressor(**self.params)
+
+    def fit(self, X: pd.DataFrame, y: pd.Series) -> "ExtraTreesPriceModel":
+        self.model.fit(X, y)
+        return self
+
+    def predict(self, X: pd.DataFrame) -> pd.Series:
+        return pd.Series(self.model.predict(X), index=X.index, name="y_pred")
 
 
-class GradientBoostingPriceModel(BasePriceModel):
+class GradientBoostingPriceModel(_JoblibMixin, BasePriceModel):
     def __init__(self, name: str, params: dict[str, Any] | None = None):
         super().__init__(name, params)
         self.model = GradientBoostingRegressor(**self.params)
@@ -83,29 +96,66 @@ class GradientBoostingPriceModel(BasePriceModel):
     def predict(self, X: pd.DataFrame) -> pd.Series:
         return pd.Series(self.model.predict(X), index=X.index, name="y_pred")
 
-    def save(self, path: str | Path) -> None:
-        joblib.dump(self, path)
 
-    @classmethod
-    def load(cls, path: str | Path) -> "GradientBoostingPriceModel":
-        return joblib.load(path)
-    
+class HistGradientBoostingPriceModel(_JoblibMixin, BasePriceModel):
+    def __init__(self, name: str, params: dict[str, Any] | None = None):
+        super().__init__(name, params)
+        self.model = HistGradientBoostingRegressor(**self.params)
+
+    def fit(self, X: pd.DataFrame, y: pd.Series) -> "HistGradientBoostingPriceModel":
+        self.model.fit(X, y)
+        return self
+
+    def predict(self, X: pd.DataFrame) -> pd.Series:
+        return pd.Series(self.model.predict(X), index=X.index, name="y_pred")
 
 
-class SafeSklearnVotingPriceModel(BasePriceModel):
+class LightGBMPriceModel(_JoblibMixin, BasePriceModel):
+    """LightGBM 回归器包装。需要额外安装 lightgbm。"""
+
+    def __init__(self, name: str, params: dict[str, Any] | None = None):
+        super().__init__(name, params)
+        try:
+            from lightgbm import LGBMRegressor
+        except Exception as exc:  # pragma: no cover - optional dependency
+            raise ImportError("启用了 lightgbm 模型，但当前环境未安装 lightgbm。") from exc
+        self.model = LGBMRegressor(**self.params)
+
+    def fit(self, X: pd.DataFrame, y: pd.Series) -> "LightGBMPriceModel":
+        self.model.fit(X, y)
+        return self
+
+    def predict(self, X: pd.DataFrame) -> pd.Series:
+        return pd.Series(self.model.predict(X), index=X.index, name="y_pred")
+
+
+class CatBoostPriceModel(_JoblibMixin, BasePriceModel):
+    """CatBoost 回归器包装。需要额外安装 catboost。"""
+
+    def __init__(self, name: str, params: dict[str, Any] | None = None):
+        super().__init__(name, params)
+        try:
+            from catboost import CatBoostRegressor
+        except Exception as exc:  # pragma: no cover - optional dependency
+            raise ImportError("启用了 catboost 模型，但当前环境未安装 catboost。") from exc
+        self.model = CatBoostRegressor(**self.params)
+
+    def fit(self, X: pd.DataFrame, y: pd.Series) -> "CatBoostPriceModel":
+        self.model.fit(X, y)
+        return self
+
+    def predict(self, X: pd.DataFrame) -> pd.Series:
+        return pd.Series(self.model.predict(X), index=X.index, name="y_pred")
+
+
+class SafeSklearnVotingPriceModel(_JoblibMixin, BasePriceModel):
     """
     安全 sklearn 融合模型。
 
     职责：
-    - 复现v4中的 HGB + GBR + ETR 加权融合模型；
+    - 复现前期脚本中的 HGB + GBR + ETR 加权融合；
     - 只接收 FeatureEngineer 显式构造的安全特征；
-    - 作为当前阶段主力 sklearn 模型。
-
-    与其他模块的联动：
-    - ModelRegistry 通过 safe_sklearn_voting 注册该模型；
-    - Trainer 根据 config.yaml 创建并训练该模型；
-    - Evaluator 调用 predict() 生成验证集预测；
-    - run_pipeline.py 全量重训后用于测试集推理。
+    - 可以作为价格模型，也可以在 window_models 中作为窗口收益模型。
     """
 
     def __init__(self, name: str, params: dict[str, Any] | None = None):
@@ -121,7 +171,6 @@ class SafeSklearnVotingPriceModel(BasePriceModel):
         weights_cfg = self.params.get("weights", {})
 
         hgb = HistGradientBoostingRegressor(**hgb_params)
-
         if not use_ensemble:
             return hgb
 
@@ -135,11 +184,7 @@ class SafeSklearnVotingPriceModel(BasePriceModel):
         ]
 
         return VotingRegressor(
-            estimators=[
-                ("hgb", hgb),
-                ("gbr", gbr),
-                ("etr", etr),
-            ],
+            estimators=[("hgb", hgb), ("gbr", gbr), ("etr", etr)],
             weights=weights,
             n_jobs=None,
         )
@@ -149,15 +194,4 @@ class SafeSklearnVotingPriceModel(BasePriceModel):
         return self
 
     def predict(self, X: pd.DataFrame) -> pd.Series:
-        return pd.Series(
-            self.model.predict(X),
-            index=X.index,
-            name="y_pred",
-        )
-
-    def save(self, path: str | Path) -> None:
-        joblib.dump(self, path)
-
-    @classmethod
-    def load(cls, path: str | Path) -> "SafeSklearnVotingPriceModel":
-        return joblib.load(path)
+        return pd.Series(self.model.predict(X), index=X.index, name="y_pred")

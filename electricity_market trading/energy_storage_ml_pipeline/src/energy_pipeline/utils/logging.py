@@ -1,14 +1,13 @@
 """
-日志工具模块。
+统一日志模块。
 
 职责：
-- 提供统一的 logger 创建函数；
-- 保证所有模块使用一致的日志格式；
-- 避免每个 py 文件重复配置 logging。
-
-与其他模块的联动：
-- run_pipeline.py、DataPipeline、Trainer、Evaluator 和 Backtester 均通过 get_logger() 输出关键过程信息。
+- 为项目内所有模块提供同一格式的 logger；
+- 避免在业务代码中反复配置 logging；
+- 保持命令行输出简洁，便于竞赛调试和提交前复盘。
 """
+
+from __future__ import annotations
 
 import logging
 import sys
@@ -16,11 +15,9 @@ import sys
 
 def get_logger(name: str) -> logging.Logger:
     logger = logging.getLogger(name)
-
     if logger.handlers:
         return logger
 
-    logger.setLevel(logging.INFO)
     handler = logging.StreamHandler(sys.stdout)
     formatter = logging.Formatter(
         fmt="[%(asctime)s] [%(levelname)s] [%(name)s] %(message)s",
@@ -28,5 +25,6 @@ def get_logger(name: str) -> logging.Logger:
     )
     handler.setFormatter(formatter)
     logger.addHandler(handler)
+    logger.setLevel(logging.INFO)
     logger.propagate = False
     return logger

@@ -624,16 +624,15 @@ def _feature_exists(cols: set[str], name: str) -> bool:
 def filter_feature_columns_by_mode(cols: list[str], config: dict[str, Any]) -> list[str]:
     """根据配置筛选最终进入模型的特征列。
 
-    默认 full 模式保留历史行为。
-    baseline_weather_lite 模式用于最后提交：
-    - 保留最强 baseline 中稳定的时间/系统/日内/价格画像特征；
-    - 只加入与新能源效率、负荷和竞价空间相关的少量气象特征；
-    - 避免把 NWP parquet 中所有派生列和过多 rolling 特征全部喂给模型。
+    支持三种模式：
+    - full/all：保留所有安全数值特征；
+    - baseline_weather_lite：强 baseline + 适量气象特征；
+    - baseline_weather_minimal：更保守的最后提交模式，只保留最稳定的 baseline 特征、竞价空间特征和少量物理含义明确的气象特征。
     """
     mode = str(config.get("features", {}).get("feature_mode", "full")).strip().lower()
     if mode in {"", "full", "all"}:
         return cols
-    if mode != "baseline_weather_lite":
+    if mode not in {"baseline_weather_lite", "baseline_weather_minimal"}:
         raise ValueError(f"未知 feature_mode: {mode}")
 
     available = set(cols)
@@ -644,10 +643,12 @@ def filter_feature_columns_by_mode(cols: list[str], config: dict[str, Any]) -> l
     ]
 
     time_features = [
-        "hour", "minute", "dayofweek", "month", "day", "is_weekend", "slot",
+        "hour", "dayofweek", "month", "is_weekend", "slot",
         "slot_sin", "slot_cos", "dow_sin", "dow_cos", "month_sin", "month_cos",
         "is_morning_peak", "is_evening_peak", "is_peak_hour",
     ]
+    if mode == "baseline_weather_lite":
+        time_features = ["minute", "day"] + time_features
 
     system_features = [
         "net_load_pred", "renewable_ratio", "wind_ratio_in_renewable", "pv_ratio_in_renewable",
@@ -655,12 +656,17 @@ def filter_feature_columns_by_mode(cols: list[str], config: dict[str, Any]) -> l
         "bidding_space", "zero_marginal_supply", "zero_marginal_ratio", "thermal_need_ratio",
     ]
 
-    # 日内形态只保留 z-score 和 rank，避免 daily mean/range/diff 过度膨胀。
-    day_shape_base = [
-        "系统负荷预测值", "风光总加预测值", "风电预测值", "光伏预测值",
-        "net_load_pred", "bidding_space", "zero_marginal_ratio", "thermal_need_ratio",
-    ]
-    day_shape_features = []
+    if mode == "baseline_weather_minimal":
+        day_shape_base = [
+            "系统负荷预测值", "风光总加预测值", "风电预测值", "光伏预测值",
+            "net_load_pred", "bidding_space", "thermal_need_ratio",
+        ]
+    else:
+        day_shape_base = [
+            "系统负荷预测值", "风光总加预测值", "风电预测值", "光伏预测值",
+            "net_load_pred", "bidding_space", "zero_marginal_ratio", "thermal_need_ratio",
+        ]
+    day_shape_features: list[str] = []
     for base in day_shape_base:
         day_shape_features.extend([f"{base}_daily_z", f"{base}_daily_rank_pct"])
 
@@ -672,89 +678,83 @@ def filter_feature_columns_by_mode(cols: list[str], config: dict[str, Any]) -> l
         "price_profile_spread_hint", "price_profile_spike_hint",
     ]
 
-    # 外生预测变量的前一天同刻信号：保留少量强信号，不使用 roll192。
+    # 外生变量前一天同刻/短滚动只保留强信号；minimal 不使用 weather lag 和 roll192。
     lag_bases = [
         "系统负荷预测值", "风光总加预测值", "风电预测值", "光伏预测值",
         "net_load_pred", "bidding_space",
     ]
-    lag_features = []
+    lag_features: list[str] = []
     for base in lag_bases:
-        lag_features.extend([
-            f"{base}_d1_lag96",
-            f"{base}_d1_rollmean96",
-        ])
-    lag_features.extend([
-        "net_load_pred_d1_rollstd96",
-        "bidding_space_d1_rollstd96",
-    ])
+        lag_features.append(f"{base}_d1_lag96")
+        if mode == "baseline_weather_lite":
+            lag_features.append(f"{base}_d1_rollmean96")
+    if mode == "baseline_weather_lite":
+        lag_features.extend(["net_load_pred_d1_rollstd96", "bidding_space_d1_rollstd96"])
 
-    # 气象特征：只保留能解释风电/光伏效率、负荷压力和竞价空间的列。
+    # 只保留能解释新能源效率、负荷压力和竞价空间的气象特征。
     weather_features = [
-        # slot-level weather state
         "wind_speed_100m", "wind_power_proxy", "effective_ghi", "tcc_mean", "tcc_std",
-        "t2m_celsius", "sp_mean", "tp_sum", "nwp_missing_flag",
-        # weather × market forecast interactions
+        "t2m_celsius", "nwp_missing_flag",
         "wind_power_x_wind_pred", "wind_proxy_x_wind_pred",
         "effective_ghi_x_pv_pred", "pv_weather_boundary", "cloud_std_x_pv_pred",
         "solar_cloud_balance", "renewable_weather_shape", "weather_netload_pressure",
         "renewable_penetration_weather",
-        # ramp and regime risk
-        "wind_ramp_risk", "solar_ramp_risk", "is_night_like", "is_strong_solar", "is_high_wind",
-        # day-level weather summary for gate and model
-        "day_wind_mean", "day_wind_cv", "day_cloud_mean", "day_cloud_std",
-        "day_ghi_sum", "day_temp_range", "day_price_volatility_proxy",
-        "day_weather_risk", "day_regime_risk", "day_solar_confidence",
-        "day_wind_confidence", "day_renewable_confidence",
-    ]
-
-    weather_lag_bases = [
-        "wind_speed_100m", "effective_ghi", "tcc_mean",
-        "renewable_weather_shape", "weather_netload_pressure",
         "wind_ramp_risk", "solar_ramp_risk",
+        "day_wind_cv", "day_cloud_std", "day_temp_range", "day_weather_risk", "day_regime_risk",
+        "day_renewable_confidence",
     ]
-    weather_lag_features = []
-    for base in weather_lag_bases:
-        weather_lag_features.extend([
-            f"{base}_wx_lag96",
-            f"{base}_wx_rollmean96",
+    if mode == "baseline_weather_lite":
+        weather_features.extend([
+            "sp_mean", "tp_sum", "is_night_like", "is_strong_solar", "is_high_wind",
+            "day_wind_mean", "day_cloud_mean", "day_ghi_sum", "day_price_volatility_proxy",
+            "day_solar_confidence", "day_wind_confidence",
         ])
+
+    weather_lag_features: list[str] = []
+    if mode == "baseline_weather_lite":
+        for base in [
+            "wind_speed_100m", "effective_ghi", "tcc_mean",
+            "renewable_weather_shape", "weather_netload_pressure",
+            "wind_ramp_risk", "solar_ramp_risk",
+        ]:
+            weather_lag_features.extend([f"{base}_wx_lag96", f"{base}_wx_rollmean96"])
 
     wanted = (
         raw_features + time_features + system_features + day_shape_features
         + profile_features + lag_features + weather_features + weather_lag_features
     )
 
-    selected = []
-    seen = set()
+    selected: list[str] = []
+    seen: set[str] = set()
     for c in wanted:
         if c in available and c not in seen:
             selected.append(c)
             seen.add(c)
 
-    # 兜底：如果 NWP cache 的字段命名与预期不同，补充少量包含关键词的气象列，但限制数量。
+    # 兜底：NWP 字段名不一致时，只补极少量关键词列；minimal 模式更严格。
     fallback_weather_keywords = (
         "wind_speed", "wind_power", "effective_ghi", "ghi", "tcc", "cloud",
-        "t2m", "temp", "sp_", "tp_", "weather",
+        "t2m", "temp", "weather",
     )
-    max_fallback_weather = int(config.get("features", {}).get("max_fallback_weather_features", 20))
-    fallback = []
+    default_max = 6 if mode == "baseline_weather_minimal" else 16
+    max_fallback_weather = int(config.get("features", {}).get("max_fallback_weather_features", default_max))
+    fallback: list[str] = []
     for c in cols:
         lc = c.lower()
         if c in seen:
             continue
         if any(k in lc for k in fallback_weather_keywords):
-            # 不要把所有高阶历史气象滚动特征都捞进来。
-            if "roll192" in lc or "hist_roll" in lc:
+            if "roll192" in lc or "hist_roll" in lc or "rollstd" in lc:
                 continue
             fallback.append(c)
         if len(fallback) >= max_fallback_weather:
             break
 
     selected.extend(fallback)
-    if len(selected) < 40:
+    min_required = 35 if mode == "baseline_weather_minimal" else 40
+    if len(selected) < min_required:
         raise RuntimeError(
-            f"baseline_weather_lite 特征过少: {len(selected)}。"
-            "请检查原始特征和 NWP cache 是否正确合并。"
+            f"{mode} 特征过少: {len(selected)}。请检查原始特征和 NWP cache 是否正确合并。"
         )
     return selected
 
@@ -1321,9 +1321,14 @@ def backtest_gate_rules(
     out = pd.DataFrame(records)
     gate_cfg = config["strategy"].get("gate_search", {})
     min_trade_ratio = float(gate_cfg.get("min_trade_ratio", 0.0))
-    if min_trade_ratio > 0:
+    max_trade_ratio = float(gate_cfg.get("max_trade_ratio", 1.0))
+    if min_trade_ratio > 0 or max_trade_ratio < 1.0:
         min_trade_days = np.ceil(out["total_days"].astype(float) * min_trade_ratio).astype(int)
-        filtered = out[out["trade_days"].astype(int) >= min_trade_days].copy()
+        max_trade_days = np.floor(out["total_days"].astype(float) * max_trade_ratio).astype(int)
+        filtered = out[
+            (out["trade_days"].astype(int) >= min_trade_days)
+            & (out["trade_days"].astype(int) <= max_trade_days)
+        ].copy()
         if len(filtered) > 0:
             out = filtered
 
@@ -1485,6 +1490,51 @@ def safeguard_gate_rule(
             "uncertainty_threshold": float("inf"),
         }
     return gate_rule
+
+
+
+def adjust_gate_rule_by_test_signal(
+    gate_rule: dict[str, float],
+    test_signal: pd.DataFrame,
+    config: dict[str, Any],
+) -> dict[str, float]:
+    """仅利用测试集预测信号约束交易频率，不使用任何测试标签。
+
+    上一次 53/59 交易过度积极。本函数在测试信号上估计按当前 gate 会交易多少天，
+    如果超过 max_test_trade_ratio，则提高 score_threshold 到刚好压低交易频率的水平。
+    """
+    gate_cfg = config.get("strategy", {}).get("gate_search", {})
+    max_ratio = gate_cfg.get("max_test_trade_ratio")
+    if max_ratio is None or len(test_signal) == 0:
+        return gate_rule
+    max_ratio = float(max_ratio)
+    if not (0.0 < max_ratio < 1.0):
+        return gate_rule
+
+    out = test_signal.copy()
+    base_unc = float(gate_rule.get("uncertainty_threshold", float("inf")))
+    score_th = float(gate_rule.get("score_threshold", 0.0))
+    out["__eligible_unc__"] = out["combined_uncertainty"].astype(float) <= base_unc
+    out["__trade__"] = out["__eligible_unc__"] & (out["lower_bound_profit"].astype(float) >= score_th)
+    current_trades = int(out["__trade__"].sum())
+    max_trades = max(1, int(np.floor(len(out) * max_ratio)))
+    if current_trades <= max_trades:
+        return gate_rule
+
+    eligible_scores = out.loc[out["__eligible_unc__"], "lower_bound_profit"].astype(float).sort_values(ascending=False).to_numpy()
+    if len(eligible_scores) == 0:
+        return gate_rule
+    # 第 max_trades 个候选的分数作为阈值；再略微上浮，避免并列值导致交易数仍过多。
+    idx = min(max_trades - 1, len(eligible_scores) - 1)
+    adjusted_score = max(score_th, float(eligible_scores[idx]) + 1e-6)
+    print(
+        f"[gate] cap test trades: {current_trades}/{len(out)} -> <= {max_trades}/{len(out)}, "
+        f"score_th {score_th:.2f} -> {adjusted_score:.2f}"
+    )
+    return {
+        "score_threshold": adjusted_score,
+        "uncertainty_threshold": base_unc,
+    }
 
 
 def make_submission(
@@ -1768,6 +1818,9 @@ def main() -> None:
             )
 
     gate_rule = safeguard_gate_rule(gate_rule, main_valid_signal, valid_part, best, cfg)
+    valid_signal = build_daily_signal_frame(valid_part, valid_preds, best, cfg)
+    test_signal = build_daily_signal_frame(test_feat_full, full_pred_map, best, cfg)
+    gate_rule = adjust_gate_rule_by_test_signal(gate_rule, test_signal, cfg)
     print(
         f"[step] gate rule score_th={gate_rule['score_threshold']:.2f}, "
         f"unc_th={gate_rule['uncertainty_threshold']:.4f}"
@@ -1780,8 +1833,6 @@ def main() -> None:
         config=cfg,
     )
 
-    valid_signal = build_daily_signal_frame(valid_part, valid_preds, best, cfg)
-    test_signal = build_daily_signal_frame(test_feat_full, full_pred_map, best, cfg)
     valid_gate_backtest = backtest_gate_rules(
         signal_df=valid_signal,
         truth_frame=valid_part,

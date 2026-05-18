@@ -1,0 +1,59 @@
+paths:
+  train_features_path: ../energy_storage_ml_pipeline/data/raw/train/mengxi_boundary_anon_filtered.csv
+  train_labels_path: ../energy_storage_ml_pipeline/data/raw/train/mengxi_node_price_selected.csv
+  test_features_path: ../energy_storage_ml_pipeline/data/raw/test/test_in_feature_ori.csv
+  nwp_slot_cache_parquet: ../energy_storage_ml_pipeline/data/processed/nwp/nwp_slot_features.parquet
+  nwp_day_cache_parquet: ../energy_storage_ml_pipeline/data/processed/nwp/nwp_day_features.parquet
+  output_dir: outputs_interval
+
+data:
+  datetime_col: times
+  target_col: A
+  points_per_day: 96
+  # 设置为 [1, 2] 可以复现实验；设置为 null 则使用 tail validation_ratio。
+  validation_months: [1, 2]
+  validation_ratio: 0.2
+
+features:
+  # 关键开关：手动跑多次实验时只改这里。
+  use_weather: true
+  use_nwp_slot_cache: true
+  use_nwp_day_cache: true
+  use_boundary_lag96: false
+  forbidden_keywords: ["实际值"]
+
+model:
+  random_state: 42
+  gbr_strong:
+    n_estimators: 350
+    learning_rate: 0.035
+    max_depth: 4
+    min_samples_leaf: 20
+    subsample: 0.85
+
+strategy:
+  window_size: 8
+  power_abs: 1000
+
+  # 核心思想：ML 预测价格只作为弱排序信号；更多依赖历史画像和竞价空间。
+  interval_weights:
+    pred_rank: 0.15
+    profile_rank: 0.30
+    market_rank: 0.45
+    weather_rank: 0.10
+
+  pair_score_weights:
+    confidence: 0.55
+    profile_spread: 0.20
+    market_spread: 0.20
+    pred_spread: 0.05
+
+  consistency_bonus: 0.03
+
+  threshold_search:
+    score_percentiles: [0, 10, 20, 30, 40, 50, 60, 70, 80]
+    confidence_percentiles: [0, 10, 20, 30, 40, 50, 60]
+    min_trade_ratio: 0.35
+    max_trade_ratio: 0.85
+    std_penalty: 0.15
+    negative_day_penalty: 350.0

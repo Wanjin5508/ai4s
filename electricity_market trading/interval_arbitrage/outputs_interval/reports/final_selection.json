@@ -1,0 +1,27 @@
+{
+  "model": "gbr_strong",
+  "feature_count": 247,
+  "weather_feature_count": 86,
+  "use_weather": true,
+  "validation_metrics": {
+    "rmse": 0.883528134192535,
+    "mae": 0.5635951166534794
+  },
+  "interval_rule": {
+    "score_threshold": 0.0,
+    "confidence_threshold": 0.9367271482691107
+  },
+  "best_threshold_result": {
+    "score_threshold": 0.0,
+    "confidence_threshold": 0.9367271482691107,
+    "mean_daily_profit": 12980.08025569384,
+    "total_profit": 726884.494318855,
+    "std_daily_profit": 12230.809977416442,
+    "trade_days": 45.0,
+    "negative_profit_days": 0.0,
+    "total_days": 56.0,
+    "objective_score": 11145.458759081374
+  },
+  "test_trade_days": 45,
+  "test_total_days": 59
+}

@@ -271,3 +271,32 @@ times, 实时价格, power
 - 新策略进入 `optimization/`，不要写在主入口里。
 - `run_pipeline.py` 只负责流程编排，不承载算法细节。
 - 每次提交前保留 reports 文件，便于复盘为什么某个 output.csv 被选为主提交。
+
+## 不引入天气数据的收益优化增强版
+
+当前版本新增了 A-E 五类收益导向增强模块，全部由 `configs/config.yaml` 控制：
+
+1. **Rolling / Walk-forward Validation**：跨多个历史验证窗口选择更稳定的价格 backbone。
+2. **保守 Final Mode 选择**：避免 rerank/hybrid 小幅领先就替代 price-only。
+3. **多路候选窗口召回**：除预测价差 top-k 外，增加低充电价、高放电价、rank 组合、spread z-score 等候选来源。
+4. **Trade / No-trade Gate**：训练候选盈利概率分类器，过滤高风险候选窗口。
+5. **Residual Hybrid 细化**：更细 alpha 搜索，并支持残差预测分位数裁剪。
+
+推荐使用顺序：
+
+```text
+先保持 trade_gate.enabled=false，运行多路候选召回 + conservative final selection；
+如果线下 negative_profit_days 偏高，再打开 trade_gate；
+正式提交前可打开 rolling.enabled=true 做稳定性重排。
+```
+
+核心报告文件：
+
+```text
+outputs/reports/profit_price_model_selection.csv
+outputs/reports/profit_price_model_selection_cv_detail.csv
+outputs/reports/profit_window_rerank_selection.csv
+outputs/reports/profit_hybrid_residual_selection.csv
+outputs/reports/final_strategy_selection.json
+outputs/reports/window_test_gate_probabilities.csv
+```

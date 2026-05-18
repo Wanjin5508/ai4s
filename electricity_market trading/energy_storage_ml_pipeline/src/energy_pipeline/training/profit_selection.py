@@ -1,17 +1,18 @@
 """
 收益导向价格模型选择模块。
 
-本模块把原先 v2 脚本中的核心逻辑纳入标准数据管线：
+本模块把原先 v2 脚本中的核心逻辑纳入标准数据管线，并增加 A 方案：
+rolling / walk-forward validation 稳定性选择。
+
+核心能力：
 1. 对 config.models 中 enabled=true 的价格模型逐一训练；
 2. 每个模型都在验证集上预测实时价格；
 3. 对每个预测结果搜索最优套利阈值；
 4. 按验证集 mean_daily_profit，而不是单纯按 RMSE，选择价格 backbone；
-5. 可选构造 top-k 模型融合候选，例如 top2_equal、top2_70_30、top3_equal。
-
-为什么要单独做这个模块：
-- 竞赛得分由预测误差和套利策略共同决定，低 RMSE 不必然带来高收益；
-- 价格模型选择是“预测层”的事情，window rerank 是“决策候选排序层”的事情，
-  两者需要解耦，才能后续替换为深度神经网络或其他模型。
+5. 可选构造 top-k 模型融合候选；
+6. 可选在多折 rolling validation 上重估候选稳定性，按
+   cv_mean_daily_profit - std_penalty * cv_std_daily_profit - neg_day_penalty * cv_neg_days
+   选择更稳的 backbone。
 """
 
 from __future__ import annotations
@@ -48,9 +49,11 @@ class PriceCandidateResult:
     weights:
         与 model_names 一一对应。single 模型固定为 [1.0]。
     best_threshold:
-        在验证集上搜索到的最优 min_predicted_profit。
+        在主验证集上搜索到的最优 min_predicted_profit。
     mean_daily_profit:
-        该候选在验证集真实价格上回测得到的平均日收益，是 v2/v3/v3.1 的主要选模指标。
+        该候选在主验证集真实价格上回测得到的平均日收益。
+    stability_score:
+        若启用 rolling validation，则是跨折稳定性惩罚后的选择指标。
     """
 
     name: str
@@ -67,6 +70,11 @@ class PriceCandidateResult:
     total_days: int
     oracle_mean_daily_profit: float
     regret: float
+    cv_mean_daily_profit: float | None = None
+    cv_std_daily_profit: float | None = None
+    cv_mean_negative_profit_days: float | None = None
+    cv_mean_trade_days: float | None = None
+    stability_score: float | None = None
 
 
 @dataclass
@@ -78,6 +86,7 @@ class PriceSelectionResult:
     trained_models: dict[str, BasePriceModel]
     train_predictions: dict[str, np.ndarray]
     valid_predictions: dict[str, np.ndarray]
+    cv_report: pd.DataFrame | None = None
 
 
 @dataclass
@@ -97,8 +106,17 @@ class ProfitPriceSelector:
         self.config = config
         self.logger = get_logger(self.__class__.__name__)
 
-    def fit_select(self, dataset: DatasetBundle) -> PriceSelectionResult:
-        """训练所有启用价格模型，并按验证集套利收益选出最优 backbone。"""
+    def fit_select(
+        self,
+        dataset: DatasetBundle,
+        cv_datasets: list[DatasetBundle] | None = None,
+    ) -> PriceSelectionResult:
+        """训练所有启用价格模型，并按验证集套利收益选出最优 backbone。
+
+        参数：
+        - dataset: 主验证折。下游 window rerank 仍使用这一个折生成候选，保证原管线行为稳定。
+        - cv_datasets: 可选 rolling folds。若配置 use_for_selection=true，会用跨折稳定性重排候选。
+        """
         trained_models: dict[str, BasePriceModel] = {}
         train_predictions: dict[str, np.ndarray] = {}
         valid_predictions: dict[str, np.ndarray] = {}
@@ -160,12 +178,22 @@ class ProfitPriceSelector:
                 strategy_cfg=strategy_cfg,
             )
 
+        cv_report = None
+        if cv_datasets and bool(get_config(self.config, "profit_pipeline.validation.rolling.enabled", False)):
+            cv_report = self._score_candidates_on_rolling_cv(candidates, cv_datasets, strategy_cfg)
+            self._attach_cv_scores(candidates, cv_report)
+
         candidates = self._sort_candidates(candidates)
         best = candidates[0]
 
         self.logger.info("最佳价格 backbone: %s", best.name)
         self.logger.info("组成模型: %s, 权重: %s", best.model_names, best.weights)
-        self.logger.info("验证收益: %.6f, threshold=%.6f", best.mean_daily_profit, best.best_threshold)
+        self.logger.info(
+            "验证收益: %.6f, threshold=%.6f, stability_score=%s",
+            best.mean_daily_profit,
+            best.best_threshold,
+            None if best.stability_score is None else round(best.stability_score, 6),
+        )
 
         return PriceSelectionResult(
             best=best,
@@ -173,6 +201,7 @@ class ProfitPriceSelector:
             trained_models=trained_models,
             train_predictions=train_predictions,
             valid_predictions=valid_predictions,
+            cv_report=cv_report,
         )
 
     def refit_candidate(
@@ -181,11 +210,7 @@ class ProfitPriceSelector:
         bundle: FullTrainTestBundle,
         save_dir: str | Path | None = None,
     ) -> RefitPriceResult:
-        """按选中的候选配置在全量训练集上重训，并生成 full/test 价格预测。
-
-        对 blend 候选，本函数会重新训练每个组件模型，再按验证阶段确定的 weights
-        做线性融合。这样验证阶段和提交阶段的模型结构完全一致。
-        """
+        """按选中的候选配置在全量训练集上重训，并生成 full/test 价格预测。"""
         full_train_preds: dict[str, np.ndarray] = {}
         full_test_preds: dict[str, np.ndarray] = {}
         models: dict[str, BasePriceModel] = {}
@@ -244,13 +269,7 @@ class ProfitPriceSelector:
             percentiles=list(get_config(self.config, "profit_pipeline.price_selection.threshold_percentiles", [10,20,30,40,50,60,70,80,85,90,95])),
         )
 
-        pred_frame = pd.DataFrame(
-            {
-                datetime_col: pd.to_datetime(val_times),
-                target_col: y_val,
-                "__pred__": y_pred,
-            }
-        )
+        pred_frame = pd.DataFrame({datetime_col: pd.to_datetime(val_times), target_col: y_val, "__pred__": y_pred})
         threshold_result = backtest_thresholds(
             prediction_frame=pred_frame,
             threshold_grid=threshold_grid,
@@ -267,7 +286,6 @@ class ProfitPriceSelector:
 
         best = threshold_result.iloc[0]
         oracle = self._oracle_profit(val_times, y_val, datetime_col, strategy_cfg)
-
         mse = mean_squared_error(y_val, y_pred)
         return PriceCandidateResult(
             name=name,
@@ -312,7 +330,6 @@ class ProfitPriceSelector:
 
             train_predictions[name] = blend_train
             valid_predictions[name] = blend_valid
-
             result = self.evaluate_candidate(
                 name=name,
                 kind="blend",
@@ -343,8 +360,96 @@ class ProfitPriceSelector:
                 profits = np.array([max(r.mean_daily_profit, 1e-6) for r in single_sorted[:3]], dtype=float)
                 add_blend("blend_top3_profit_weighted", top3, (profits / profits.sum()).tolist())
 
+    def _score_candidates_on_rolling_cv(
+        self,
+        candidates: list[PriceCandidateResult],
+        cv_datasets: list[DatasetBundle],
+        strategy_cfg: dict[str, Any],
+    ) -> pd.DataFrame:
+        """在 rolling folds 上复训并评估主验证折产生的候选结构。"""
+        rows: list[dict[str, Any]] = []
+        enabled_model_cfgs = [cfg for cfg in self.config.models if getattr(cfg, "enabled", False)]
+
+        for fold_idx, fold in enumerate(cv_datasets, start=1):
+            self.logger.info("rolling validation fold %s/%s: %s", fold_idx, len(cv_datasets), fold.fold_name)
+            fold_train_preds: dict[str, np.ndarray] = {}
+            fold_valid_preds: dict[str, np.ndarray] = {}
+
+            for model_cfg in enabled_model_cfgs:
+                params = namespace_to_dict(getattr(model_cfg, "params", {})) or {}
+                model = ModelRegistry.create(model_cfg.class_key, f"{model_cfg.name}_{fold.fold_name}", params=params)
+                model.fit(fold.X_train, fold.y_train)
+                fold_train_preds[model_cfg.name] = np.asarray(model.predict(fold.X_train), dtype=float)
+                fold_valid_preds[model_cfg.name] = np.asarray(model.predict(fold.X_valid), dtype=float)
+
+            for cand in candidates:
+                # 只评估组件模型在该折可用的候选。理论上均可用；这里做保护，方便后续禁用模型。
+                if any(m not in fold_valid_preds for m in cand.model_names):
+                    continue
+                pred = np.zeros(len(fold.X_valid), dtype=float)
+                for model_name, weight in zip(cand.model_names, cand.weights):
+                    pred += float(weight) * fold_valid_preds[model_name]
+                result = self.evaluate_candidate(
+                    name=cand.name,
+                    kind=cand.kind,
+                    model_names=cand.model_names,
+                    weights=cand.weights,
+                    val_times=fold.valid_frame[fold.datetime_col].values,
+                    y_val=fold.y_valid.to_numpy(dtype=float),
+                    y_pred=pred,
+                    strategy_cfg=strategy_cfg,
+                    target_col=fold.target_col,
+                    datetime_col=fold.datetime_col,
+                )
+                rows.append({"fold_name": fold.fold_name, **result.__dict__})
+
+        return pd.DataFrame(rows)
+
+    def _attach_cv_scores(self, candidates: list[PriceCandidateResult], cv_report: pd.DataFrame) -> None:
+        if cv_report is None or len(cv_report) == 0:
+            return
+        std_penalty = float(get_config(self.config, "profit_pipeline.validation.rolling.std_penalty", 0.25))
+        neg_day_penalty = float(get_config(self.config, "profit_pipeline.validation.rolling.negative_day_penalty", 200.0))
+        grouped = cv_report.groupby("name")
+        stats = grouped.agg(
+            cv_mean_daily_profit=("mean_daily_profit", "mean"),
+            cv_std_daily_profit=("mean_daily_profit", "std"),
+            cv_mean_negative_profit_days=("negative_profit_days", "mean"),
+            cv_mean_trade_days=("trade_days", "mean"),
+        ).reset_index()
+        stats["cv_std_daily_profit"] = stats["cv_std_daily_profit"].fillna(0.0)
+        stats["stability_score"] = (
+            stats["cv_mean_daily_profit"]
+            - std_penalty * stats["cv_std_daily_profit"]
+            - neg_day_penalty * stats["cv_mean_negative_profit_days"]
+        )
+        by_name = {row["name"]: row for _, row in stats.iterrows()}
+        for cand in candidates:
+            row = by_name.get(cand.name)
+            if row is None:
+                continue
+            cand.cv_mean_daily_profit = float(row["cv_mean_daily_profit"])
+            cand.cv_std_daily_profit = float(row["cv_std_daily_profit"])
+            cand.cv_mean_negative_profit_days = float(row["cv_mean_negative_profit_days"])
+            cand.cv_mean_trade_days = float(row["cv_mean_trade_days"])
+            cand.stability_score = float(row["stability_score"])
+
     def _sort_candidates(self, candidates: list[PriceCandidateResult]) -> list[PriceCandidateResult]:
         select_by = str(get_config(self.config, "profit_pipeline.price_selection.select_by", "mean_daily_profit"))
+        rolling_use = bool(get_config(self.config, "profit_pipeline.validation.rolling.use_for_selection", False))
+        if rolling_use and any(c.stability_score is not None for c in candidates):
+            select_by = "stability_score"
+
+        if select_by == "stability_score":
+            return sorted(
+                candidates,
+                key=lambda r: (
+                    -np.inf if r.stability_score is None else r.stability_score,
+                    r.mean_daily_profit,
+                    -r.negative_profit_days,
+                ),
+                reverse=True,
+            )
         if select_by == "mean_daily_profit":
             return sorted(candidates, key=lambda r: (r.mean_daily_profit, -r.negative_profit_days), reverse=True)
         if select_by == "rmse":

@@ -147,15 +147,23 @@ def run_profit_pipeline(config, algorithm: str) -> None:
     logger.info("构建训练/验证数据集...")
     dataset = data_pipeline.build_validation_dataset()
 
+    cv_datasets = None
+    if bool(get_config(config, "profit_pipeline.validation.rolling.enabled", False)):
+        logger.info("构建 rolling validation 数据集，用于收益稳定性选择...")
+        cv_datasets = data_pipeline.build_rolling_validation_datasets()
+        logger.info("rolling validation 折数: %s", len(cv_datasets))
+
     # =========================
     # 1. v2: 收益导向价格 backbone 选择
     # =========================
     price_selector = ProfitPriceSelector(config)
-    price_result = price_selector.fit_select(dataset)
+    price_result = price_selector.fit_select(dataset, cv_datasets=cv_datasets)
     best_price = price_result.best
 
     price_selection_df = pd.DataFrame([asdict(r) for r in price_result.candidates])
     exporter.export_dataframe(price_selection_df, "reports", "profit_price_model_selection.csv")
+    if price_result.cv_report is not None:
+        exporter.export_dataframe(price_result.cv_report, "reports", "profit_price_model_selection_cv_detail.csv")
     exporter.export_json({"best_price_candidate": asdict(best_price)}, "reports", "best_price_candidate.json")
 
     # v2 模式只做 price-only，不做 window rerank。
@@ -276,6 +284,18 @@ def run_profit_pipeline(config, algorithm: str) -> None:
     rerank_submission = None
     hybrid_submission = None
 
+    test_gate_prob = None
+    if bool(get_config(config, "trade_gate.enabled", False)):
+        logger.info("全量重训 trade/no-trade gate，并预测测试候选盈利概率...")
+        test_gate_prob, _ = window_selector.refit_predict_trade_gate(
+            train_candidates=full_train_candidates,
+            test_candidates=test_candidates,
+            feature_cols=feature_cols,
+        )
+        gate_report = test_candidates[["date", "tc", "td", "price_pred_profit"]].copy()
+        gate_report["gate_profit_prob"] = test_gate_prob
+        exporter.export_dataframe(gate_report, "reports", "window_test_gate_probabilities.csv")
+
     if window_selection.best_window is not None:
         logger.info("全量重训 pure window rerank: %s", window_selection.best_window.window_model_name)
         test_window_pred, _ = window_selector.refit_predict_window(
@@ -292,6 +312,7 @@ def run_profit_pipeline(config, algorithm: str) -> None:
             threshold=window_selection.best_window.best_threshold,
             pred_price=refit_price.test_prediction,
             datetime_col=datetime_col,
+            gate_probability=test_gate_prob,
         )
         exporter.export_power_submission(rerank_submission, "output_window_rerank.csv")
 
@@ -315,6 +336,7 @@ def run_profit_pipeline(config, algorithm: str) -> None:
             threshold=window_selection.best_hybrid.best_threshold,
             pred_price=refit_price.test_prediction,
             datetime_col=datetime_col,
+            gate_probability=test_gate_prob,
         )
         exporter.export_power_submission(hybrid_submission, "output_hybrid_residual.csv")
 

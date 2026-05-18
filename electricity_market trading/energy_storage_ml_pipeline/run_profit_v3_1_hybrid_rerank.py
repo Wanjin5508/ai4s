@@ -42,18 +42,6 @@ from sklearn.ensemble import (
     VotingRegressor,
 )
 
-try:
-    from src.energy_pipeline.data.nwp_feature_engineer import (
-        build_or_load_nwp_features,
-        merge_nwp_into_main_df,
-    )
-except ImportError:
-    # 兼容把 nwp_feature_engineer.py 放在项目根目录的情况。
-    from nwp_feature_engineer import (
-        build_or_load_nwp_features,
-        merge_nwp_into_main_df,
-    )
-
 warnings.filterwarnings("ignore")
 
 
@@ -97,87 +85,6 @@ def get_nested(d: dict, keys: list[str], default=None):
             return default
         cur = cur[k]
     return cur
-
-
-def build_nwp_builder_if_enabled(config: dict):
-    """按 config.nwp 初始化 NWP 特征缓存。
-
-    关键点：v3.1 是独立收益导向脚本，不经过普通 DataPipeline，
-    因此必须在本脚本内部显式加载 parquet 缓存并合并 NWP。
-    """
-    nwp_cfg = get_nested(config, ["nwp"], {}) or {}
-
-    if not bool(nwp_cfg.get("enabled", False)):
-        print("[NWP-CHECK] nwp.enabled=false，跳过 NWP 特征")
-        return None
-
-    nwp_builder = build_or_load_nwp_features(
-        nwp_dir=nwp_cfg.get("dir", "data/external/all_nc"),
-        parquet_dir=nwp_cfg.get("parquet_dir", "data/processed/nwp"),
-        force_rebuild=bool(nwp_cfg.get("force_rebuild", False)),
-        nc_date_format=nwp_cfg.get("nc_date_format", "%Y%m%d"),
-    )
-
-    slot_cols = nwp_builder.get_slot_feature_cols()
-    print(f"[NWP-CHECK] NWP builder 已启用，slot 特征列数: {len(slot_cols)}")
-    return nwp_builder
-
-
-def append_nwp_slot_features(
-    df: pd.DataFrame,
-    nwp_builder,
-    datetime_col: str,
-    name: str,
-) -> pd.DataFrame:
-    """把 slot 级 NWP 特征合并到 v3.1 的价格模型输入表。
-
-    合并键：date + slot。
-    注意：slot 必须已经由 build_basic_features() 生成。
-    """
-    if nwp_builder is None:
-        return df
-
-    if "slot" not in df.columns:
-        raise KeyError("NWP 合并前需要先调用 build_basic_features() 生成 slot 列")
-
-    out = df.copy()
-    out[datetime_col] = pd.to_datetime(out[datetime_col])
-    out["date"] = out[datetime_col].dt.date
-
-    out = merge_nwp_into_main_df(
-        main_df=out,
-        nwp_builder=nwp_builder,
-        date_col="date",
-        slot_col="slot",
-    )
-
-    nwp_cols = nwp_builder.get_slot_feature_cols()
-    existing = [c for c in nwp_cols if c in out.columns]
-
-    # 即使底层 merge 函数没有生成该列，也保证 feature_cols 中的列存在。
-    if "nwp_missing_flag" not in out.columns:
-        if existing:
-            out["nwp_missing_flag"] = out[existing].isna().all(axis=1).astype(int)
-        else:
-            out["nwp_missing_flag"] = 1
-
-    print(f"[NWP-CHECK] {name}: nwp_cols={len(existing)}")
-    if existing:
-        print(
-            f"[NWP-CHECK] {name}: all_missing_ratio="
-            f"{out[existing].isna().all(axis=1).mean():.4f}"
-        )
-        print(
-            f"[NWP-CHECK] {name}: any_missing_ratio="
-            f"{out[existing].isna().any(axis=1).mean():.4f}"
-        )
-        print(
-            f"[NWP-CHECK] {name}: nwp_missing_flag_ratio="
-            f"{out['nwp_missing_flag'].mean():.4f}"
-        )
-        print(f"[NWP-CHECK] {name}: date_range={out['date'].min()} ~ {out['date'].max()}")
-
-    return out
 
 
 def rmse(y_true, y_pred) -> float:
@@ -472,20 +379,6 @@ def get_model_features(config: dict) -> list[str]:
         "price_profile_rank_by_slot",
     ]
 
-    # 第一阶段只把 slot 级 NWP 特征接入价格模型；
-    # day 级 NWP 特征暂不进入 window rerank，避免一次改动过多。
-    nwp_slot_features: list[str] = []
-    if bool(get_nested(config, ["nwp", "enabled"], False)):
-        nwp_slot_features = list(
-            get_nested(
-                config,
-                ["competition_features", "nwp_slot_feature_cols"],
-                [],
-            )
-        )
-        if "nwp_missing_flag" not in nwp_slot_features:
-            nwp_slot_features.append("nwp_missing_flag")
-
     features = (
         list(raw_feature_cols)
         + time_features
@@ -494,7 +387,6 @@ def get_model_features(config: dict) -> list[str]:
         + rank_features
         + interaction_features
         + profile_features
-        + nwp_slot_features
     )
 
     forbidden_keywords = get_nested(config, ["competition_features", "forbidden_keywords"], ["实际值"])
@@ -1376,17 +1268,9 @@ def main():
 
     # 1. 数据和特征
     df_train_raw, df_test_raw = load_data(config)
-    nwp_builder = build_nwp_builder_if_enabled(config)
 
     print("[features] 构建基础特征...")
     df_train_base = build_basic_features(df_train_raw, datetime_col)
-    df_train_base = append_nwp_slot_features(
-        df=df_train_base,
-        nwp_builder=nwp_builder,
-        datetime_col=datetime_col,
-        name="validation_all_train",
-    )
-
     train_part, val_part = split_by_complete_days(df_train_base, datetime_col, val_ratio=val_ratio)
 
     profile_for_val = fit_price_profile(train_part, target_col)
@@ -1660,22 +1544,10 @@ def main():
     # 5. 全量重训价格模型 + 生成 full/test backbone pred
     print("[full] 构建全量训练集和测试集特征...")
     df_train_full = build_basic_features(df_train_raw, datetime_col)
-    df_train_full = append_nwp_slot_features(
-        df=df_train_full,
-        nwp_builder=nwp_builder,
-        datetime_col=datetime_col,
-        name="full_train",
-    )
     profile_full = fit_price_profile(df_train_full, target_col)
     df_train_full = apply_price_profile(df_train_full, profile_full)
 
     df_test_full = build_basic_features(df_test_raw, datetime_col)
-    df_test_full = append_nwp_slot_features(
-        df=df_test_full,
-        nwp_builder=nwp_builder,
-        datetime_col=datetime_col,
-        name="test",
-    )
     df_test_full = apply_price_profile(df_test_full, profile_full)
 
     X_full, full_fill_values = prepare_matrix(df_train_full, features)

@@ -1,85 +1,65 @@
-# Energy Storage Profit-Oriented ML Pipeline
+# Energy Storage ML Pipeline
 
-这是一个面向“储能电站收益优化竞赛”的可插拔机器学习项目骨架。重构目标是把前期临时实验脚本 `v2`、`v3`、`v3.1` 统一纳入现有数据管线，避免后续版本越多、脚本越多、算法难以管理的问题。
+这是一个面向“储能电站收益优化竞赛”的工业级机器学习项目骨架。它将数据处理、特征工程、模型训练、模型评估和储能收益回测拆成独立模块，并通过配置文件控制模型开关、参数和回测策略。
 
-## 1. 本次重构解决的问题
+## 设计目标
 
-前期脚本的实验逻辑大致如下：
+1. **配置驱动**：尽量避免命令行传参。主要实验参数集中在 `configs/config.yaml`。
+2. **模型可插拔**：通过 `ModelRegistry` 注册模型，通过配置中的 `enabled` 控制是否参与训练和评估。
+3. **预测与决策解耦**：预测模块只负责价格/标签预测；回测模块负责基于预测结果生成储能充放电动作并计算收益。
+4. **方便扩展**：新增算法时只需要新增一个模型类，并在注册表中注册。
+5. **面向团队协作**：每个模块职责单一，便于多人并行开发、代码审查和单元测试。
 
-| 版本 | 核心能力 | 当前整合位置 |
-|---|---|---|
-| v2 | 不按 RMSE 选模型，而是按验证集套利收益选择价格模型/融合模型 | `training/profit_selection.py` |
-| v3 | 用价格模型生成每日 top-k 合法充放电窗口，再训练 `window_profit_model` 直接 rerank | `optimization/window_rerank.py` |
-| v3.1 | 在 v3 基础上增加 `residual hybrid rerank`，用残差模型保守校正 price-only 排序 | `optimization/window_rerank.py` |
-
-主入口仍然是：
-
-```bash
-python run_pipeline.py
-```
-
-运行模式由 `configs/config.yaml` 控制：
-
-```yaml
-profit_pipeline:
-  algorithm: v3_1_hybrid_rerank
-  final_mode: auto
-```
-
-支持的 `algorithm`：
+## 项目结构
 
 ```text
-legacy_rmse             # 保留原始管线行为：按 RMSE/MAE 选模型，再做 price-only 策略
-v2_price_only           # 收益导向选择价格模型/融合模型，只导出 price-only
-v3_window_rerank        # 在 v2 backbone 上增加 pure window rerank
-v3_1_hybrid_rerank      # 在 v3 基础上增加 residual hybrid rerank，并自动选择主提交
-```
-
-## 2. 项目结构
-
-```text
-energy_storage_ml_pipeline_refactor/
+energy_storage_ml_pipeline/
 ├── configs/
 │   └── config.yaml
+├── data/
+│   ├── raw/
+│   ├── processed/
+│   └── external/
+├── outputs/
+│   ├── models/
+│   ├── predictions/
+│   ├── reports/
+│   └── backtests/
 ├── run_pipeline.py
 ├── requirements.txt
-├── docs/
-│   └── extension_guide.md
-└── src/
-    └── energy_pipeline/
-        ├── config.py
-        ├── data/
-        │   ├── loader.py
-        │   ├── cleaner.py
-        │   ├── feature_engineering.py
-        │   ├── splitter.py
-        │   └── pipeline.py
-        ├── models/
-        │   ├── base.py
-        │   ├── registry.py
-        │   └── sklearn_models.py
-        ├── training/
-        │   ├── trainer.py
-        │   ├── evaluator.py
-        │   └── profit_selection.py
-        ├── optimization/
-        │   ├── threshold_search.py
-        │   ├── strategy.py
-        │   ├── window_rerank.py
-        │   ├── battery.py
-        │   └── backtester.py
-        ├── reporting/
-        │   └── exporter.py
-        └── utils/
-            ├── config_utils.py
-            └── logging.py
+├── src/
+│   └── energy_pipeline/
+│       ├── config.py
+│       ├── data/
+│       │   ├── loader.py
+│       │   ├── cleaner.py
+│       │   ├── feature_engineering.py
+│       │   ├── splitter.py
+│       │   └── pipeline.py
+│       ├── models/
+│       │   ├── base.py
+│       │   ├── registry.py
+│       │   └── sklearn_models.py
+│       ├── training/
+│       │   ├── trainer.py
+│       │   └── evaluator.py
+│       ├── optimization/
+│       │   ├── battery.py
+│       │   ├── strategy.py
+│       │   └── backtester.py
+│       ├── reporting/
+│       │   └── exporter.py
+│       └── utils/
+│           └── logging.py
+└── tests/
+    └── test_registry.py
 ```
 
-## 3. 架构说明
+## 架构图
 
 ```mermaid
 flowchart TD
-    A[configs/config.yaml] --> B[run_pipeline.py]
+    A[config.yaml] --> B[run_pipeline.py]
 
     B --> C[DataPipeline]
     C --> C1[DataLoader]
@@ -87,216 +67,72 @@ flowchart TD
     C --> C3[FeatureEngineer]
     C --> C4[TimeSeriesSplitter]
 
-    B --> D{algorithm}
-    D -->|legacy_rmse| E[Trainer + Evaluator]
-    D -->|v2/v3/v3.1| F[ProfitPriceSelector]
+    C4 --> D[Trainer]
+    D --> E[ModelRegistry / ModelFactory]
 
-    F --> F1[训练 enabled 价格模型]
-    F --> F2[验证集阈值搜索]
-    F --> F3[按 mean_daily_profit 选 backbone]
-    F --> F4[可选 top-k 模型融合]
+    E --> M1[BaselineMeanModel]
+    E --> M2[RandomForestModel]
+    E --> M3[HistGradientBoostingModel]
+    E --> M4[自定义模型插件]
 
-    F --> G{是否启用 window rerank}
-    G -->|v2_price_only| H[FixedWindowDailySpreadStrategy]
-    G -->|v3/v3.1| I[WindowRerankSelector]
+    D --> F[Evaluator]
+    F --> G[PredictionExporter]
 
-    I --> I1[生成每日 top-k 合法窗口候选]
-    I --> I2[pure window_profit_model]
-    I --> I3[hybrid residual model]
-    I --> I4[验证集选择 final_mode]
+    F --> H[Backtester]
+    H --> I[BatterySpec]
+    H --> J[DispatchStrategy]
+    J --> J1[DailySpreadStrategy]
+    J --> J2[自定义策略插件]
 
-    H --> J[output.csv]
-    I4 --> J[output.csv]
+    H --> K[Backtest Report]
 ```
 
-## 4. 输出文件
+## 快速开始
 
-典型输出如下：
-
-```text
-outputs/
-├── predictions/
-│   └── sklearn_baseline_output.csv
-├── submissions/
-│   ├── output.csv                    # 主提交文件
-│   ├── output_price_only.csv          # price-only 对照
-│   ├── output_window_rerank.csv       # pure window rerank 对照
-│   └── output_hybrid_residual.csv     # hybrid residual 对照
-├── reports/
-│   ├── profit_price_model_selection.csv
-│   ├── best_price_candidate.json
-│   ├── profit_window_rerank_selection.csv
-│   ├── profit_hybrid_residual_selection.csv
-│   └── final_strategy_selection.json
-└── models/
-    └── *.joblib
+```bash
+cd energy_storage_ml_pipeline
+python -m venv .venv
+source .venv/bin/activate
+pip install -r requirements.txt
+python run_pipeline.py
 ```
 
-`output.csv` 始终保持竞赛提交格式：
+默认配置使用示例数据生成逻辑。数据发生变动时需要修改 `configs/config.yaml` 中的数据路径和字段名。
 
-```text
-times,实时价格,power
-```
+## 新增模型的方法
 
-其中：
-
-- `times` 来自测试集时间戳；
-- `实时价格` 是模型预测价格；
-- `power` 是策略生成的充放电功率，负数表示充电，正数表示放电。
-
-## 5. 如何新增价格预测算法
-
-新增价格模型只需要三步。
-
-### 5.1 新增模型类
-
-在 `src/energy_pipeline/models/` 下新增模型文件，继承 `BasePriceModel`：
+1. 在 `src/energy_pipeline/models/` 下新建模型文件。
+2. 继承 `BasePriceModel`。
+3. 实现 `fit()`、`predict()`、`save()`、`load()`。
+4. 在 `registry.py` 或项目启动时调用：
 
 ```python
-class MyDeepPriceModel(BasePriceModel):
-    def fit(self, X: pd.DataFrame, y: pd.Series) -> "MyDeepPriceModel":
-        ...
-        return self
-
-    def predict(self, X: pd.DataFrame) -> pd.Series:
-        ...
-        return pd.Series(pred, index=X.index, name="y_pred")
-
-    def save(self, path: str | Path) -> None:
-        ...
-
-    @classmethod
-    def load(cls, path: str | Path) -> "MyDeepPriceModel":
-        ...
+ModelRegistry.register("my_model", MyModel)
 ```
 
-### 5.2 注册模型
-
-在 `models/registry.py` 中注册：
-
-```python
-ModelRegistry.register("my_deep_model", MyDeepPriceModel)
-```
-
-### 5.3 修改配置
-
-在 `configs/config.yaml` 的 `models` 中新增：
+5. 在 `configs/config.yaml` 中加入：
 
 ```yaml
 models:
-  - name: my_deep_price_v1
-    class_key: my_deep_model
+  - name: my_experiment_name
+    class_key: my_model
     enabled: true
     params:
-      hidden_dim: 128
-      epochs: 50
+      your_param: 123
 ```
 
-此后 `ProfitPriceSelector` 会自动把它纳入 v2/v3/v3.1 的收益导向候选，不需要修改 `run_pipeline.py`。
+## 新增回测策略的方法
 
-## 6. 如何新增 window rerank 算法
+1. 在 `optimization/strategy.py` 中新增策略类，或新建文件。
+2. 继承 `DispatchStrategy`。
+3. 实现 `generate_actions()`。
+4. 在 `Backtester` 中替换策略实例，或扩展策略注册表。
 
-如果你的新算法用于“候选窗口收益预测”而不是逐点价格预测，把它注册成普通 `BasePriceModel` 兼容模型即可，然后放入 `window_models`：
+## 注意
 
-```yaml
-window_models:
-  - name: my_window_model
-    class_key: my_deep_model
-    enabled: true
-    params:
-      hidden_dim: 64
-      epochs: 20
-```
+该项目骨架刻意避免过早绑定某一个具体竞赛数据格式。真实接入时通常需要优先修改：
 
-`WindowRerankSelector` 会自动用候选窗口特征训练它。训练目标可能是：
-
-- pure rerank：`target_profit`
-- hybrid residual：`target_profit - price_pred_profit`
-
-## 7. 预测层接口规范
-
-所有价格模型必须遵守：
-
-```python
-fit(X: pd.DataFrame, y: pd.Series) -> BasePriceModel
-predict(X: pd.DataFrame) -> pd.Series
-save(path: str | Path) -> None
-load(path: str | Path) -> BasePriceModel
-```
-
-重要约束：
-
-1. `predict()` 必须返回与 `X.index` 对齐的 `pd.Series`。
-2. 模型内部可以是 sklearn、LightGBM、CatBoost、PyTorch、TensorFlow 或其他算法，但外部接口不能变。
-3. 模型不能读取目标列或任何包含 `forbidden_keywords` 的泄漏特征。
-4. 深度学习模型建议在 `params` 中显式声明随机种子、epoch、batch size、early stopping 等参数，确保实验可复现。
-
-## 8. 策略层接口规范
-
-当前主要策略是 `FixedWindowDailySpreadStrategy`：
-
-```python
-generate_actions(prediction_frame: pd.DataFrame) -> pd.DataFrame
-```
-
-输入至少包含：
-
-```text
-times, pred_price
-```
-
-输出至少包含：
-
-```text
-times, 实时价格, power
-```
-
-后续如果要加入更复杂的运筹优化策略，例如 MIP/DP/强化学习调度器，建议新增策略类而不是修改价格模型。
-
-## 9. 推荐实验流程
-
-1. 先运行 `v2_price_only`，确认收益导向选模是否优于 RMSE 选模。
-2. 再运行 `v3_window_rerank`，检查 pure rerank 是否稳定提升。
-3. 最后运行 `v3_1_hybrid_rerank`，重点观察：
-   - `profit_price_model_selection.csv`
-   - `profit_window_rerank_selection.csv`
-   - `profit_hybrid_residual_selection.csv`
-   - `final_strategy_selection.json`
-4. 如果验证收益提升但线上下降，优先降低 `topk_candidates` 或缩小 `residual_alpha_grid`，避免 window 模型过拟合。
-
-## 10. 维护原则
-
-- 不再新增 `run_profit_v4_xxx.py` 这类平行脚本。
-- 新价格模型进入 `models/`，新窗口模型进入 `window_models` 配置。
-- 新策略进入 `optimization/`，不要写在主入口里。
-- `run_pipeline.py` 只负责流程编排，不承载算法细节。
-- 每次提交前保留 reports 文件，便于复盘为什么某个 output.csv 被选为主提交。
-
-## 不引入天气数据的收益优化增强版
-
-当前版本新增了 A-E 五类收益导向增强模块，全部由 `configs/config.yaml` 控制：
-
-1. **Rolling / Walk-forward Validation**：跨多个历史验证窗口选择更稳定的价格 backbone。
-2. **保守 Final Mode 选择**：避免 rerank/hybrid 小幅领先就替代 price-only。
-3. **多路候选窗口召回**：除预测价差 top-k 外，增加低充电价、高放电价、rank 组合、spread z-score 等候选来源。
-4. **Trade / No-trade Gate**：训练候选盈利概率分类器，过滤高风险候选窗口。
-5. **Residual Hybrid 细化**：更细 alpha 搜索，并支持残差预测分位数裁剪。
-
-推荐使用顺序：
-
-```text
-先保持 trade_gate.enabled=false，运行多路候选召回 + conservative final selection；
-如果线下 negative_profit_days 偏高，再打开 trade_gate；
-正式提交前可打开 rolling.enabled=true 做稳定性重排。
-```
-
-核心报告文件：
-
-```text
-outputs/reports/profit_price_model_selection.csv
-outputs/reports/profit_price_model_selection_cv_detail.csv
-outputs/reports/profit_window_rerank_selection.csv
-outputs/reports/profit_hybrid_residual_selection.csv
-outputs/reports/final_strategy_selection.json
-outputs/reports/window_test_gate_probabilities.csv
-```
+- `configs/config.yaml`
+- `DataLoader.load_training_data()`
+- `FeatureEngineer.transform()`
+- `DailySpreadStrategy.generate_actions()`

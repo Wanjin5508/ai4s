@@ -45,15 +45,7 @@ class DataCleaner:
         if getattr(self.config.data, "drop_duplicate_timestamps", True):
             output = output.drop_duplicates(subset=[datetime_col], keep="last")
 
-        # 如果启用了 anomaly pipeline，这里不再做 ffill/bfill。
-        # 缺失填补、异常标记、分位数截尾全部交给 AnomalyProcessor。
-        anomaly_cfg = getattr(self.config, "anomaly", None)
-        anomaly_enabled = bool(getattr(anomaly_cfg, "enabled", False))
-
-        if anomaly_enabled:
-            return output.reset_index(drop=True)
-
-        # 兼容旧逻辑：未启用 anomaly 时仍按 config.data.fill_method 处理。
+        # 这里只做轻量填补，真正的模型矩阵填充在 FeatureEngineer.prepare_matrix() 中完成。
         fill_method = getattr(self.config.data, "fill_method", "ffill")
         if fill_method == "ffill":
             output = output.ffill().bfill()

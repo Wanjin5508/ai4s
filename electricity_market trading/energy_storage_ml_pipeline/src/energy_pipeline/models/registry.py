@@ -6,10 +6,10 @@
 - 通过 class_key 将配置文件中的模型声明映射为真实模型类；
 - 使模型新增、启用、禁用和参数配置都不需要修改训练主流程。
 
-新增模型规范：
-1. 新模型继承 BasePriceModel，至少实现 fit()/predict()/save()/load()；
-2. 在 register_builtin_models() 或项目启动时调用 ModelRegistry.register()；
-3. 在 config.yaml 的 models 或 window_models 中使用对应 class_key。
+与其他模块的联动：
+- run_pipeline.py 启动时调用 register_builtin_models()；
+- Trainer 根据 config.models 中的 class_key 从 ModelRegistry 创建模型实例；
+- 新增模型时，只需要注册一次，无需修改 Trainer/Evaluator。
 """
 
 from __future__ import annotations
@@ -40,19 +40,11 @@ class ModelRegistry:
         return sorted(cls._models)
 
 
+# * 每次新增模型，都要在这里注册
 def register_builtin_models() -> None:
-    """注册内置模型。
-
-    这些 key 同时可用于价格预测模型和窗口收益 rerank 模型。是否参与某一阶段，
-    由 config.models 与 config.window_models 的 enabled 字段决定。
-    """
     from .sklearn_models import (
         BaselineMeanModel,
-        CatBoostPriceModel,
-        ExtraTreesPriceModel,
         GradientBoostingPriceModel,
-        HistGradientBoostingPriceModel,
-        LightGBMPriceModel,
         RandomForestPriceModel,
         SafeSklearnVotingPriceModel,
     )
@@ -60,13 +52,8 @@ def register_builtin_models() -> None:
     builtin = {
         "baseline_mean": BaselineMeanModel,
         "random_forest": RandomForestPriceModel,
-        "extra_trees": ExtraTreesPriceModel,
         "gradient_boosting": GradientBoostingPriceModel,
-        "hist_gradient_boosting": HistGradientBoostingPriceModel,
-        "hgb": HistGradientBoostingPriceModel,
         "safe_sklearn_voting": SafeSklearnVotingPriceModel,
-        "lightgbm": LightGBMPriceModel,
-        "catboost": CatBoostPriceModel,
     }
 
     for key, model_cls in builtin.items():

@@ -1,16 +1,14 @@
-# ============================================================
-# 储能电站收益优化竞赛配置文件
-# ============================================================
-# 运行方式：python run_pipeline.py
-# 重要原则：
-# - models 控制价格预测模型；
-# - window_models 控制 window rerank / hybrid residual rerank 模型；
-# - profit_pipeline.algorithm 控制复现 v2、v3 或 v3.1。
+project:
+  name: energy_storage_revenue_optimization
+  random_seed: 42
 
 paths:
   train_features_path: data/raw/train/mengxi_boundary_anon_filtered.csv
   train_labels_path: data/raw/train/mengxi_node_price_selected.csv
   test_features_path: data/raw/test/test_in_feature_ori.csv
+
+  # weather_dir: data/external/weather_nc
+  processed_dir: data/processed
   output_dir: outputs
   model_dir: outputs/models
   prediction_dir: outputs/predictions
@@ -18,42 +16,20 @@ paths:
   backtest_dir: outputs/backtests
   submission_dir: outputs/submissions
 
-anomaly:
-  enabled: true
-
-  # 一天 96 个 15 分钟点
-  points_per_day: 96
-
-  # 只对输入特征做分位数截尾，不处理目标电价 A
-  clip_input_features: false
-  lower_quantile: 0.005
-  upper_quantile: 0.995
-
-  # 是否生成异常标记特征
-  add_indicator_features: true
-  add_robust_z_features: true
-
-  # 缺失值处理顺序：
-  # 1. 同一天内部 ffill/bfill
-  # 2. 同 slot 历史中位数
-  # 3. 全局中位数
-  fill_within_day: true
-  fill_by_slot_median: true
-  fill_by_global_median: true
-
 data:
   datetime_col: times
   merge_on: times
   target_col: A
+  generate_demo_data_if_missing: false
   drop_duplicate_timestamps: true
-  fill_method: none # ffill
+  fill_method: ffill
 
-nwp:
-  enabled: true
-  dir: "data/external/all_nc"
-  parquet_dir: "data/processed/nwp"
-  force_rebuild: true  # 是否强制重建 NWP 特征，默认 false 以节省时间。只有在 nc 文件更新或新增时才需要设置为 true。
-  nc_date_format: "%Y%m%d"
+features:
+  time_features: true
+  lag_features: true
+  rolling_features: true
+  lag_windows: [1, 2, 4, 24]
+  rolling_windows: [4, 24, 96]
 
 competition_features:
   raw_feature_cols:
@@ -65,153 +41,36 @@ competition_features:
     - 水电预测值
     - 非市场化机组预测值
 
-  # 共有 54 个 slot 特征，此处为了降低过拟合风险只用如下几个物理意义最强的列
-  nwp_slot_feature_cols:
-    - wind_speed_mean
-    - wind_speed_p90
-    - wind_speed_std
-    - wind_power_mean
-    - wind_power_p90
-    - wind_power_std
-
-    - ghi_mean
-    - ghi_p50
-    - ghi_p90
-    - effective_ghi_mean
-    - effective_ghi_p50
-    - effective_ghi_p90
-
-    - tcc_mean
-    - t2m_celsius
-
-    - wind_speed_p90_daily_z
-    - wind_speed_p90_daily_rank_pct
-    - effective_ghi_p90_daily_z
-    - effective_ghi_p90_daily_rank_pct
-
   forbidden_keywords:
     - 实际值
 
+  use_time_features: true
+  use_power_system_features: true
+  use_intraday_context_features: true
+  use_price_profile_features: true
+  use_out_of_fold_price_profile: true
+
 split:
+  method: time
   validation_ratio: 0.2
 
-training:
-  save_models: true
-
-# legacy_rmse 模式使用该配置；v2/v3/v3.1 会用 profit_pipeline.price_selection.select_by。
-evaluation:
-  metrics: [rmse, mae, mape]
-  select_by: rmse
-  lower_is_better: true
-
-backtest:
-  prediction_col: pred_price
-  strategy: fixed_window_daily_spread
-  strategy_params:
-    points_per_day: 96
-    charge_window_size: 8
-    discharge_window_size: 8
-    power_abs: 1000
-  battery:
-    capacity_mwh: 4000
-    max_power_mw: 1000
-    min_soc_mwh: 0
-    max_soc_mwh: 4000
-    initial_soc_mwh: 0
-    charge_efficiency: 1.0
-    discharge_efficiency: 1.0
-
-# ============================================================
-# 主流程选择
-# ============================================================
-profit_pipeline:
-  # 可选：
-  # - legacy_rmse: 保留原始管线，按 RMSE/MAE 选模型，再搜索 price-only 阈值
-  # - v2_price_only: v2，按验证集套利收益选择价格模型/融合模型，只导出 price-only
-  # - v3_window_rerank: v3，在 v2 backbone 上增加 pure window rerank
-  # - v3_1_hybrid_rerank: v3.1，增加 residual hybrid rerank，并自动选择主提交
-  algorithm:  v3_1_hybrid_rerank
-  final_mode: price_only  # auto / price_only / window_rerank / hybrid_residual
-
-  # A. rolling / walk-forward validation。默认关闭以节省训练时间；正式提交前建议打开做稳定性重排。
-  validation:
-    rolling:
-      enabled: false
-      use_for_selection: false
-      n_folds: 3
-      validation_days: 14
-      min_train_days: 180
-      step_days: 14
-      std_penalty: 0.25
-      negative_day_penalty: 200.0
-
-  # B. 保守 final mode 选择。避免 rerank/hybrid 只在单折验证集上小幅领先就替代 price-only。
-  final_selection:
-    conservative_enabled: true
-    min_improvement_abs: 250.0
-    min_improvement_ratio: 0.035
-    max_negative_day_increase: 0
-
-  price_selection:
-    select_by: mean_daily_profit  # mean_daily_profit / rmse / mae
-    include_blends: false
-    blend_candidates:
-      - blend_top2_equal
-      - blend_top2_70_30
-      - blend_top3_equal
-      - blend_top3_profit_weighted
-    threshold_max_profit_ratio: 0.95
-    threshold_num_linear: 45
-    threshold_percentiles: [10, 20, 30, 40, 50, 60, 70, 80, 85, 90, 95]
-
-window_rerank:
-  # C. 多路候选召回。topk_candidates 保留旧版含义；candidate_recall 会从多个角度扩充候选池。
-  topk_candidates: 120
-  candidate_recall:
-    methods: # [price_spread, charge_low, discharge_high] 
-      - price_spread
-      - charge_low
-      - discharge_high
-      # - net_load_low_charge
-      # - net_load_high_discharge
-      # - renewable_high_charge
-      # - price_profile_low_charge
-      # - price_profile_high_discharge
-    # 可选 price_spread, charge_low, discharge_high, profit_spread, residual_error
-    topk_per_method: 40
-    max_total_candidates: 120
-
-  enable_hybrid_residual: true
-
-  hybrid_allowed_models: [window_extra_trees]
-
-  # E. residual hybrid 细化：更细 alpha 搜索 + 残差分位数裁剪。
-  residual_alpha_grid: [0.0, 0.01, 0.02, 0.03, 0.05, 0.08, 0.10, 0.12, 0.15]
-  residual_clip:
-    enabled: true
-    quantiles: [0.01, 0.99]
-
-# D. trade/no-trade gate。默认关闭；建议先在线下验证 trade_days/negative_profit_days 后再打开。
-trade_gate:
-  enabled: false
-  positive_profit_floor: 0.0
-  min_probability: 0.55
-  model_type: extra_trees
-  params:
-    n_estimators: 300
-    min_samples_leaf: 3
-    max_features: 0.85
-    random_state: 42
-    n_jobs: -1
-
-# ============================================================
-# 价格预测模型候选。新增模型时：
-# 1. 新增一个继承 BasePriceModel 的模型类；
-# 2. 在 ModelRegistry 中注册 class_key；
-# 3. 在这里新增一段配置并设置 enabled=true。
-# ============================================================
 models:
-  - name: gbr_fast_current
+  - name: baseline_mean
+    class_key: baseline_mean
+    enabled: true
+    params: {}
+
+  - name: random_forest
+    class_key: random_forest
+    enabled: true
+    params:
+      n_estimators: 50
+      max_depth: 12
+      min_samples_leaf: 3
+      n_jobs: -1
+      random_state: 42
+
+  - name: gradient_boosting
     class_key: gradient_boosting
     enabled: true
     params:
@@ -220,55 +79,7 @@ models:
       max_depth: 3
       random_state: 42
 
-  - name: gbr_strong
-    class_key: gradient_boosting
-    enabled: true
-    params:
-      loss: squared_error
-      n_estimators: 350
-      learning_rate: 0.035
-      max_depth: 4
-      min_samples_leaf: 20
-      subsample: 0.85
-      random_state: 42
-
-  - name: hgb
-    class_key: hist_gradient_boosting
-    enabled: true
-    params:
-      loss: squared_error
-      learning_rate: 0.035
-      max_iter: 700
-      max_leaf_nodes: 31
-      l2_regularization: 0.03
-      early_stopping: true
-      validation_fraction: 0.12
-      n_iter_no_change: 50
-      random_state: 42
-
-  - name: extra_trees
-    class_key: extra_trees
-    enabled: true
-    params:
-      n_estimators: 450
-      max_depth: null
-      min_samples_leaf: 3
-      max_features: 0.85
-      bootstrap: false
-      random_state: 42
-      n_jobs: -1
-
-  - name: random_forest
-    class_key: random_forest
-    enabled: false
-    params:
-      n_estimators: 200
-      max_depth: 16
-      min_samples_leaf: 3
-      max_features: 0.85
-      random_state: 42
-      n_jobs: -1
-
+# electricity_market trading/sklearn_baseline_v4_safe_export.py
   - name: safe_sklearn_voting
     class_key: safe_sklearn_voting
     enabled: true
@@ -293,7 +104,7 @@ models:
         subsample: 0.85
         random_state: 42
       etr:
-        n_estimators: 450
+        n_estimators: 350
         max_depth: null
         min_samples_leaf: 3
         max_features: 0.85
@@ -305,94 +116,26 @@ models:
         gbr: 0.25
         etr: 0.30
 
-  # 可选依赖模型。未安装对应库时请保持 enabled=false。
-  - name: lightgbm_price
-    class_key: lightgbm
-    enabled: true
-    params:
-      objective: regression
-      n_estimators: 1200
-      learning_rate: 0.025
-      num_leaves: 47
-      max_depth: -1
-      min_child_samples: 35
-      subsample: 0.85
-      colsample_bytree: 0.85
-      reg_alpha: 0.05
-      reg_lambda: 1.0
-      random_state: 42
-      n_jobs: -1
-      force_col_wise: true
-      verbosity: -1
+training:
+  sort_by_datetime: true
+  save_models: true
 
-  - name: catboost_price
-    class_key: catboost
-    enabled: false
-    params:
-      loss_function: RMSE
-      iterations: 700
-      learning_rate: 0.035
-      depth: 6
-      l2_leaf_reg: 5.0
-      random_seed: 42
-      verbose: false
-      allow_writing_files: false
+evaluation:
+  metrics: [rmse, mae, mape]
+  select_by: rmse
+  lower_is_better: true
 
-# ============================================================
-# 窗口收益 rerank 模型。它们使用的是候选窗口特征，不是逐点价格特征。
-# ============================================================
-window_models:
-  - name: window_extra_trees
-    class_key: extra_trees
-    enabled: true
-    params:
-      n_estimators: 500
-      max_depth: null
-      min_samples_leaf: 2
-      max_features: 0.85
-      random_state: 42
-      n_jobs: -1
+backtest:
+  enabled: true
+  strategy: fixed_window_daily_spread
+  datetime_col: times
+  price_col: A
+  prediction_col: y_pred
+  timestep_hours: 0.25
 
-  - name: window_gbr
-    class_key: gradient_boosting
-    enabled: true
-    params:
-      loss: squared_error
-      n_estimators: 300
-      learning_rate: 0.035
-      max_depth: 4
-      min_samples_leaf: 20
-      subsample: 0.85
-      random_state: 42
-
-  - name: window_lightgbm
-    class_key: lightgbm
-    enabled: true
-    params:
-      objective: regression
-      n_estimators: 900
-      learning_rate: 0.03
-      num_leaves: 63
-      max_depth: -1
-      min_child_samples: 40
-      subsample: 0.85
-      colsample_bytree: 0.85
-      reg_alpha: 0.1
-      reg_lambda: 1.0
-      random_state: 42
-      n_jobs: -1
-      force_col_wise: true
-      verbosity: -1
-
-  - name: window_catboost
-    class_key: catboost
-    enabled: true
-    params:
-      loss_function: RMSE
-      iterations: 700
-      learning_rate: 0.035
-      depth: 7
-      l2_leaf_reg: 5.0
-      random_seed: 42
-      verbose: false
-      allow_writing_files: false
+  strategy_params:
+    points_per_day: 96
+    charge_window_size: 8
+    discharge_window_size: 8
+    power_abs: 1000
+    min_predicted_profit: auto

@@ -45,15 +45,19 @@ data:
 
 weather:
   # 气象特征实验开关。false 时完全保持原管线；true 时需要安装 xarray/netCDF4。
-  enabled: false
+  enabled: true
   nc_dir: data/external/all_nc
   # 20250101.nc 表示 2025-01-01 发布、预测 2025-01-02。
   forecast_date_offset_days: 1
   # nc 中 time 为 UTC；合并到北京时间边界条件时需要 +8 小时。
   timezone_offset_hours: 8
-  data_var: null
-  channel_names: [u100, v100, t2m, tp, tcc, sp, ghi]
-  variables: [u100, v100, t2m, tp, tcc, sp, ghi]
+  # 官方 nc: data(time, lead_time, channel, lat, lon)，channel 坐标顺序为
+  # ['ghi', 'sp', 't2m', 'tcc', 'tp', 'u100', 'v100']。
+  # 当前读取逻辑会优先使用 nc 自带的 channel 坐标；channel_names 只作为坐标缺失
+  # 或 channel 坐标不可解释时的 fallback，因此也应保持与官方顺序一致。
+  data_var: data
+  channel_names: [ghi, sp, t2m, tcc, tp, u100, v100]
+  variables: [ghi, sp, t2m, tcc, tp, u100, v100]
   # 粗略蒙西范围，用于减少大范围天气噪声；后续可根据 nc 网格和业务区域继续收紧。
   lat_bounds: [37.0, 43.5]
   lon_bounds: [97.0, 112.0]
@@ -124,7 +128,7 @@ profit_pipeline:
   # - v3_window_rerank: v3，在 v2 backbone 上增加 pure window rerank
   # - v3_1_hybrid_rerank: v3.1，增加 residual hybrid rerank，并自动选择主提交
   algorithm: v2_price_only
-  final_mode: auto  # auto / price_only / window_rerank / hybrid_residual
+  final_mode: price_only  # auto / price_only / window_rerank / hybrid_residual
 
   # A. rolling / walk-forward validation。默认关闭以节省训练时间；正式提交前建议打开做稳定性重排。
   validation:

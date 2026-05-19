@@ -91,6 +91,15 @@ class FeatureEngineer:
         核心业务公式：
         bidding_space_pred = load - wind_solar - hydro + tie - non_market
 
+        `bidding_space_pred` 与赛题攻略的“竞价空间”公式严格一致：
+        预期负荷 - 风光总加预测值 - 水电预测值 + 联络线预测值 - 非市场化机组预测值。
+        注意联络线在攻略口径中使用正号。
+
+        `legacy_supply_demand_gap` 是早期留下的特征名，但数值也必须使用攻略口径。
+        旧口径曾使用 load - (wind + pv + hydro + non_market + tie)，其中联络线为
+        负号；这个符号与攻略竞价空间冲突，若继续进入模型会制造误导。因此当前
+        将它保留为 `bidding_space_pred` 的兼容别名，而不是保留旧公式。
+
         该公式刻画需要由市场化机组竞价覆盖的剩余空间。竞价空间越大，
         越可能需要高边际成本机组出清；竞价空间越小，新能源/固定出力挤压
         火电空间，负价或低价概率上升。
@@ -116,9 +125,9 @@ class FeatureEngineer:
             - df.get("非市场化机组预测值_nonneg", non_market.clip(lower=0))
         )
 
-        # 兼容旧特征名：下游已有逻辑使用 supply_demand_gap 表示供需缺口。
-        # 这里将其修正为赛题攻略中的竞价空间，避免继续使用联络线符号错误的旧公式。
-        df["legacy_supply_demand_gap"] = load - (wind + pv + hydro + non_market + tie)
+        # 兼容旧特征名：这些列名保留给下游历史逻辑，但数值统一指向攻略口径。
+        # 不再保留联络线负号的旧公式，避免树模型把错误符号当成可学习信号。
+        df["legacy_supply_demand_gap"] = df["bidding_space_pred"]
         df["supply_demand_gap"] = df["bidding_space_pred"]
 
         # 可解释的供给侧聚合：不直接用于公式，但用于树模型学习分量贡献。

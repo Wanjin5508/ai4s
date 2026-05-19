@@ -123,7 +123,7 @@ profit_pipeline:
   # - v2_price_only: v2，按验证集套利收益选择价格模型/融合模型，只导出 price-only
   # - v3_window_rerank: v3，在 v2 backbone 上增加 pure window rerank
   # - v3_1_hybrid_rerank: v3.1，增加 residual hybrid rerank，并自动选择主提交
-  algorithm: v3_1_hybrid_rerank
+  algorithm: v2_price_only
   final_mode: auto  # auto / price_only / window_rerank / hybrid_residual
 
   # A. rolling / walk-forward validation。默认关闭以节省训练时间；正式提交前建议打开做稳定性重排。

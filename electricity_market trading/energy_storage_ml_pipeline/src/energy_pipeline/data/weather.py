@@ -108,28 +108,95 @@ class WeatherFeatureBuilder:
             ) from exc
 
         with xr.open_dataset(path) as ds:
-            arr = self._select_weather_array(ds)
-            arr = self._select_region(arr)
-            channel_names = self._channel_names(arr)
-            variables = list(get_config(self.config, "weather.variables", channel_names))
-            stats = list(get_config(self.config, "weather.spatial_stats", ["mean", "std"]))
-            hours = self._forecast_hours(arr)
-            valid_hours = self._valid_beijing_hours(path, arr, hours)
+            arr = self._select_weather_array(ds, raise_on_missing=False)
+            if arr is not None:
+                return self._load_channel_array(path, arr)
+            return self._load_separate_variable_dataset(path, ds)
 
-            records: list[dict[str, float | pd.Timestamp]] = []
-            for hour_idx, valid_hour in zip(hours, valid_hours):
-                record: dict[str, float | pd.Timestamp] = {"weather_hour_tmp": valid_hour}
-                for channel_idx, channel_name in enumerate(channel_names):
-                    if channel_name not in variables:
-                        continue
-                    values = self._values_for_channel_hour(arr, channel_idx, int(hour_idx))
-                    self._add_spatial_stats(record, channel_name, values, stats)
-                self._add_derived_weather_features(record)
-                records.append(record)
+    def _load_channel_array(self, path: Path, arr) -> pd.DataFrame:
+        """读取形如 (channel, hour, lat, lon) 的多通道 nc。
 
+        兼容的维度别名：
+        - channel / variable / var
+        - hour / step / lead_time / forecast_hour
+        - lat / latitude
+        - lon / longitude
+        """
+        arr = self._select_region(arr)
+        channel_dim = self._find_dim(arr, ["channel", "channels", "variable", "variables", "var"])
+        hour_dim = self._find_dim(arr, ["hour", "step", "lead_time", "forecast_hour"])
+        if channel_dim is None or hour_dim is None:
+            raise KeyError(
+                f"气象数组维度无法识别: dims={arr.dims}, "
+                "需要 channel/variable 和 hour/step 等维度。"
+            )
+
+        channel_names = self._channel_names(arr, channel_dim)
+        variables = list(get_config(self.config, "weather.variables", channel_names))
+        stats = list(get_config(self.config, "weather.spatial_stats", ["mean", "std"]))
+        hour_values = self._forecast_hour_values(arr, hour_dim)
+        valid_hours = self._valid_beijing_hours(path, arr, hour_dim, hour_values)
+
+        records: list[dict[str, float | pd.Timestamp]] = []
+        for hour_pos, valid_hour in enumerate(valid_hours):
+            record: dict[str, float | pd.Timestamp] = {"weather_hour_tmp": valid_hour}
+            for channel_idx, channel_name in enumerate(channel_names):
+                if channel_name not in variables:
+                    continue
+                values = self._values_for_channel_hour(arr, channel_dim, channel_idx, hour_dim, hour_pos)
+                self._add_spatial_stats(record, channel_name, values, stats)
+            self._add_derived_weather_features(record)
+            records.append(record)
         return pd.DataFrame(records)
 
-    def _select_weather_array(self, ds):
+    def _load_separate_variable_dataset(self, path: Path, ds) -> pd.DataFrame:
+        """读取形如 `u100/v100/t2m/...` 分别作为 data_var 的 nc。
+
+        很多 NWP nc 会把每个变量单独存成 data_var，并使用 `step` 或
+        `valid_time` 作为预报时效维度，而不是赛题文档中的 channel/hour。
+        这条路径让 weather loader 对实际文件结构更稳健。
+        """
+        variables = list(get_config(
+            self.config,
+            "weather.variables",
+            ["u100", "v100", "t2m", "tp", "tcc", "sp", "ghi"],
+        ))
+        stats = list(get_config(self.config, "weather.spatial_stats", ["mean", "std"]))
+        available = [var for var in variables if var in ds.data_vars]
+        if not available:
+            raise KeyError(
+                "无法识别气象 nc 结构。"
+                f"data_vars={list(ds.data_vars)}, dims={dict(ds.sizes)}, coords={list(ds.coords)}。"
+                "若文件中变量名不同，请在 config.yaml 的 weather.variables/data_var 中配置。"
+            )
+
+        first = self._select_region(ds[available[0]])
+        hour_dim = self._find_dim(first, ["hour", "step", "lead_time", "forecast_hour", "valid_time"])
+        if hour_dim is None:
+            # 有些文件把 24 个有效时刻直接放在 time 维度；若 time 长度 > 1，可作为 hour 维。
+            time_dim = self._find_dim(first, ["time"])
+            if time_dim is not None and int(first.sizes[time_dim]) > 1:
+                hour_dim = time_dim
+        if hour_dim is None:
+            raise KeyError(
+                f"无法识别气象预报时效维度: var={available[0]}, dims={first.dims}, coords={list(first.coords)}"
+            )
+
+        hour_values = self._forecast_hour_values(first, hour_dim)
+        valid_hours = self._valid_beijing_hours(path, first, hour_dim, hour_values)
+
+        records: list[dict[str, float | pd.Timestamp]] = []
+        for hour_pos, valid_hour in enumerate(valid_hours):
+            record: dict[str, float | pd.Timestamp] = {"weather_hour_tmp": valid_hour}
+            for var in available:
+                arr = self._select_region(ds[var])
+                values = self._values_for_variable_hour(arr, hour_dim, hour_pos)
+                self._add_spatial_stats(record, var, values, stats)
+            self._add_derived_weather_features(record)
+            records.append(record)
+        return pd.DataFrame(records)
+
+    def _select_weather_array(self, ds, raise_on_missing: bool = True):
         data_var = get_config(self.config, "weather.data_var", None)
         if data_var:
             if data_var not in ds.data_vars:
@@ -138,73 +205,133 @@ class WeatherFeatureBuilder:
 
         for name, arr in ds.data_vars.items():
             dims = set(arr.dims)
-            if {"channel", "hour"}.issubset(dims):
+            channel_dim = self._find_dim(arr, ["channel", "channels", "variable", "variables", "var"])
+            hour_dim = self._find_dim(arr, ["hour", "step", "lead_time", "forecast_hour"])
+            if channel_dim is not None and hour_dim is not None:
                 return arr
-        raise KeyError("无法在 nc 文件中找到包含 channel/hour 维度的气象变量。")
+        if raise_on_missing:
+            raise KeyError(
+                "无法在 nc 文件中找到包含 channel/hour 维度的气象变量。"
+                f"data_vars={list(ds.data_vars)}, dims={dict(ds.sizes)}, coords={list(ds.coords)}"
+            )
+        return None
 
     def _select_region(self, arr):
         lat_bounds = get_config(self.config, "weather.lat_bounds", None)
         lon_bounds = get_config(self.config, "weather.lon_bounds", None)
 
-        if lat_bounds is not None and "lat" in arr.coords:
-            lo, hi = sorted([float(lat_bounds[0]), float(lat_bounds[1])])
-            lat = arr["lat"]
-            mask = (lat >= lo) & (lat <= hi)
-            arr = arr.sel(lat=lat[mask])
+        lat_name = self._find_coord_or_dim(arr, ["lat", "latitude"])
+        lon_name = self._find_coord_or_dim(arr, ["lon", "longitude"])
 
-        if lon_bounds is not None and "lon" in arr.coords:
+        if lat_bounds is not None and lat_name is not None:
+            lo, hi = sorted([float(lat_bounds[0]), float(lat_bounds[1])])
+            lat = arr[lat_name]
+            mask = (lat >= lo) & (lat <= hi)
+            arr = arr.sel({lat_name: lat[mask]})
+
+        if lon_bounds is not None and lon_name is not None:
             lo, hi = sorted([float(lon_bounds[0]), float(lon_bounds[1])])
-            lon = arr["lon"]
+            lon = arr[lon_name]
             mask = (lon >= lo) & (lon <= hi)
-            arr = arr.sel(lon=lon[mask])
+            arr = arr.sel({lon_name: lon[mask]})
 
         return arr
 
-    def _channel_names(self, arr) -> list[str]:
+    def _channel_names(self, arr, channel_dim: str) -> list[str]:
         configured = list(get_config(
             self.config,
             "weather.channel_names",
             ["u100", "v100", "t2m", "tp", "tcc", "sp", "ghi"],
         ))
-        if "channel" not in arr.coords:
+        if channel_dim not in arr.coords:
             return configured
 
-        raw = arr["channel"].values.tolist()
+        raw = arr[channel_dim].values.tolist()
         names = [str(x) for x in raw]
         if all(name.isdigit() for name in names) or len(set(names) & set(configured)) == 0:
             return configured[: len(names)]
         return names
 
-    def _forecast_hours(self, arr) -> list[int]:
-        if "hour" in arr.coords:
-            return [int(x) for x in arr["hour"].values.tolist()]
-        return list(range(int(arr.sizes["hour"])))
+    def _forecast_hour_values(self, arr, hour_dim: str) -> list[Any]:
+        if hour_dim in arr.coords:
+            return arr[hour_dim].values.tolist()
+        return list(range(int(arr.sizes[hour_dim])))
 
-    def _valid_beijing_hours(self, path: Path, arr, hours: list[int]) -> list[pd.Timestamp]:
+    def _valid_beijing_hours(self, path: Path, arr, hour_dim: str, hour_values: list[Any]) -> list[pd.Timestamp]:
         timezone_offset = int(get_config(self.config, "weather.timezone_offset_hours", 8))
-        base_time = None
-        if "time" in arr.coords:
+
+        # 优先使用 hour_dim 自己的 datetime 坐标，例如 valid_time/time 直接给出有效时刻。
+        if hour_dim in arr.coords:
             try:
-                values = pd.to_datetime(arr["time"].values)
-                if len(values) > 0 and not pd.isna(values[0]):
+                raw_values = arr[hour_dim].values
+                if np.issubdtype(np.asarray(raw_values).dtype, np.datetime64):
+                    values = pd.to_datetime(raw_values)
+                else:
+                    values = None
+                if values is not None and len(values) == len(hour_values) and not pd.isna(values[0]):
+                    return [
+                        (pd.Timestamp(v) + pd.Timedelta(hours=timezone_offset)).floor("h")
+                        for v in values
+                    ]
+            except Exception:
+                pass
+
+        base_time = None
+        time_name = self._find_coord_or_dim(arr, ["time", "forecast_reference_time"])
+        if time_name is not None:
+            try:
+                values = pd.to_datetime(arr[time_name].values)
+                if np.ndim(values) == 0:
+                    base_time = pd.Timestamp(values)
+                elif len(values) > 0 and not pd.isna(values[0]):
                     base_time = pd.Timestamp(values[0])
             except Exception:
                 base_time = None
 
         if base_time is not None:
             return [
-                (base_time + pd.Timedelta(hours=int(h)) + pd.Timedelta(hours=timezone_offset)).floor("h")
-                for h in hours
+                (base_time + self._to_timedelta(h) + pd.Timedelta(hours=timezone_offset)).floor("h")
+                for h in hour_values
             ]
 
         file_date = pd.to_datetime(path.stem, format="%Y%m%d")
         target_date = file_date + pd.Timedelta(days=int(get_config(self.config, "weather.forecast_date_offset_days", 1)))
-        return [(target_date + pd.Timedelta(hours=int(h))).floor("h") for h in hours]
+        return [(target_date + pd.Timedelta(hours=i)).floor("h") for i in range(len(hour_values))]
 
-    def _values_for_channel_hour(self, arr, channel_idx: int, hour: int) -> np.ndarray:
-        selected = arr.isel(channel=channel_idx).sel(hour=hour)
+    def _values_for_channel_hour(self, arr, channel_dim: str, channel_idx: int, hour_dim: str, hour_pos: int) -> np.ndarray:
+        selected = arr.isel({channel_dim: channel_idx, hour_dim: hour_pos})
         values = np.asarray(selected.values, dtype=float)
         return values[np.isfinite(values)]
+
+    def _values_for_variable_hour(self, arr, hour_dim: str, hour_pos: int) -> np.ndarray:
+        selected = arr.isel({hour_dim: hour_pos})
+        values = np.asarray(selected.values, dtype=float)
+        return values[np.isfinite(values)]
+
+    @staticmethod
+    def _find_dim(arr, candidates: list[str]) -> str | None:
+        dims = set(arr.dims)
+        for name in candidates:
+            if name in dims:
+                return name
+        return None
+
+    @staticmethod
+    def _find_coord_or_dim(arr, candidates: list[str]) -> str | None:
+        names = set(arr.coords) | set(arr.dims)
+        for name in candidates:
+            if name in names:
+                return name
+        return None
+
+    @staticmethod
+    def _to_timedelta(value: Any) -> pd.Timedelta:
+        if isinstance(value, np.timedelta64):
+            return pd.to_timedelta(value)
+        try:
+            return pd.Timedelta(hours=float(value))
+        except Exception:
+            return pd.to_timedelta(value)
 
     @staticmethod
     def _add_spatial_stats(

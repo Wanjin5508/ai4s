@@ -5,17 +5,23 @@
 - 导出模型评估指标、验证集预测、阈值搜索和收益导向选模结果；
 - 导出 price-only / window-rerank / hybrid-residual 对照提交；
 - 保证最终 output.csv 始终符合竞赛提交格式：times、实时价格、power。
+- 在 outputs/submissions 下按实验序号和时间戳创建归档目录，保存本次实验的
+  配置快照、Markdown 日志和策略 CSV，便于提交后复盘。
 """
 
 from __future__ import annotations
 
 from dataclasses import asdict, is_dataclass
+from datetime import datetime
 from pathlib import Path
 import json
+import shutil
 from typing import TYPE_CHECKING, Any
 
 import pandas as pd
+import yaml
 
+from ..utils.config_utils import get_config, namespace_to_dict
 if TYPE_CHECKING:
     from ..optimization.backtester import BacktestResult
     from ..training.evaluator import EvaluationResult
@@ -30,6 +36,8 @@ class ExperimentExporter:
         self.backtest_dir = Path(config.paths.backtest_dir)
         self.submission_dir = Path(config.paths.submission_dir)
         self.model_dir = Path(config.paths.model_dir)
+        self.experiment_dir = self._create_submission_experiment_dir()
+        self.experiment_log_path = self.experiment_dir / "experiment_log.md"
 
         for path in [
             self.output_dir,
@@ -38,8 +46,12 @@ class ExperimentExporter:
             self.backtest_dir,
             self.submission_dir,
             self.model_dir,
+            self.experiment_dir,
         ]:
             path.mkdir(parents=True, exist_ok=True)
+
+        self._export_config_snapshot()
+        self._init_experiment_log()
 
     def export_evaluation(self, result: EvaluationResult) -> None:
         result.metrics_frame.to_csv(self.report_dir / "model_metrics.csv", index=False)
@@ -71,19 +83,32 @@ class ExperimentExporter:
         prediction_df.to_csv(self.prediction_dir / filename, index=False)
 
     def export_power_submission(self, submission_df, filename: str = "output.csv") -> None:
-        """导出最终提交文件。
+        """导出充放电策略文件。
 
         输出格式固定为：
         - times / config.data.datetime_col
         - 实时价格：模型预测出来的实时价格
         - power：充放电功率，负数表示充电，正数表示放电
+
+        导出位置：
+        1. 兼容旧流程：`outputs/submissions/<filename>`；
+        2. 实验归档：`outputs/submissions/experiment_XXX_YYYYmmdd_HHMMSS/<filename>`。
+
+        第二个位置用于复盘：同一个实验目录里会同时保存配置快照和 Markdown 日志。
         """
         required_cols = [self.config.data.datetime_col, "实时价格", "power"]
         missing_cols = [col for col in required_cols if col not in submission_df.columns]
         if missing_cols:
             raise KeyError(f"提交结果缺少必要列: {missing_cols}")
         output = submission_df[required_cols].copy()
-        output.to_csv(self.submission_dir / filename, index=False)
+        legacy_path = self.submission_dir / filename
+        archive_path = self.experiment_dir / filename
+        output.to_csv(legacy_path, index=False)
+        output.to_csv(archive_path, index=False)
+        self._append_experiment_log(
+            f"- 导出策略文件 `{filename}`: rows={len(output)}, "
+            f"legacy=`{legacy_path}`, archive=`{archive_path}`"
+        )
 
     def export_dataframe(self, df: pd.DataFrame, subdir: str, filename: str) -> None:
         directory = self._resolve_dir(subdir)
@@ -106,6 +131,63 @@ class ExperimentExporter:
             "models": self.model_dir,
         }
         return mapping.get(subdir, self.output_dir / subdir)
+
+    def _create_submission_experiment_dir(self) -> Path:
+        """创建本次实验的 submission 归档目录。
+
+        目录名格式：
+        `experiment_001_20260519_142501`
+
+        其中序号来自当前 `outputs/submissions` 下已有 experiment_* 目录数量，
+        时间戳来自运行时刻。这样可以同时满足：
+        - 人眼按实验次数排序；
+        - 多次运行不会覆盖；
+        - 复盘时能快速定位某次 output.csv 对应的配置。
+        """
+        self.submission_dir.mkdir(parents=True, exist_ok=True)
+        existing = [p for p in self.submission_dir.iterdir() if p.is_dir() and p.name.startswith("experiment_")]
+        trial_id = len(existing) + 1
+        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        return self.submission_dir / f"experiment_{trial_id:03d}_{timestamp}"
+
+    def _export_config_snapshot(self) -> None:
+        """保存本次实验使用的配置。
+
+        优先复制 `configs/config.yaml`，确保注释也保留下来；如果运行目录变化导致
+        找不到该文件，则退化为把当前 config namespace dump 成 yaml。
+        """
+        target = self.experiment_dir / "config.yaml"
+        config_path = Path("configs/config.yaml")
+        if config_path.exists():
+            shutil.copy2(config_path, target)
+            return
+        with target.open("w", encoding="utf-8") as f:
+            yaml.safe_dump(namespace_to_dict(self.config), f, allow_unicode=True, sort_keys=False)
+
+    def _init_experiment_log(self) -> None:
+        algorithm = get_config(self.config, "profit_pipeline.algorithm", "unknown")
+        final_mode = get_config(self.config, "profit_pipeline.final_mode", "unknown")
+        weather_enabled = get_config(self.config, "weather.enabled", False)
+        risk_enabled = get_config(self.config, "risk_control.enabled", False)
+        lines = [
+            "# Experiment Log",
+            "",
+            f"- 实验目录: `{self.experiment_dir}`",
+            f"- 创建时间: `{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}`",
+            f"- algorithm: `{algorithm}`",
+            f"- final_mode: `{final_mode}`",
+            f"- weather.enabled: `{weather_enabled}`",
+            f"- risk_control.enabled: `{risk_enabled}`",
+            f"- 配置快照: `config.yaml`",
+            "",
+            "## 导出文件",
+            "",
+        ]
+        self.experiment_log_path.write_text("\n".join(lines), encoding="utf-8")
+
+    def _append_experiment_log(self, line: str) -> None:
+        with self.experiment_log_path.open("a", encoding="utf-8") as f:
+            f.write(line + "\n")
 
     def _jsonable(self, obj: Any) -> Any:
         if is_dataclass(obj):

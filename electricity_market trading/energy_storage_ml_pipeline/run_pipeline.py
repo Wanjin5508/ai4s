@@ -20,6 +20,7 @@ from __future__ import annotations
 from dataclasses import asdict
 from pathlib import Path
 
+import numpy as np
 import pandas as pd
 
 from src.energy_pipeline.config import load_config
@@ -183,14 +184,28 @@ def run_profit_pipeline(config, algorithm: str) -> None:
         # =========================
         logger.info("生成验证阶段 train/valid top-k window candidates...")
         window_selector = WindowRerankSelector(config)
+        if bool(get_config(config, "window_rerank.use_oof_train_candidates", True)):
+            logger.info("使用 OOF 价格预测生成 train window candidates，降低 rerank 训练分布偏差...")
+            train_price_for_window = price_selector.predict_oof_candidate(best_price, dataset)
+        else:
+            logger.info("使用 in-sample 价格预测生成 train window candidates。")
+            train_price_for_window = price_result.train_predictions[best_price.name]
+
+        train_frame_for_window = dataset.train_frame.copy()
+        valid_frame_for_window = add_price_disagreement_context(
+            dataset.valid_frame,
+            price_result.valid_predictions,
+            best_price.model_names,
+            datetime_col,
+        )
         train_candidates = window_selector.build_candidates(
-            frame=dataset.train_frame,
-            pred_price=price_result.train_predictions[best_price.name],
+            frame=train_frame_for_window,
+            pred_price=train_price_for_window,
             datetime_col=datetime_col,
             target_col=target_col,
         )
         valid_candidates = window_selector.build_candidates(
-            frame=dataset.valid_frame,
+            frame=valid_frame_for_window,
             pred_price=price_result.valid_predictions[best_price.name],
             datetime_col=datetime_col,
             target_col=target_col,
@@ -262,14 +277,26 @@ def run_profit_pipeline(config, algorithm: str) -> None:
     # 4. 全量候选 + full/test rerank 推理
     # =========================
     logger.info("生成全量训练集与测试集 top-k window candidates...")
+    full_train_frame_for_window = add_price_disagreement_context(
+        full_bundle.train_frame,
+        refit_price.component_train_predictions,
+        best_price.model_names,
+        datetime_col,
+    )
+    test_frame_for_window = add_price_disagreement_context(
+        full_bundle.test_frame,
+        refit_price.component_test_predictions,
+        best_price.model_names,
+        datetime_col,
+    )
     full_train_candidates = window_selector.build_candidates(
-        frame=full_bundle.train_frame,
+        frame=full_train_frame_for_window,
         pred_price=refit_price.train_prediction,
         datetime_col=datetime_col,
         target_col=target_col,
     )
     test_candidates = window_selector.build_candidates(
-        frame=full_bundle.test_frame,
+        frame=test_frame_for_window,
         pred_price=refit_price.test_prediction,
         datetime_col=datetime_col,
         target_col=None,
@@ -313,6 +340,7 @@ def run_profit_pipeline(config, algorithm: str) -> None:
             pred_price=refit_price.test_prediction,
             datetime_col=datetime_col,
             gate_probability=test_gate_prob,
+            day_risk_threshold=window_selection.best_window.day_risk_threshold,
         )
         exporter.export_power_submission(rerank_submission, "output_window_rerank.csv")
 
@@ -337,6 +365,7 @@ def run_profit_pipeline(config, algorithm: str) -> None:
             pred_price=refit_price.test_prediction,
             datetime_col=datetime_col,
             gate_probability=test_gate_prob,
+            day_risk_threshold=window_selection.best_hybrid.day_risk_threshold,
         )
         exporter.export_power_submission(hybrid_submission, "output_hybrid_residual.csv")
 
@@ -389,6 +418,42 @@ def export_price_and_price_only_submission(
     submission_df = strategy.generate_actions(strategy_input)
     exporter.export_power_submission(submission_df, filename=submission_filename)
     return submission_df
+
+
+def add_price_disagreement_context(
+    frame: pd.DataFrame,
+    prediction_map: dict[str, np.ndarray],
+    model_names: list[str],
+    datetime_col: str,
+) -> pd.DataFrame:
+    """给 frame 注入日级风险控制使用的模型分歧信号。
+
+    risk_model_disagreement 表示价格 backbone 组件模型在每个时间点的预测标准差。
+    它只作为 day risk gate 的输入，不进入 window rerank 模型训练：
+    - 如果 backbone 是 blend，多组件预测分歧越大，说明价格曲线不确定性越高；
+    - 如果 backbone 是单模型，分歧不可观测，退化为 0，不影响现有逻辑。
+
+    该信号可在验证集和测试集同时获得，因此是可部署风险信号。
+    """
+    output = frame.copy()
+    preds = [
+        np.asarray(prediction_map[name], dtype=float)
+        for name in model_names
+        if name in prediction_map
+    ]
+    if len(preds) >= 2:
+        stacked = np.vstack(preds)
+        disagreement = np.std(stacked, axis=0)
+    else:
+        disagreement = np.zeros(len(output), dtype=float)
+
+    if len(disagreement) != len(output):
+        raise ValueError(
+            f"risk_model_disagreement 长度不一致: {len(disagreement)} != {len(output)}"
+        )
+    output[datetime_col] = pd.to_datetime(output[datetime_col])
+    output["risk_model_disagreement"] = disagreement
+    return output
 
 
 if __name__ == "__main__":

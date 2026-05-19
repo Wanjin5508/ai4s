@@ -6,3 +6,6 @@ joblib
 # Optional high-score models:
 lightgbm
 catboost
+# Optional weather feature pipeline:
+xarray
+netCDF4

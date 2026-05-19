@@ -3,13 +3,12 @@
 
 职责：
 - 用 BatterySpec 描述储能系统的容量、功率、SOC 和效率约束；
-- 为回测器提供统一的物理约束对象；
+- 为将来的物理仿真回测提供统一的约束对象；
 - 避免在策略和回测代码中散落大量硬编码参数。
 
 与其他模块的联动：
-- Backtester 从 config.backtest.battery 构造 BatterySpec；
-- DispatchStrategy 根据 BatterySpec 生成动作；
-- Backtester 根据 BatterySpec 计算 SOC 演化和实际收益。
+- 当前竞赛主流程使用简化 fixed-window 策略和赛题收益口径，不依赖 BatterySpec；
+- 若后续扩展到真实 MW/MWh 物理仿真，可以复用本 dataclass。
 """
 
 from __future__ import annotations

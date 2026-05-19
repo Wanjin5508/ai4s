@@ -24,6 +24,47 @@ data:
   target_col: A
   drop_duplicate_timestamps: true
   fill_method: ffill
+  complete_day_filter:
+    enabled: true
+    points_per_day: 96
+    train_policy: drop
+    test_policy: error
+  physical_cleaning:
+    enabled: true
+    # 不修改原始预测列，只新增 *_nonneg / *_flag / *_magnitude 等可解释特征。
+    preserve_raw_columns: true
+    solar_daylight_hours: [6, 20]
+    wind_solar_consistency_ratio_threshold: 0.20
+    nonnegative_boundary_cols:
+      - 系统负荷预测值
+      - 风光总加预测值
+      - 风电预测值
+      - 光伏预测值
+      - 水电预测值
+      - 非市场化机组预测值
+
+weather:
+  # 气象特征实验开关。false 时完全保持原管线；true 时需要安装 xarray/netCDF4。
+  enabled: false
+  nc_dir: data/external/all_nc
+  # 20250101.nc 表示 2025-01-01 发布、预测 2025-01-02。
+  forecast_date_offset_days: 1
+  # nc 中 time 为 UTC；合并到北京时间边界条件时需要 +8 小时。
+  timezone_offset_hours: 8
+  data_var: null
+  channel_names: [u100, v100, t2m, tp, tcc, sp, ghi]
+  variables: [u100, v100, t2m, tp, tcc, sp, ghi]
+  # 粗略蒙西范围，用于减少大范围天气噪声；后续可根据 nc 网格和业务区域继续收紧。
+  lat_bounds: [37.0, 43.5]
+  lon_bounds: [97.0, 112.0]
+  spatial_stats: [mean, std, min, max]
+  include_daily_summary: true
+  saturation:
+    enabled: true
+    wind_speed_cap: 25.0
+    ghi_cap: 1000.0
+    temperature_cold_c: -20.0
+    temperature_hot_c: 35.0
 
 competition_features:
   raw_feature_cols:
@@ -39,6 +80,13 @@ competition_features:
 
 split:
   validation_ratio: 0.2
+  # 测试集是 2026-01-01 至 2026-02-28。主验证集用 2025 年 1-2 月，
+  # 比默认年底 holdout 更贴近线上分布；最终提交仍会用 2025 全量数据重训。
+  validation_strategy: target_months  # tail_ratio / target_months
+  target_months: [1, 2]
+  target_month_train_policy: exclude_target_months  # exclude_target_months / exclude_validation_days
+  validation_complete_days_only: true
+  min_train_days: 180
 
 training:
   save_models: true
@@ -82,7 +130,9 @@ profit_pipeline:
   validation:
     rolling:
       enabled: true
-      use_for_selection: true
+      # 当前测试集是 1-2 月，主选择指标应以 target_months holdout 为准；
+      # rolling 保留为稳定性报告，避免年底窗口覆盖季节匹配验证集。
+      use_for_selection: false
       n_folds: 3
       validation_days: 14
       min_train_days: 180
@@ -110,6 +160,12 @@ profit_pipeline:
     threshold_percentiles: [10, 20, 30, 40, 50, 60, 70, 80, 85, 90, 95]
 
 window_rerank:
+  # 用 OOF 价格生成训练候选，避免 window rerank 在 in-sample 价格候选上过拟合。
+  # 若要复现实验旧逻辑，可设为 false。
+  use_oof_train_candidates: true
+  oof:
+    n_folds: 5
+
   # C. 多路候选召回。topk_candidates 保留旧版含义；candidate_recall 会从多个角度扩充候选池。
   topk_candidates: 60
   candidate_recall:
@@ -137,6 +193,12 @@ trade_gate:
     max_features: 0.85
     random_state: 42
     n_jobs: -1
+
+# 日级风险控制：判断“今天是否值得交易”，区别于候选级 trade_gate。
+# 验证集会同时搜索 window profit threshold 和 day_risk_threshold；
+# 若低置信度交易日容易亏损，该 gate 会减少交易天数以控制回撤。
+risk_control:
+  enabled: true
 
 # ============================================================
 # 价格预测模型候选。新增模型时：

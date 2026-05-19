@@ -12,12 +12,13 @@ from __future__ import annotations
 from dataclasses import asdict, is_dataclass
 from pathlib import Path
 import json
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import pandas as pd
 
-from ..optimization.backtester import BacktestResult
-from ..training.evaluator import EvaluationResult
+if TYPE_CHECKING:
+    from ..optimization.backtester import BacktestResult
+    from ..training.evaluator import EvaluationResult
 
 
 class ExperimentExporter:

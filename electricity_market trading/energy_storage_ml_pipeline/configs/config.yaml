@@ -81,7 +81,7 @@ profit_pipeline:
   # A. rolling / walk-forward validation。默认关闭以节省训练时间；正式提交前建议打开做稳定性重排。
   validation:
     rolling:
-      enabled: false
+      enabled: true
       use_for_selection: true
       n_folds: 3
       validation_days: 14

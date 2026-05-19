@@ -57,12 +57,22 @@ weather:
   # 或 channel 坐标不可解释时的 fallback，因此也应保持与官方顺序一致。
   data_var: data
   channel_names: [ghi, sp, t2m, tcc, tp, u100, v100]
-  variables: [ghi, sp, t2m, tcc, tp, u100, v100]
+
+  # 只保留最有物理解释的变量：
+  # ghi: 光照，影响光伏；
+  # t2m: 温度，影响负荷；
+  # u100/v100: 百米风，影响风电。
+  # variables: [ghi, sp, t2m, tcc, tp, u100, v100]
+  variables: [ghi, t2m, u100, v100]
+
   # 粗略蒙西范围，用于减少大范围天气噪声；后续可根据 nc 网格和业务区域继续收紧。
   lat_bounds: [37.0, 43.5]
   lon_bounds: [97.0, 112.0]
-  spatial_stats: [mean, std, min, max]
-  include_daily_summary: true
+  spatial_stats: [mean] # [mean, median, max, min]
+
+  # 关闭 daily summary，避免天气特征从 20+ 膨胀到 100+，
+  # 也减少模型学习“某天整体天气形状”的小样本过拟合。
+  include_daily_summary: false
   saturation:
     enabled: true
     wind_speed_cap: 25.0
@@ -136,7 +146,7 @@ profit_pipeline:
       enabled: true
       # 当前测试集是 1-2 月，主选择指标应以 target_months holdout 为准；
       # rolling 保留为稳定性报告，避免年底窗口覆盖季节匹配验证集。
-      use_for_selection: false
+      use_for_selection: true
       n_folds: 3
       validation_days: 14
       min_train_days: 180

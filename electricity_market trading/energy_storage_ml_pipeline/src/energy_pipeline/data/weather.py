@@ -7,6 +7,12 @@
 - 对蒙西相关经纬度范围做空间聚合，避免把过大区域的天气噪声直接喂给模型；
 - 以可选开关方式合并到训练/测试表，关闭时不影响原管线。
 
+官方 nc 结构：
+- time：第一个预报时刻，UTC；
+- channel：变量维度，共 7 个变量；
+- hour：从起报时刻起的小时数，0-23；
+- lat/lon：空间网格。
+
 说明：
 - xarray/netCDF4 是可选依赖，仅在 weather.enabled=true 时导入；
 - 默认使用 nc 文件中的 time(UTC)+hour，再加 timezone_offset_hours 得到北京时间；
@@ -114,15 +120,20 @@ class WeatherFeatureBuilder:
             return self._load_separate_variable_dataset(path, ds)
 
     def _load_channel_array(self, path: Path, arr) -> pd.DataFrame:
-        """读取形如 (channel, hour, lat, lon) 的多通道 nc。
+        """读取官方形如 (time, channel, hour, lat, lon) 的多通道 nc。
+
+        赛题官方文件中 `time` 是起报时刻而不是样本维度；每个文件通常只包含
+        一个起报时刻。这里先选取 `time[0]`，再按 `time + hour + UTC offset`
+        生成北京时间小时。这样 20250101.nc 如果起报时刻是
+        `2025-01-01 16:00 UTC`，会映射到北京时间 2025-01-02 00:00-23:00。
 
         兼容的维度别名：
+        - time / forecast_reference_time
         - channel / variable / var
         - hour / step / lead_time / forecast_hour
         - lat / latitude
         - lon / longitude
         """
-        arr = self._select_region(arr)
         channel_dim = self._find_dim(arr, ["channel", "channels", "variable", "variables", "var"])
         hour_dim = self._find_dim(arr, ["hour", "step", "lead_time", "forecast_hour"])
         if channel_dim is None or hour_dim is None:
@@ -131,6 +142,8 @@ class WeatherFeatureBuilder:
                 "需要 channel/variable 和 hour/step 等维度。"
             )
 
+        arr = self._select_first_forecast_time(arr, hour_dim=hour_dim)
+        arr = self._select_region(arr)
         channel_names = self._channel_names(arr, channel_dim)
         variables = list(get_config(self.config, "weather.variables", channel_names))
         stats = list(get_config(self.config, "weather.spatial_stats", ["mean", "std"]))
@@ -170,7 +183,7 @@ class WeatherFeatureBuilder:
                 "若文件中变量名不同，请在 config.yaml 的 weather.variables/data_var 中配置。"
             )
 
-        first = self._select_region(ds[available[0]])
+        first = ds[available[0]]
         hour_dim = self._find_dim(first, ["hour", "step", "lead_time", "forecast_hour", "valid_time"])
         if hour_dim is None:
             # 有些文件把 24 个有效时刻直接放在 time 维度；若 time 长度 > 1，可作为 hour 维。
@@ -182,6 +195,8 @@ class WeatherFeatureBuilder:
                 f"无法识别气象预报时效维度: var={available[0]}, dims={first.dims}, coords={list(first.coords)}"
             )
 
+        first = self._select_first_forecast_time(first, hour_dim=hour_dim)
+        first = self._select_region(first)
         hour_values = self._forecast_hour_values(first, hour_dim)
         valid_hours = self._valid_beijing_hours(path, first, hour_dim, hour_values)
 
@@ -189,7 +204,8 @@ class WeatherFeatureBuilder:
         for hour_pos, valid_hour in enumerate(valid_hours):
             record: dict[str, float | pd.Timestamp] = {"weather_hour_tmp": valid_hour}
             for var in available:
-                arr = self._select_region(ds[var])
+                arr = self._select_first_forecast_time(ds[var], hour_dim=hour_dim)
+                arr = self._select_region(arr)
                 values = self._values_for_variable_hour(arr, hour_dim, hour_pos)
                 self._add_spatial_stats(record, var, values, stats)
             self._add_derived_weather_features(record)
@@ -204,7 +220,6 @@ class WeatherFeatureBuilder:
             return ds[data_var]
 
         for name, arr in ds.data_vars.items():
-            dims = set(arr.dims)
             channel_dim = self._find_dim(arr, ["channel", "channels", "variable", "variables", "var"])
             hour_dim = self._find_dim(arr, ["hour", "step", "lead_time", "forecast_hour"])
             if channel_dim is not None and hour_dim is not None:
@@ -256,6 +271,27 @@ class WeatherFeatureBuilder:
         if hour_dim in arr.coords:
             return arr[hour_dim].values.tolist()
         return list(range(int(arr.sizes[hour_dim])))
+
+    def _select_first_forecast_time(self, arr, hour_dim: str):
+        """选择官方 nc 的第一个起报时刻。
+
+        `time` 在官方格式中表示 forecast reference time，不是 24 小时预报时效；
+        `hour` 才是 0-23 的预报时效。因此当数组同时包含 `time` 和 `hour` 时，
+        需要先固定 `time[0]`。如果某些文件没有 `hour`、而是直接把有效时刻展开
+        在 `time` 维，则调用方会把 `hour_dim` 设为 `time`，此时不能再 isel。
+        """
+        time_dim = self._find_dim(arr, ["time", "forecast_reference_time"])
+        if time_dim is None or time_dim == hour_dim:
+            return arr
+        if int(arr.sizes[time_dim]) < 1:
+            raise ValueError(f"气象数组 time 维为空: dims={arr.dims}, sizes={dict(arr.sizes)}")
+        if int(arr.sizes[time_dim]) > 1:
+            self.logger.warning(
+                "气象文件包含多个起报时刻，将使用第一个: time_dim=%s, size=%s",
+                time_dim,
+                int(arr.sizes[time_dim]),
+            )
+        return arr.isel({time_dim: 0})
 
     def _valid_beijing_hours(self, path: Path, arr, hour_dim: str, hour_values: list[Any]) -> list[pd.Timestamp]:
         timezone_offset = int(get_config(self.config, "weather.timezone_offset_hours", 8))

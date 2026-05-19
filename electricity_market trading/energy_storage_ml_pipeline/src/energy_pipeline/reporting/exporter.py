@@ -6,7 +6,7 @@
 - 导出 price-only / window-rerank / hybrid-residual 对照提交；
 - 保证最终 output.csv 始终符合竞赛提交格式：times、实时价格、power。
 - 在 outputs/submissions 下按实验序号和时间戳创建归档目录，保存本次实验的
-  配置快照、Markdown 日志和策略 CSV，便于提交后复盘。
+  配置快照、Markdown 日志、策略 CSV 和本次 reports，便于提交后复盘。
 """
 
 from __future__ import annotations
@@ -54,17 +54,18 @@ class ExperimentExporter:
         self._init_experiment_log()
 
     def export_evaluation(self, result: EvaluationResult) -> None:
-        result.metrics_frame.to_csv(self.report_dir / "model_metrics.csv", index=False)
+        self.export_dataframe(result.metrics_frame, "reports", "model_metrics.csv")
         for evaluation in result.evaluations:
             safe_name = evaluation.model_name.replace("/", "_")
-            evaluation.prediction_frame.to_csv(
-                self.prediction_dir / f"{safe_name}_valid_predictions.csv",
-                index=False,
+            self.export_dataframe(
+                evaluation.prediction_frame,
+                "predictions",
+                f"{safe_name}_valid_predictions.csv",
             )
         self.export_json({"best_model_name": result.best_model_name}, "reports", "best_model.json")
 
     def export_backtest(self, result: BacktestResult) -> None:
-        result.detail_frame.to_csv(self.backtest_dir / "backtest_detail.csv", index=False)
+        self.export_dataframe(result.detail_frame, "backtests", "backtest_detail.csv")
         summary = {
             "total_profit": result.total_profit,
             "total_charged_mwh": result.total_charged_mwh,
@@ -74,13 +75,13 @@ class ExperimentExporter:
         self.export_json(summary, "backtests", "backtest_summary.json")
 
     def export_threshold_search(self, threshold_result) -> None:
-        threshold_result.to_csv(self.report_dir / "threshold_search.csv", index=False)
+        self.export_dataframe(threshold_result, "reports", "threshold_search.csv")
 
     def export_best_threshold(self, best_threshold: float) -> None:
         self.export_json({"best_threshold": float(best_threshold)}, "reports", "best_threshold.json")
 
     def export_price_prediction_for_submission(self, prediction_df, filename: str = "sklearn_baseline_output.csv") -> None:
-        prediction_df.to_csv(self.prediction_dir / filename, index=False)
+        self.export_dataframe(prediction_df, "predictions", filename)
 
     def export_power_submission(self, submission_df, filename: str = "output.csv") -> None:
         """导出充放电策略文件。
@@ -113,13 +114,17 @@ class ExperimentExporter:
     def export_dataframe(self, df: pd.DataFrame, subdir: str, filename: str) -> None:
         directory = self._resolve_dir(subdir)
         directory.mkdir(parents=True, exist_ok=True)
-        df.to_csv(directory / filename, index=False, encoding="utf-8-sig")
+        path = directory / filename
+        df.to_csv(path, index=False, encoding="utf-8-sig")
+        self._archive_auxiliary_file(subdir, filename, path)
 
     def export_json(self, obj: dict[str, Any], subdir: str, filename: str) -> None:
         directory = self._resolve_dir(subdir)
         directory.mkdir(parents=True, exist_ok=True)
-        with (directory / filename).open("w", encoding="utf-8") as f:
+        path = directory / filename
+        with path.open("w", encoding="utf-8") as f:
             json.dump(self._jsonable(obj), f, ensure_ascii=False, indent=2)
+        self._archive_auxiliary_file(subdir, filename, path)
 
     def _resolve_dir(self, subdir: str) -> Path:
         mapping = {
@@ -188,6 +193,24 @@ class ExperimentExporter:
     def _append_experiment_log(self, line: str) -> None:
         with self.experiment_log_path.open("a", encoding="utf-8") as f:
             f.write(line + "\n")
+
+    def _archive_auxiliary_file(self, subdir: str, filename: str, source_path: Path) -> None:
+        """把本次实验的辅助产物同步归档到 experiment 目录。
+
+        之前只有 `output*.csv` 会进入 `outputs/submissions/experiment_*`，而
+        `outputs/reports` 会被下一次运行覆盖。这样复盘线上分数时，无法确认当次
+        price model、window rerank、hybrid final mode 到底是如何被选出来的。
+
+        当前只归档 reports/backtests/predictions 这类轻量文本产物；模型文件不复制，
+        避免一次实验产生过大的 submission 目录。
+        """
+        if subdir not in {"reports", "backtests", "predictions"}:
+            return
+        archive_dir = self.experiment_dir / subdir
+        archive_dir.mkdir(parents=True, exist_ok=True)
+        archive_path = archive_dir / filename
+        shutil.copy2(source_path, archive_path)
+        self._append_experiment_log(f"- 归档 `{subdir}/{filename}`: archive=`{archive_path}`")
 
     def _jsonable(self, obj: Any) -> Any:
         if is_dataclass(obj):

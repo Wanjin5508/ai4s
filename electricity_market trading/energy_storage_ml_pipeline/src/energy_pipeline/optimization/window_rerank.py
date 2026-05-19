@@ -886,12 +886,39 @@ class WindowRerankSelector:
         best_window: WindowRerankResult | None,
         best_hybrid: WindowRerankResult | None,
     ) -> tuple[str, float]:
+        """选择最终提交模式。
+
+        `window_rerank` 和 `hybrid_residual` 的自由度明显高于 price-only：
+        它们在同一条价格预测曲线上额外学习“哪个窗口更赚钱”，有效样本数接近
+        日期数而不是候选窗口行数。因此验证集上的小幅领先很容易来自候选相关性、
+        单月噪声或 residual 过拟合。这里对复杂策略使用更严格的准入门槛：
+
+        - 收益必须同时满足绝对提升和相对提升；
+        - 负收益日不能超过 price-only 的容忍增量；
+        - 交易天数不能无约束增加，否则“多交易”可能只是把验证集噪声当成机会。
+
+        配置上可以用 `*_by_mode` 为 hybrid 设置比 pure rerank 更高的门槛。
+        """
         final_mode_cfg = str(get_config(self.config, "profit_pipeline.final_mode", "auto"))
-        candidates: dict[str, tuple[float, int]] = {"price_only": (price_only.mean_daily_profit, price_only.negative_profit_days)}
+        candidates: dict[str, tuple[float, int, int]] = {
+            "price_only": (
+                price_only.mean_daily_profit,
+                price_only.negative_profit_days,
+                price_only.trade_days,
+            )
+        }
         if best_window is not None:
-            candidates["window_rerank"] = (best_window.mean_daily_profit, best_window.negative_profit_days)
+            candidates["window_rerank"] = (
+                best_window.mean_daily_profit,
+                best_window.negative_profit_days,
+                best_window.trade_days,
+            )
         if best_hybrid is not None:
-            candidates["hybrid_residual"] = (best_hybrid.mean_daily_profit, best_hybrid.negative_profit_days)
+            candidates["hybrid_residual"] = (
+                best_hybrid.mean_daily_profit,
+                best_hybrid.negative_profit_days,
+                best_hybrid.trade_days,
+            )
 
         if final_mode_cfg != "auto":
             if final_mode_cfg not in candidates:
@@ -900,35 +927,53 @@ class WindowRerankSelector:
 
         conservative = bool(get_config(self.config, "profit_pipeline.final_selection.conservative_enabled", True))
         if not conservative:
-            mode, (score, _) = max(candidates.items(), key=lambda x: x[1][0])
+            mode, (score, _, _) = max(candidates.items(), key=lambda x: x[1][0])
             return mode, score
 
         min_abs = float(get_config(self.config, "profit_pipeline.final_selection.min_improvement_abs", 0.0))
         min_ratio = float(get_config(self.config, "profit_pipeline.final_selection.min_improvement_ratio", 0.0))
+        min_abs_by_mode = namespace_to_dict(get_config(self.config, "profit_pipeline.final_selection.min_improvement_abs_by_mode", {})) or {}
+        min_ratio_by_mode = namespace_to_dict(get_config(self.config, "profit_pipeline.final_selection.min_improvement_ratio_by_mode", {})) or {}
         max_neg_inc = int(get_config(self.config, "profit_pipeline.final_selection.max_negative_day_increase", 0))
+        max_neg_inc_by_mode = namespace_to_dict(get_config(self.config, "profit_pipeline.final_selection.max_negative_day_increase_by_mode", {})) or {}
+        max_trade_inc = int(get_config(self.config, "profit_pipeline.final_selection.max_trade_day_increase", 0))
+        max_trade_inc_by_mode = namespace_to_dict(get_config(self.config, "profit_pipeline.final_selection.max_trade_day_increase_by_mode", {})) or {}
         base_score = price_only.mean_daily_profit
         base_neg = price_only.negative_profit_days
+        base_trade_days = price_only.trade_days
 
-        eligible: dict[str, tuple[float, int]] = {"price_only": (base_score, base_neg)}
+        eligible: dict[str, tuple[float, int, int]] = {"price_only": (base_score, base_neg, base_trade_days)}
         for mode in ["window_rerank", "hybrid_residual"]:
             if mode not in candidates:
                 continue
-            score, neg = candidates[mode]
-            pass_abs = score >= base_score + min_abs
-            pass_ratio = score >= base_score * (1.0 + min_ratio)
-            pass_neg = neg <= base_neg + max_neg_inc
-            if pass_abs and pass_ratio and pass_neg:
-                eligible[mode] = (score, neg)
+            score, neg, trade_days = candidates[mode]
+            required_abs = float(min_abs_by_mode.get(mode, min_abs))
+            required_ratio = float(min_ratio_by_mode.get(mode, min_ratio))
+            allowed_neg_inc = int(max_neg_inc_by_mode.get(mode, max_neg_inc))
+            allowed_trade_inc = int(max_trade_inc_by_mode.get(mode, max_trade_inc))
+
+            pass_abs = score >= base_score + required_abs
+            pass_ratio = score >= base_score * (1.0 + required_ratio)
+            pass_neg = neg <= base_neg + allowed_neg_inc
+            pass_trade = trade_days <= base_trade_days + allowed_trade_inc
+            if pass_abs and pass_ratio and pass_neg and pass_trade:
+                eligible[mode] = (score, neg, trade_days)
             else:
                 self.logger.info(
-                    "保守 final selection 拒绝 %s: score=%.4f, base=%.4f, neg=%s, base_neg=%s",
+                    "保守 final selection 拒绝 %s: score=%.4f, base=%.4f, "
+                    "required_abs=%.4f, required_ratio=%.4f, neg=%s, base_neg=%s, "
+                    "trade_days=%s, base_trade_days=%s",
                     mode,
                     score,
                     base_score,
+                    required_abs,
+                    required_ratio,
                     neg,
                     base_neg,
+                    trade_days,
+                    base_trade_days,
                 )
-        mode, (score, _) = max(eligible.items(), key=lambda x: x[1][0])
+        mode, (score, _, _) = max(eligible.items(), key=lambda x: x[1][0])
         return mode, score
 
     def fit_predict_trade_gate_from_matrices(self, X_train: pd.DataFrame, target_profit: np.ndarray, X_valid: pd.DataFrame) -> tuple[np.ndarray, Any | None]:

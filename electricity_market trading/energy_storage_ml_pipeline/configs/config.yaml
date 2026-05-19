@@ -141,11 +141,26 @@ profit_pipeline:
       negative_day_penalty: 200.0
 
   # B. 保守 final mode 选择。避免 rerank/hybrid 只在单折验证集上小幅领先就替代 price-only。
+  # window/hybrid 的有效样本量接近日数而不是候选行数，因此需要显著领先才允许替代 price-only。
   final_selection:
     conservative_enabled: true
-    min_improvement_abs: 0.0
-    min_improvement_ratio: 0.015
+    min_improvement_abs: 150.0
+    min_improvement_ratio: 0.03
+    min_improvement_abs_by_mode:
+      window_rerank: 150.0
+      hybrid_residual: 250.0
+    min_improvement_ratio_by_mode:
+      window_rerank: 0.03
+      hybrid_residual: 0.05
     max_negative_day_increase: 0
+    max_negative_day_increase_by_mode:
+      window_rerank: 0
+      hybrid_residual: 0
+    # 防止复杂策略仅靠扩大交易天数获得验证集小幅领先。若后续多折证明稳健，可手动放宽。
+    max_trade_day_increase: 0
+    max_trade_day_increase_by_mode:
+      window_rerank: 0
+      hybrid_residual: 0
 
   price_selection:
     select_by: mean_daily_profit  # mean_daily_profit / rmse / mae
@@ -176,7 +191,8 @@ window_rerank:
   enable_hybrid_residual: true
 
   # E. residual hybrid 细化：更细 alpha 搜索 + 残差分位数裁剪。
-  residual_alpha_grid: [0.0, 0.01, 0.02, 0.03, 0.05, 0.08, 0.10, 0.12, 0.15, 0.20, 0.30, 0.50, 0.80, 1.00]
+  # 先限制 residual 对 price-only 排序的干预强度；若跨验证集和线上均稳定，再扩大上限。
+  residual_alpha_grid: [0.0, 0.01, 0.02, 0.03, 0.05, 0.08, 0.10, 0.12, 0.15, 0.20]
   residual_clip:
     enabled: true
     quantiles: [0.01, 0.99]

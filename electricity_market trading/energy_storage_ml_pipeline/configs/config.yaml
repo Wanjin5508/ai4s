@@ -211,7 +211,8 @@ profit_pipeline:
       preferred_candidates:
         - blend_top2_70_30
         - blend_top2_equal
-        - blend_gbr_dlinear_85_15
+        - blend_gbr_nhits_95_05
+        - blend_gbr_nhits_90_10
     include_blends: true
     blend_candidates:
       - blend_top2_equal
@@ -228,15 +229,15 @@ profit_pipeline:
 
       # DLinear 小权重融合实验
       - name: blend_gbr_dlinear_95_05
-        enabled: true
+        enabled: false
         model_names: [gbr_fast_current, dlinear_price]
         weights: [0.95, 0.05]
       - name: blend_gbr_dlinear_99_01
-        enabled: true
+        enabled: false
         model_names: [gbr_fast_current, dlinear_price]
         weights: [0.99, 0.01]
       - name: blend_gbr_dlinear_97_03
-        enabled: true
+        enabled: false
         model_names: [gbr_fast_current, dlinear_price]
         weights: [0.97, 0.03]
 
@@ -247,10 +248,20 @@ profit_pipeline:
       #   model_names: [gbr_fast_current, dlinear_price]
       #   weights: [0.90, 0.10]
       - name: blend_gbr_dlinear_85_15
-        enabled: true
+        enabled: false
         model_names: [gbr_fast_current, dlinear_price]
         weights: [0.85, 0.15]
 
+      # B 实验：N-HiTS 无天气预测层融合。DLinear 已在线上验证为负增益，
+      # 这里仅测试 N-HiTS 单模型及 5%/10% 小权重融合。
+      - name: blend_gbr_nhits_95_05
+        enabled: true
+        model_names: [gbr_fast_current, nhits_price]
+        weights: [0.95, 0.05]
+      - name: blend_gbr_nhits_90_10
+        enabled: true
+        model_names: [gbr_fast_current, nhits_price]
+        weights: [0.90, 0.10]
       - name: blend_gbr_nhits_80_20
         enabled: false
         model_names: [gbr_fast_current, nhits_price]
@@ -319,7 +330,9 @@ strategy_experiments:
     names:
       - blend_top2_equal
       - blend_top2_70_30
-      - blend_gbr_dlinear_85_15
+      - nhits_price
+      - blend_gbr_nhits_95_05
+      - blend_gbr_nhits_90_10
 
     export_submissions: true
 
@@ -474,7 +487,7 @@ models:
   # A - price_profile_blend 的 residual，最后加回 profile。
   - name: dlinear_price
     class_key: dlinear
-    enabled: true
+    enabled: false
     params:
       points_per_day: 96
       target_mode: residual_profile_blend  # absolute / residual_profile_blend
@@ -495,7 +508,7 @@ models:
 
   - name: nhits_price
     class_key: nhits
-    enabled: false
+    enabled: true
     params:
       points_per_day: 96
       target_mode: residual_profile_blend  # absolute / residual_profile_blend

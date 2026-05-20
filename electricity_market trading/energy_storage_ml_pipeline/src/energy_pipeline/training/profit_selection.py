@@ -435,7 +435,18 @@ class ProfitPriceSelector:
         ))
 
         def add_blend(name: str, model_names: list[str], weights: list[float]) -> None:
+            if name in train_predictions:
+                self.logger.warning("跳过重复融合候选: %s", name)
+                return
+            missing = [m for m in model_names if m not in train_predictions or m not in valid_predictions]
+            if missing:
+                self.logger.warning("跳过融合候选 %s，缺少组件预测: %s", name, missing)
+                return
             weights_arr = np.asarray(weights, dtype=float)
+            if len(weights_arr) != len(model_names):
+                raise ValueError(f"融合候选 {name} 的 weights 数量与 model_names 不一致。")
+            if not np.all(np.isfinite(weights_arr)) or float(weights_arr.sum()) <= 0:
+                raise ValueError(f"融合候选 {name} 的 weights 非法: {weights}")
             weights_arr = weights_arr / weights_arr.sum()
             blend_train = np.zeros(len(dataset.X_train), dtype=float)
             blend_valid = np.zeros(len(dataset.X_valid), dtype=float)
@@ -474,6 +485,18 @@ class ProfitPriceSelector:
             if "blend_top3_profit_weighted" in blend_names:
                 profits = np.array([max(r.mean_daily_profit, 1e-6) for r in single_sorted[:3]], dtype=float)
                 add_blend("blend_top3_profit_weighted", top3, (profits / profits.sum()).tolist())
+
+        custom_blends = list(get_config(self.config, "profit_pipeline.price_selection.custom_blends", []))
+        for blend_cfg in custom_blends:
+            blend = namespace_to_dict(blend_cfg) or {}
+            if not bool(blend.get("enabled", False)):
+                continue
+            name = str(blend.get("name", ""))
+            model_names = list(blend.get("model_names", []))
+            weights = list(blend.get("weights", []))
+            if not name or not model_names or not weights:
+                raise ValueError(f"custom_blends 配置不完整: {blend}")
+            add_blend(name, model_names, weights)
 
     def _score_candidates_on_rolling_cv(
         self,

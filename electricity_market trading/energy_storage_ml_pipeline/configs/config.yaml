@@ -218,10 +218,21 @@ profit_pipeline:
         enabled: true
         model_names: [gbr_fast_current, dlinear_price]
         weights: [0.95, 0.05]
-      - name: blend_gbr_dlinear_90_10
+      - name: blend_gbr_dlinear_99_01
         enabled: true
         model_names: [gbr_fast_current, dlinear_price]
-        weights: [0.90, 0.10]
+        weights: [0.99, 0.01]
+      - name: blend_gbr_dlinear_97_03
+        enabled: true
+        model_names: [gbr_fast_current, dlinear_price]
+        weights: [0.97, 0.03]
+
+      #   model_names: [gbr_fast_current, dlinear_price]
+      #   weights: [0.95, 0.05]
+      # - name: blend_gbr_dlinear_90_10
+      #   enabled: true
+      #   model_names: [gbr_fast_current, dlinear_price]
+      #   weights: [0.90, 0.10]
       - name: blend_gbr_dlinear_85_15
         enabled: true
         model_names: [gbr_fast_current, dlinear_price]
@@ -292,16 +303,23 @@ strategy_experiments:
     include_best: true
     top_k: 0
     names:
-      - gbr_fast_current
-      - extra_trees
-      - safe_sklearn_voting
-      - blend_top2_70_30
+      # - gbr_fast_current
+      # - extra_trees
+      # - safe_sklearn_voting
+      # - blend_top2_equal
+      # - blend_top2_70_30
+      # - blend_gbr_dlinear_99_01
+      # - blend_gbr_dlinear_97_03
+      # - blend_gbr_dlinear_95_05
+      - blend_gbr_dlinear_85_15
       - blend_top2_equal
+      - blend_top2_70_30
+
     export_submissions: true
 
   # B. 只交易高置信日期。不会改主 output.csv，只额外导出 output_topXXX_*.csv。
   top_percent:
-    enabled: true
+    enabled: false
     metric: predicted_day_profit  # confidence_score / predicted_day_profit / top2_margin / margin_ratio
     keep_percents: [ 80, 90, 100]
 
@@ -341,7 +359,7 @@ models:
 
   - name: hgb
     class_key: hist_gradient_boosting
-    enabled: true
+    enabled: false
     params:
       loss: squared_error
       learning_rate: 0.035
@@ -367,7 +385,7 @@ models:
 
   - name: random_forest
     class_key: random_forest
-    enabled: true
+    enabled: false
     params:
       n_estimators: 200
       max_depth: 16
@@ -378,7 +396,7 @@ models:
 
   - name: safe_sklearn_voting
     class_key: safe_sklearn_voting
-    enabled: true
+    enabled: false
     params:
       use_ensemble: true
       hgb:
@@ -456,14 +474,14 @@ models:
       target_mode: residual_profile_blend  # absolute / residual_profile_blend
       residual_base_col: price_profile_blend
       device: auto  # auto / cpu / cuda / mps
-      epochs: 80
+      epochs: 60
       batch_size: 32
       lr: 0.001
       weight_decay: 0.0001
       loss: huber
       huber_delta: 1.0
       validation_fraction: 0.12
-      early_stopping_patience: 12
+      early_stopping_patience: 8
       moving_avg_kernel: 25
       dropout: 0.05
       grad_clip: 1.0

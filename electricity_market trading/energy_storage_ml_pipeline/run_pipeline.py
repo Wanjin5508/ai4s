@@ -498,6 +498,12 @@ def select_strategy_experiment_candidates(config, candidates: list, best_price) 
             selected.append(by_name[name])
             seen.add(name)
 
+    if bool(get_config(config, "strategy_experiments.multi_backbone.include_profit_tie_candidates", False)):
+        for candidate in select_profit_tie_candidates(config, candidates, best_price):
+            if candidate.name not in seen:
+                selected.append(candidate)
+                seen.add(candidate.name)
+
     top_k = int(get_config(config, "strategy_experiments.multi_backbone.top_k", 0))
     if top_k > 0:
         for candidate in candidates[:top_k]:
@@ -506,6 +512,27 @@ def select_strategy_experiment_candidates(config, candidates: list, best_price) 
                 seen.add(candidate.name)
 
     return selected
+
+
+def select_profit_tie_candidates(config, candidates: list, best_price) -> list:
+    """返回与 best_price 验证收益近似打平的候选。
+
+    该函数用于策略导出，不改变主 `output.csv` 的选择。它复用
+    profit_selection.tie_break 的容忍区间，让接近候选进入 experiment 目录，
+    后续可以结合线上提交次数决定是否提交。
+    """
+    top_profit = max(float(candidate.mean_daily_profit) for candidate in candidates)
+    tol_abs = float(get_config(config, "profit_pipeline.price_selection.tie_break.profit_tie_tolerance_abs", 0.0))
+    tol_ratio = float(get_config(config, "profit_pipeline.price_selection.tie_break.profit_tie_tolerance_ratio", 0.0))
+    tolerance = max(0.0, tol_abs, abs(top_profit) * max(0.0, tol_ratio))
+    if tolerance <= 0:
+        return []
+
+    return [
+        candidate
+        for candidate in candidates
+        if top_profit - float(candidate.mean_daily_profit) <= tolerance
+    ]
 
 
 def build_price_only_submission(config, test_frame: pd.DataFrame, test_pred, threshold: float) -> pd.DataFrame:

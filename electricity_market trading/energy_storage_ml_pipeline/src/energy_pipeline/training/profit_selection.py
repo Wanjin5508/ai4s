@@ -9,6 +9,8 @@ rolling / walk-forward validation 稳定性选择。
 2. 每个模型都在验证集上预测实时价格；
 3. 对每个预测结果搜索最优套利阈值；
 4. 按验证集 mean_daily_profit，而不是单纯按 RMSE，选择价格 backbone；
+   当候选收益近似打平时，使用稳定性、线上历史优先级和模型简单性做 tie-break，
+   避免被验证集上的几个收益点差异误导；
 5. 可选构造 top-k 模型融合候选；
 6. 可选在多折 rolling validation 上重估候选稳定性，按
    cv_mean_daily_profit - std_penalty * cv_std_daily_profit - neg_day_penalty * cv_neg_days
@@ -589,12 +591,124 @@ class ProfitPriceSelector:
                 reverse=True,
             )
         if select_by == "mean_daily_profit":
-            return sorted(candidates, key=lambda r: (r.mean_daily_profit, -r.negative_profit_days), reverse=True)
+            return self._sort_by_mean_daily_profit(candidates)
         if select_by == "rmse":
             return sorted(candidates, key=lambda r: r.rmse)
         if select_by == "mae":
             return sorted(candidates, key=lambda r: r.mae)
         raise ValueError(f"未知价格候选选择指标: {select_by}")
+
+    def _sort_by_mean_daily_profit(self, candidates: list[PriceCandidateResult]) -> list[PriceCandidateResult]:
+        """按验证收益排序，并在收益近似打平时启用保守 tie-break。
+
+        为什么需要 tie-break：
+        - `mean_daily_profit` 是在同一个验证集上完成阈值搜索和候选选择后的结果；
+        - 当两个候选只差几十元/天甚至几元/天时，这个差异通常小于验证集噪声；
+        - 直接选择最高值会放大 winner's curse，容易错过泛化更稳的候选。
+
+        配置项：
+        - `profit_tie_tolerance_abs`: 日均收益绝对容忍区间，例如 100；
+        - `profit_tie_tolerance_ratio`: 相对容忍区间，例如 0.005 表示 0.5%；
+        - `preferred_candidates`: 线上历史更可信的候选优先级，越靠前越优先。
+
+        只有落在 best_profit - tolerance 以内的候选会进入 tie-break；其他候选仍然
+        严格按验证收益排序。
+        """
+        raw_sorted = sorted(candidates, key=lambda r: (r.mean_daily_profit, -r.negative_profit_days), reverse=True)
+        if not raw_sorted:
+            return raw_sorted
+
+        if not bool(get_config(self.config, "profit_pipeline.price_selection.tie_break.enabled", False)):
+            return raw_sorted
+
+        top_profit = float(raw_sorted[0].mean_daily_profit)
+        tol_abs = float(get_config(self.config, "profit_pipeline.price_selection.tie_break.profit_tie_tolerance_abs", 0.0))
+        tol_ratio = float(get_config(self.config, "profit_pipeline.price_selection.tie_break.profit_tie_tolerance_ratio", 0.0))
+        tolerance = max(0.0, tol_abs, abs(top_profit) * max(0.0, tol_ratio))
+        if tolerance <= 0:
+            return raw_sorted
+
+        near_ties = [
+            candidate
+            for candidate in raw_sorted
+            if top_profit - float(candidate.mean_daily_profit) <= tolerance
+        ]
+        if len(near_ties) <= 1:
+            return raw_sorted
+
+        near_names = [candidate.name for candidate in near_ties]
+        tie_sorted = sorted(near_ties, key=self._profit_tie_break_key, reverse=True)
+        selected = tie_sorted[0]
+        if selected.name != raw_sorted[0].name:
+            self.logger.info(
+                "收益候选近似打平，启用 tie-break: tolerance=%.6f, raw_best=%s(%.6f), "
+                "selected=%s(%.6f), near=%s",
+                tolerance,
+                raw_sorted[0].name,
+                raw_sorted[0].mean_daily_profit,
+                selected.name,
+                selected.mean_daily_profit,
+                near_names,
+            )
+        else:
+            self.logger.info(
+                "收益候选近似打平但保持 raw best: tolerance=%.6f, selected=%s, near=%s",
+                tolerance,
+                selected.name,
+                near_names,
+            )
+
+        near_name_set = {candidate.name for candidate in near_ties}
+        rest = [candidate for candidate in raw_sorted if candidate.name not in near_name_set]
+        return tie_sorted + rest
+
+    def _profit_tie_break_key(self, candidate: PriceCandidateResult) -> tuple[float, ...]:
+        """收益近似打平时的稳定性/历史/简单性排序键，数值越大越优先。"""
+        preferred = list(get_config(self.config, "profit_pipeline.price_selection.tie_break.preferred_candidates", []))
+        preferred_rank = 0.0
+        if candidate.name in preferred:
+            preferred_rank = float(len(preferred) - preferred.index(candidate.name))
+
+        stability = candidate.stability_score
+        stability_key = -np.inf if stability is None or not np.isfinite(float(stability)) else float(stability)
+        cv_neg = candidate.cv_mean_negative_profit_days
+        cv_neg_key = 0.0 if cv_neg is None or not np.isfinite(float(cv_neg)) else float(cv_neg)
+
+        return (
+            stability_key,
+            preferred_rank,
+            self._candidate_simplicity_score(candidate),
+            -float(candidate.negative_profit_days),
+            -cv_neg_key,
+            -float(candidate.mae),
+            -float(candidate.rmse),
+            float(candidate.mean_daily_profit),
+        )
+
+    @staticmethod
+    def _candidate_simplicity_score(candidate: PriceCandidateResult) -> float:
+        """给近似打平候选一个简单性分数。
+
+        分数只用于收益近似打平时的 tie-break，不会覆盖明显收益差距。
+        规则偏向组件少、权重均匀、无深度模型的候选；这是因为小样本竞赛中，
+        复杂候选在线下收益只小幅领先时，泛化风险通常更高。
+        """
+        if candidate.kind == "single":
+            return 100.0
+
+        n_models = max(1, len(candidate.model_names))
+        score = 70.0 - 8.0 * n_models
+
+        weights = np.asarray(candidate.weights, dtype=float)
+        if len(weights) > 0 and np.all(np.isfinite(weights)):
+            equal = np.full(len(weights), 1.0 / len(weights))
+            score -= float(np.abs(weights - equal).sum())
+
+        deep_markers = ("dlinear", "nhits", "torch", "patch", "timesnet")
+        if any(any(marker in name.lower() for marker in deep_markers) for name in candidate.model_names):
+            score -= 5.0
+
+        return float(score)
 
     def _strategy_params(self) -> dict[str, Any]:
         params = namespace_to_dict(get_config(self.config, "backtest.strategy_params", {})) or {}

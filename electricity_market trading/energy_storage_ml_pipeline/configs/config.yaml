@@ -199,6 +199,19 @@ profit_pipeline:
 
   price_selection:
     select_by: mean_daily_profit  # mean_daily_profit / rmse / mae
+    tie_break:
+      # 多个候选在验证集收益非常接近时，不直接相信最高的几个收益点。
+      # 容忍区间采用 OR 逻辑：max(abs, ratio * best_profit)。
+      # 当前设置约等于“100 元/天或 0.5% 以内视为近似打平”。
+      enabled: true
+      profit_tie_tolerance_abs: 100.0
+      profit_tie_tolerance_ratio: 0.005
+      # 历史线上表现/人工经验优先级。越靠前越优先；为空则主要按
+      # rolling stability 和模型简单性打破平局。
+      preferred_candidates:
+        - blend_top2_70_30
+        - blend_top2_equal
+        - blend_gbr_dlinear_85_15
     include_blends: true
     blend_candidates:
       - blend_top2_equal
@@ -301,19 +314,12 @@ strategy_experiments:
   # A. 多 backbone price-only 导出。用于恢复强基线并生成 B/C 的输入候选。
   multi_backbone:
     include_best: true
+    include_profit_tie_candidates: true
     top_k: 0
     names:
-      # - gbr_fast_current
-      # - extra_trees
-      # - safe_sklearn_voting
-      # - blend_top2_equal
-      # - blend_top2_70_30
-      # - blend_gbr_dlinear_99_01
-      # - blend_gbr_dlinear_97_03
-      # - blend_gbr_dlinear_95_05
-      - blend_gbr_dlinear_85_15
       - blend_top2_equal
       - blend_top2_70_30
+      - blend_gbr_dlinear_85_15
 
     export_submissions: true
 

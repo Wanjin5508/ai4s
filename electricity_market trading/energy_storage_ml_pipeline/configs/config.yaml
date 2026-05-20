@@ -92,6 +92,19 @@ competition_features:
   forbidden_keywords:
     - 实际值
 
+feature_engineering:
+  tie_direction_features:
+    # 新增联络线方向特征必须显式受配置控制。代码默认关闭，保证旧实验归档配置可复现。
+    enabled: true
+    # 备选符号口径：假设正联络线代表外部输入，作为模型对照特征，不命名为竞价空间。
+    include_minus_bidding_space: true
+    # 攻略口径与备选口径之差，等于 2 * 联络线预测值，保留有符号方向。
+    include_tie_effect: true
+    # 显式输电方向。若联络线未来出现负值，模型可区分外送与受入。
+    include_direction_flags: true
+    # 联络线相对攻略竞价空间的有符号比例，避免只看绝对加减量。
+    include_tie_bidding_ratio: true
+
 split:
   validation_ratio: 0.2
   # 测试集是 2026-01-01 至 2026-02-28。主验证集用 2025 年 1-2 月，

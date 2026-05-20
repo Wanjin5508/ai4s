@@ -100,6 +100,17 @@ class FeatureEngineer:
         负号；这个符号与攻略竞价空间冲突，若继续进入模型会制造误导。因此当前
         将它保留为 `bidding_space_pred` 的兼容别名，而不是保留旧公式。
 
+        可选联络线方向特征：
+        `feature_engineering.tie_direction_features.enabled=true` 时，会额外构造一组
+        明确命名的联络线假设与方向特征：
+        - bidding_space_tie_minus_pred: 备选符号口径，假设正联络线代表外部输入；
+        - bidding_space_tie_effect: 攻略口径与备选口径之差，等于 2 * tie，保留方向；
+        - tie_export_flag / tie_import_flag: 显式输电方向；
+        - tie_bidding_ratio: 联络线相对竞价空间的有符号比例。
+
+        这些列默认不进入模型，必须由 YAML 显式打开，避免旧实验归档配置在新代码
+        下重跑时自动改变特征空间。
+
         该公式刻画需要由市场化机组竞价覆盖的剩余空间。竞价空间越大，
         越可能需要高边际成本机组出清；竞价空间越小，新能源/固定出力挤压
         火电空间，负价或低价概率上升。
@@ -144,6 +155,18 @@ class FeatureEngineer:
         df["tie_load_ratio"] = tie / (np.abs(load) + eps)
         df["hydro_load_ratio"] = hydro / (np.abs(load) + eps)
         df["non_market_load_ratio"] = non_market / (np.abs(load) + eps)
+
+        if self._tie_direction_features_enabled():
+            if bool(get_config(self.config, "feature_engineering.tie_direction_features.include_minus_bidding_space", True)):
+                df["bidding_space_tie_minus_pred"] = load - wind_solar - hydro - tie - non_market
+            if bool(get_config(self.config, "feature_engineering.tie_direction_features.include_tie_effect", True)):
+                tie_minus = df.get("bidding_space_tie_minus_pred", load - wind_solar - hydro - tie - non_market)
+                df["bidding_space_tie_effect"] = df["bidding_space_pred"] - tie_minus
+            if bool(get_config(self.config, "feature_engineering.tie_direction_features.include_direction_flags", True)):
+                df["tie_export_flag"] = (tie > 0).astype(int)
+                df["tie_import_flag"] = (tie < 0).astype(int)
+            if bool(get_config(self.config, "feature_engineering.tie_direction_features.include_tie_bidding_ratio", True)):
+                df["tie_bidding_ratio"] = tie / (np.abs(df["bidding_space_pred"]) + eps)
 
         df["wind_pv_consistency_gap"] = wind_solar - wind - pv
         df["bidding_minus_net_load"] = df["bidding_space_pred"] - df["net_load_pred"]
@@ -382,6 +405,7 @@ class FeatureEngineer:
             "bidding_minus_net_load",
             "bidding_physical_minus_raw",
         ]
+        system_features.extend(self._get_tie_direction_feature_names())
         system_features.extend(self._get_physical_cleaning_feature_names())
 
         context_base_cols = [
@@ -477,6 +501,31 @@ class FeatureEngineer:
             raise ValueError(f"模型特征中不允许包含这些列: {bad_features}")
 
         return features
+
+    def _tie_direction_features_enabled(self) -> bool:
+        """是否启用新增联络线方向特征。
+
+        默认值必须是 False。旧实验的 `config.yaml` 没有
+        `feature_engineering.tie_direction_features` 配置，如果默认打开，旧实验即使
+        使用当时归档的配置文件，也会在新代码下得到不同的模型输入。
+        """
+        return bool(get_config(self.config, "feature_engineering.tie_direction_features.enabled", False))
+
+    def _get_tie_direction_feature_names(self) -> list[str]:
+        """返回由 YAML 显式控制的联络线方向特征列名。"""
+        if not self._tie_direction_features_enabled():
+            return []
+
+        feature_names: list[str] = []
+        if bool(get_config(self.config, "feature_engineering.tie_direction_features.include_minus_bidding_space", True)):
+            feature_names.append("bidding_space_tie_minus_pred")
+        if bool(get_config(self.config, "feature_engineering.tie_direction_features.include_tie_effect", True)):
+            feature_names.append("bidding_space_tie_effect")
+        if bool(get_config(self.config, "feature_engineering.tie_direction_features.include_direction_flags", True)):
+            feature_names.extend(["tie_export_flag", "tie_import_flag"])
+        if bool(get_config(self.config, "feature_engineering.tie_direction_features.include_tie_bidding_ratio", True)):
+            feature_names.append("tie_bidding_ratio")
+        return feature_names
 
     def _get_physical_cleaning_feature_names(self) -> list[str]:
         """返回 DataCleaner 生成的物理异常特征名。

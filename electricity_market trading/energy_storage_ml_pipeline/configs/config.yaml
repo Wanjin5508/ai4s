@@ -68,7 +68,7 @@ weather:
   # 粗略蒙西范围，用于减少大范围天气噪声；后续可根据 nc 网格和业务区域继续收紧。
   lat_bounds: [37.0, 43.5]
   lon_bounds: [97.0, 112.0]
-  spatial_stats: [mean] # [mean, median, max, min]
+  spatial_stats: [max, min] # [mean, median, max, min]
 
   # 关闭 daily summary，避免天气特征从 20+ 膨胀到 100+，
   # 也减少模型学习“某天整体天气形状”的小样本过拟合。
@@ -107,8 +107,8 @@ feature_engineering:
 
 split:
   validation_ratio: 0.2
-  # 测试集是 2026-01-01 至 2026-02-28。主验证集用 2025 年 1-2 月，
-  # 比默认年底 holdout 更贴近线上分布；最终提交仍会用 2025 全量数据重训。
+  # 主验证集使用 2025 年 12 月。该切分更接近常规 walk-forward 验证，
+  # 用于评估模型跨期稳定性；最终提交仍会用 2025 全量数据重训。
   validation_strategy: target_months  # tail_ratio / target_months
   target_months: [12]
   target_month_train_policy: exclude_target_months  # exclude_target_months / exclude_validation_days
@@ -150,8 +150,8 @@ profit_pipeline:
   # - v2_price_only: v2，按验证集套利收益选择价格模型/融合模型，只导出 price-only
   # - v3_window_rerank: v3，在 v2 backbone 上增加 pure window rerank
   # - v3_1_hybrid_rerank: v3.1，增加 residual hybrid rerank，并自动选择主提交
-  algorithm: v3_window_rerank
-  final_mode: window_rerank  # auto / price_only / window_rerank / hybrid_residual
+  algorithm: v2_price_only
+  final_mode: auto  # auto / price_only / window_rerank / hybrid_residual
 
   # A. rolling / walk-forward validation。默认关闭以节省训练时间；正式提交前建议打开做稳定性重排。
   validation:
@@ -247,7 +247,7 @@ risk_control:
 # 策略层 A/B/C 实验。默认关闭，不影响 v2_price_only 主流程复现。
 # ============================================================
 strategy_experiments:
-  enabled: false
+  enabled: true
 
   # A. 多 backbone price-only 导出。用于恢复强基线并生成 B/C 的输入候选。
   multi_backbone:

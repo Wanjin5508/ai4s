@@ -95,10 +95,16 @@ class FeatureEngineer:
         预期负荷 - 风光总加预测值 - 水电预测值 + 联络线预测值 - 非市场化机组预测值。
         注意联络线在攻略口径中使用正号。
 
-        `legacy_supply_demand_gap` 是早期留下的特征名，但数值也必须使用攻略口径。
-        旧口径曾使用 load - (wind + pv + hydro + non_market + tie)，其中联络线为
-        负号；这个符号与攻略竞价空间冲突，若继续进入模型会制造误导。因此当前
-        将它保留为 `bidding_space_pred` 的兼容别名，而不是保留旧公式。
+        `legacy_supply_demand_gap` 是早期留下的特征名，当前通过 YAML 显式控制：
+        - `feature_engineering.bidding_space_features.legacy_supply_demand_gap_mode=guide_alias`
+          时，它等于 `bidding_space_pred`，即攻略口径；
+        - `legacy_supply_demand_gap_mode=old` 时，它恢复旧口径：
+          load - wind_solar - hydro - tie - non_market。
+
+        这个开关保留的原因是线上实验显示旧口径可能更贴合 `联络线预测值` 在 CSV
+        中的实际方向含义。`bidding_space_pred` 始终保持攻略公式不变，避免业务
+        口径和实验口径混在同一个特征名里；只有 legacy 命名的特征允许用于复现实验
+        和验证联络线符号假设。
 
         可选联络线方向特征：
         `feature_engineering.tie_direction_features.enabled=true` 时，会额外构造一组
@@ -136,10 +142,26 @@ class FeatureEngineer:
             - df.get("非市场化机组预测值_nonneg", non_market.clip(lower=0))
         )
 
-        # 兼容旧特征名：这些列名保留给下游历史逻辑，但数值统一指向攻略口径。
-        # 不再保留联络线负号的旧公式，避免树模型把错误符号当成可学习信号。
-        df["legacy_supply_demand_gap"] = df["bidding_space_pred"]
-        df["supply_demand_gap"] = df["bidding_space_pred"]
+        legacy_mode = str(
+            get_config(
+                self.config,
+                "feature_engineering.bidding_space_features.legacy_supply_demand_gap_mode",
+                "guide_alias",
+            )
+        )
+        if legacy_mode == "guide_alias":
+            legacy_gap = df["bidding_space_pred"]
+        elif legacy_mode == "old":
+            legacy_gap = load - wind_solar - hydro - tie - non_market
+        else:
+            raise ValueError(
+                "feature_engineering.bidding_space_features.legacy_supply_demand_gap_mode "
+                f"仅支持 guide_alias / old，当前为: {legacy_mode}"
+            )
+
+        # 兼容旧特征名：列名保留给下游历史逻辑，数值由 YAML 控制。
+        df["legacy_supply_demand_gap"] = legacy_gap
+        df["supply_demand_gap"] = legacy_gap
 
         # 可解释的供给侧聚合：不直接用于公式，但用于树模型学习分量贡献。
         df["free_supply_pred"] = wind_solar + hydro + non_market

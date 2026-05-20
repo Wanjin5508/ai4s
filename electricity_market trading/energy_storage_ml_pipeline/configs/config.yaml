@@ -244,6 +244,36 @@ risk_control:
   enabled: true
 
 # ============================================================
+# 策略层 A/B/C 实验。默认关闭，不影响 v2_price_only 主流程复现。
+# ============================================================
+strategy_experiments:
+  enabled: false
+
+  # A. 多 backbone price-only 导出。用于恢复强基线并生成 B/C 的输入候选。
+  multi_backbone:
+    include_best: true
+    top_k: 4
+    names:
+      - gbr_fast_current
+      - extra_trees
+      - safe_sklearn_voting
+      - blend_top2_70_30
+      - blend_top2_equal
+    export_submissions: true
+
+  # B. 只交易高置信日期。不会改主 output.csv，只额外导出 output_topXXX_*.csv。
+  top_percent:
+    enabled: false
+    metric: confidence_score  # confidence_score / predicted_day_profit / top2_margin / margin_ratio
+    keep_percents: [60, 70, 80, 90, 100]
+
+  # C. day-level ensemble：每天在多个 backbone 策略中选置信度最高的一份。
+  day_ensemble:
+    enabled: false
+    metric: confidence_score
+    keep_percents: [80, 90, 100]
+
+# ============================================================
 # 价格预测模型候选。新增模型时：
 # 1. 新增一个继承 BasePriceModel 的模型类；
 # 2. 在 ModelRegistry 中注册 class_key；

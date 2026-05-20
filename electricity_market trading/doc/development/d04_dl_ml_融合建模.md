@@ -1,7 +1,10 @@
+feature/deep-time-series-fusion
+
 # 融合建模方案评估
 > 按理说竞赛官方不会提供没有意义的气象数据，另外从物理角度去分析，气象数据对我们的预测精度是有重大意义的。因此我在思考，我们的很多重量级特征工程在目前的项目中失败，是不是因为我们的预测模型不够强？我在考虑使用机器学习和深度学习混合的模式进行价格预测。我觉得价格预测的精度越高，就越能支撑我们采用复杂的策略进行套利。换句话说，电价预测的精度决定了收益的上限。当然我们肯定不是追求极限精度，而是要稳定可控。关于预测模型的选择，我不准备采用单一的时序大模型，一方面是因为数据不够，另一方面行业主流也不是时序大模型。而是采用轻量化的时序模型+传统机器学习的融合方案。主体我想用 Informer 的时序模型，搭配 xgboost 算法。我想这样增加预测算法的复杂度后就能充分利用手头的数据。你觉得如何？我认为比赛拿高分的关键在于，避免机会性损失
 
 # codex
+》》》这里说的不对，看下面 Claude 说的
 
 我认同你的大方向，但要修正一个关键表述：
 
@@ -89,6 +92,8 @@ Informer 我会更谨慎。原因是：
 
 我的判断：**XGBoost 很值得做，Informer 可以做但应作为辅助候选。短期最有希望超过 5059 的路线是 XGBoost + 012 特征口径 + OOF 融合，而不是直接重构成深度时序主模型。**
 
+---
+
 # Claude
 你的方向判断有对的部分，但在具体方案选择上有几个值得商榷的地方。让我直接说。
 
@@ -118,7 +123,7 @@ Informer 是 2021 年提出的，专门针对**长序列预测**（预测 500-10
 
 **DLinear**（2023，Linear）：用一个线性层直接做预测，看起来简单，但在多个基准上击败了 Transformer 系列。它的成功说明电价序列的趋势分量和季节分量可能比非线性交互更重要。
 
-选型原则应该是：**在 300 天训练数据的约束下，参数量越少越好，归纳偏置越符合电价的物理结构越好**。Informer 在这两点上都不占优。
+选型原则应该是：**在 300 天训练数据的约束下，参数量越少越好，归纳偏置越符合电价的物理结构越好**。Informer 在这两点上都不占优。--> [[19_时序预测论文阅读]]
 
 ### XGBoost 的位置问题
 
@@ -181,6 +186,8 @@ XGBoost 和现有的 GBR/HGB/ExtraTrees 在本质上是同类模型（梯度提�
 **第三步（验证后）**：如果步骤二的时序模型在验证集收益上超过树模型 baseline，再用方式 B（决策层融合）把两者结合，用一致性投票减少错误交易日。
 
 **暂时不做**：Informer、XGBoost（与现有模型高度重复）、复杂的特征对齐工程。
+
+---
 
 # codex
 你的判断是对的：**Informer 不是当前最合适的第一选择。**
@@ -362,3 +369,212 @@ charge/discharge start error
 可以使用递推预测值，但这会累积误差，建议第一版不要走递推路线。
 
 最终结论：**你的“互补融合”方向正确，但模型选择应从 Informer 切换到 DLinear/N-HiTS 优先。XGBoost 可以加，但它更像增强 tabular baseline，不是主要互补来源。当前最有希望的路线是 012 基线 + 轻量时序 residual 模型 + OOF 收益导向融合，用它来降低机会性损失。**
+
+
+# codex 两种融合的实现方案
+这两个层面的融合都合理，但解决的问题不同。
+
+**方案一：预测层融合**
+流程是：
+
+```text
+树模型预测价格
+时序模型预测价格
+加权融合价格曲线
+基于融合后的价格曲线枚举充放电窗口
+导出策略
+```
+
+优点：
+
+- 实现最简单，能复用当前 `price_selection`、threshold search、profit validation。
+- 输出仍然是一条价格曲线，和现有 pipeline 最兼容。
+- 可以用 OOF 验证集直接搜索融合权重。
+- 适合先验证“时序模型有没有价格预测增益”。
+
+缺点：
+
+- 如果两个模型对价格水平预测都不准，融合后仍可能平滑掉极端价差。
+- 对套利来说，价格曲线平均不一定等于窗口决策平均。
+- 一个模型强烈看好的高价差窗口，可能被另一个模型的平滑预测稀释掉。
+
+适用场景：
+
+```text
+两个模型的价格误差互补，并且融合后窗口选择更稳
+```
+
+**方案二：决策层融合**
+流程是：
+
+```text
+树模型预测价格 -> 枚举最佳充放电窗口
+时序模型预测价格 -> 枚举最佳充放电窗口
+比较/投票/打分 -> 选择最终窗口
+导出策略
+```
+
+优点：
+
+- 更贴近比赛目标：最终比的是充放电窗口，不是价格 RMSE。
+- 不会把两个模型的价格曲线简单平均，从而避免抹平极端价差信号。
+- 可以处理这种情况：
+  ```text
+  树模型价格整体更准，但时序模型更擅长日内 shape
+  ```
+- 更适合降低“机会性损失”，因为它直接围绕窗口候选做选择。
+
+缺点：
+
+- 实现复杂一些。
+- 需要定义窗口候选的置信度、投票规则、冲突处理。
+- 如果验证集不够稳，决策规则容易过拟合。
+- 没有真实价格时，测试阶段只能依赖模型内部置信度，不能事后知道谁对。
+
+适用场景：
+
+```text
+模型价格预测差异较大，但各自能在不同日期选中好窗口
+```
+
+**我建议怎么实施**
+不要二选一。应该通过配置文件保留两种模式，但实验顺序先做预测层融合，再做决策层融合。
+
+原因是预测层融合是更低风险 baseline。只有当我们确认时序模型本身有互补信息后，决策层融合才值得做。
+
+配置可以这样设计：
+
+```yaml
+fusion:
+  enabled: true
+  mode: price_blend  # price_blend / decision_vote
+
+  price_blend:
+    candidates:
+      - name: tree_x_dlinear_70_30
+        model_names: [gbr_fast_current, dlinear_price]
+        weights: [0.7, 0.3]
+      - name: tree_x_dlinear_profit_search
+        model_names: [gbr_fast_current, dlinear_price]
+        weight_grid: [0.0, 0.1, 0.2, 0.3, 0.4]
+
+  decision_vote:
+    method: confidence_select  # unanimous / majority / confidence_select / profit_weighted
+    model_names:
+      - gbr_fast_current
+      - dlinear_price
+    min_agreement_iou: 0.5
+    fallback_model: gbr_fast_current
+    confidence_metric: predicted_day_profit
+```
+
+**预测层实现**
+新增一个 fusion candidate，不改变模型接口：
+
+```python
+final_pred = sum(weight_i * pred_i)
+```
+
+然后走现有逻辑：
+
+```text
+threshold search
+profit selection
+full refit
+price-only strategy
+```
+
+这个可以复用当前 blend 机制，只是把时序模型也纳入 `model_names`。
+
+**决策层实现**
+每个模型先生成日级候选：
+
+```text
+date
+model_name
+charge_start
+discharge_start
+predicted_day_profit
+top2_margin
+margin_ratio
+confidence_score
+power
+```
+
+然后每天融合决策。
+
+建议第一版不要做复杂投票，做 `confidence_select`：
+
+```text
+如果多个模型窗口高度一致：
+    选择平均/主模型窗口
+否则：
+    选择 confidence_score 最高的模型窗口
+如果最高置信度低于 threshold：
+    fallback 到主模型或不交易
+```
+
+窗口一致性可以定义为：
+
+```text
+charge_iou + discharge_iou 的平均值
+```
+
+简单版本也可以用 start 差距：
+
+```text
+abs(charge_start_a - charge_start_b) <= 2
+abs(discharge_start_a - discharge_start_b) <= 2
+```
+
+第一版决策规则建议：
+
+```text
+树模型和时序模型窗口接近 -> 交易，选 predicted_day_profit 更高的窗口
+窗口冲突 -> 选择主树模型
+时序模型只在高置信且窗口接近时参与
+```
+
+这样不会让未验证的时序模型过度接管策略。
+
+**应该选择其中之一，还是配置切换？**
+应该配置切换。
+
+原因：
+
+- 这两个方案会产生不同 submission，必须线上/线下对比。
+- 预测层融合更稳，适合作为默认。
+- 决策层融合更贴近收益，但过拟合风险更大，应该作为实验模式。
+- 配置切换能保证可复现，不会污染 012 基线。
+
+我建议默认：
+
+```yaml
+fusion:
+  enabled: true
+  mode: price_blend
+```
+
+实验时额外导出：
+
+```yaml
+fusion:
+  export_decision_vote_variants: true
+```
+
+最终输出可以保守地保持 price_blend，decision_vote 作为候选文件提交验证。
+
+**结论**
+预测层融合是第一优先级，决策层融合是第二阶段收益策略。不要在代码里二选一，应该通过配置文件支持：
+
+```text
+price_blend
+decision_vote
+both_exports
+```
+
+短期建议：
+
+1. 先实现 `price_blend`，让 DLinear/N-HiTS 进入现有 price candidate。
+2. 再实现 `decision_vote`，只导出候选，不替代主输出。
+3. 线上比较后决定是否把 decision fusion 提升为主策略。

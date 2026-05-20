@@ -199,12 +199,77 @@ profit_pipeline:
 
   price_selection:
     select_by: mean_daily_profit  # mean_daily_profit / rmse / mae
+    tie_break:
+      # 多个候选在验证集收益非常接近时，不直接相信最高的几个收益点。
+      # 容忍区间采用 OR 逻辑：max(abs, ratio * best_profit)。
+      # 当前设置约等于“100 元/天或 0.5% 以内视为近似打平”。
+      enabled: true
+      profit_tie_tolerance_abs: 100.0
+      profit_tie_tolerance_ratio: 0.005
+      # 历史线上表现/人工经验优先级。越靠前越优先；为空则主要按
+      # rolling stability 和模型简单性打破平局。
+      preferred_candidates:
+        - blend_top2_70_30
+        - blend_top2_equal
+        - blend_gbr_nhits_95_05
+        - blend_gbr_nhits_90_10
     include_blends: true
     blend_candidates:
       - blend_top2_equal
       - blend_top2_70_30
       - blend_top3_equal
       - blend_top3_profit_weighted
+    # 显式预测层融合候选。默认关闭；当启用 dlinear/nhits 后，可用这里固定
+    # 树模型 + 轻量时序模型的权重，避免只依赖 top2/top3 自动融合。
+    custom_blends:
+      - name: blend_gbr_dlinear_80_20
+        enabled: false
+        model_names: [gbr_fast_current, dlinear_price]
+        weights: [0.8, 0.2]
+
+      # DLinear 小权重融合实验
+      - name: blend_gbr_dlinear_95_05
+        enabled: false
+        model_names: [gbr_fast_current, dlinear_price]
+        weights: [0.95, 0.05]
+      - name: blend_gbr_dlinear_99_01
+        enabled: false
+        model_names: [gbr_fast_current, dlinear_price]
+        weights: [0.99, 0.01]
+      - name: blend_gbr_dlinear_97_03
+        enabled: false
+        model_names: [gbr_fast_current, dlinear_price]
+        weights: [0.97, 0.03]
+
+      #   model_names: [gbr_fast_current, dlinear_price]
+      #   weights: [0.95, 0.05]
+      # - name: blend_gbr_dlinear_90_10
+      #   enabled: true
+      #   model_names: [gbr_fast_current, dlinear_price]
+      #   weights: [0.90, 0.10]
+      - name: blend_gbr_dlinear_85_15
+        enabled: false
+        model_names: [gbr_fast_current, dlinear_price]
+        weights: [0.85, 0.15]
+
+      # B 实验：N-HiTS 无天气预测层融合。DLinear 已在线上验证为负增益，
+      # 这里仅测试 N-HiTS 单模型及 5%/10% 小权重融合。
+      - name: blend_gbr_nhits_95_05
+        enabled: true
+        model_names: [gbr_fast_current, nhits_price]
+        weights: [0.95, 0.05]
+      - name: blend_gbr_nhits_90_10
+        enabled: true
+        model_names: [gbr_fast_current, nhits_price]
+        weights: [0.90, 0.10]
+      - name: blend_gbr_nhits_80_20
+        enabled: false
+        model_names: [gbr_fast_current, nhits_price]
+        weights: [0.8, 0.2]
+      - name: blend_gbr_dlinear_nhits_70_15_15
+        enabled: false
+        model_names: [gbr_fast_current, dlinear_price, nhits_price]
+        weights: [0.7, 0.15, 0.15]
     threshold_max_profit_ratio: 0.95
     threshold_num_linear: 45
     threshold_percentiles: [10, 20, 30, 40, 50, 60, 70, 80, 85, 90, 95]
@@ -260,18 +325,20 @@ strategy_experiments:
   # A. 多 backbone price-only 导出。用于恢复强基线并生成 B/C 的输入候选。
   multi_backbone:
     include_best: true
+    include_profit_tie_candidates: true
     top_k: 0
     names:
-      - gbr_fast_current
-      - extra_trees
-      - safe_sklearn_voting
-      - blend_top2_70_30
       - blend_top2_equal
+      - blend_top2_70_30
+      - nhits_price
+      - blend_gbr_nhits_95_05
+      - blend_gbr_nhits_90_10
+
     export_submissions: true
 
   # B. 只交易高置信日期。不会改主 output.csv，只额外导出 output_topXXX_*.csv。
   top_percent:
-    enabled: true
+    enabled: false
     metric: predicted_day_profit  # confidence_score / predicted_day_profit / top2_margin / margin_ratio
     keep_percents: [ 80, 90, 100]
 
@@ -311,7 +378,7 @@ models:
 
   - name: hgb
     class_key: hist_gradient_boosting
-    enabled: true
+    enabled: false
     params:
       loss: squared_error
       learning_rate: 0.035
@@ -337,7 +404,7 @@ models:
 
   - name: random_forest
     class_key: random_forest
-    enabled: true
+    enabled: false
     params:
       n_estimators: 200
       max_depth: 16
@@ -348,7 +415,7 @@ models:
 
   - name: safe_sklearn_voting
     class_key: safe_sklearn_voting
-    enabled: true
+    enabled: false
     params:
       use_ensemble: true
       hgb:
@@ -414,6 +481,53 @@ models:
       random_seed: 42
       verbose: false
       allow_writing_files: false
+
+  # 轻量深度时序模型。默认关闭；启用时需要安装 torch。
+  # 它们不改变 pipeline 接口，内部按一天 96 点重组成日级序列，并默认学习
+  # A - price_profile_blend 的 residual，最后加回 profile。
+  - name: dlinear_price
+    class_key: dlinear
+    enabled: false
+    params:
+      points_per_day: 96
+      target_mode: residual_profile_blend  # absolute / residual_profile_blend
+      residual_base_col: price_profile_blend
+      device: auto  # auto / cpu / cuda / mps
+      epochs: 60
+      batch_size: 32
+      lr: 0.001
+      weight_decay: 0.0001
+      loss: huber
+      huber_delta: 1.0
+      validation_fraction: 0.12
+      early_stopping_patience: 8
+      moving_avg_kernel: 25
+      dropout: 0.05
+      grad_clip: 1.0
+      random_state: 42
+
+  - name: nhits_price
+    class_key: nhits
+    enabled: true
+    params:
+      points_per_day: 96
+      target_mode: residual_profile_blend  # absolute / residual_profile_blend
+      residual_base_col: price_profile_blend
+      device: auto  # auto / cpu / cuda / mps
+      epochs: 100
+      batch_size: 32
+      lr: 0.001
+      weight_decay: 0.0001
+      loss: huber
+      huber_delta: 1.0
+      validation_fraction: 0.12
+      early_stopping_patience: 15
+      hidden_size: 256
+      num_blocks: 3
+      num_layers: 2
+      dropout: 0.10
+      grad_clip: 1.0
+      random_state: 42
 
 # ============================================================
 # 窗口收益 rerank 模型。它们使用的是候选窗口特征，不是逐点价格特征。

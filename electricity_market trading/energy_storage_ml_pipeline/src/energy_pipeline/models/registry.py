@@ -56,6 +56,10 @@ def register_builtin_models() -> None:
         RandomForestPriceModel,
         SafeSklearnVotingPriceModel,
     )
+    from .torch_sequence_models import (
+        DLinearDailyPriceModel,
+        NHiTSDailyPriceModel,
+    )
 
     builtin = {
         "baseline_mean": BaselineMeanModel,
@@ -67,6 +71,8 @@ def register_builtin_models() -> None:
         "safe_sklearn_voting": SafeSklearnVotingPriceModel,
         "lightgbm": LightGBMPriceModel,
         "catboost": CatBoostPriceModel,
+        "dlinear": DLinearDailyPriceModel,
+        "nhits": NHiTSDailyPriceModel,
     }
 
     for key, model_cls in builtin.items():

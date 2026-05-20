@@ -18,6 +18,49 @@
 python run_pipeline.py
 ```
 
+## 环境重建
+
+建议本地电脑和云服务器都从同一份 `requirements.txt` 重建环境，保证传统机器学习模型和 PyTorch 时序模型的依赖一致。
+
+```bash
+conda create -n energy_storage python=3.11 -y
+conda activate energy_storage
+pip install -r requirements.txt
+```
+
+当前深度学习价格模型只依赖 PyTorch 本体，`requirements.txt` 固定为：
+
+```text
+torch==2.8.0
+```
+
+如果云服务器需要使用指定 CUDA wheel，先安装与 CUDA 匹配的 PyTorch wheel，再安装项目依赖：
+
+```bash
+# macOS / CPU 环境
+pip install torch==2.8.0
+pip install -r requirements.txt
+
+# CUDA 12.8 服务器示例
+pip install torch==2.8.0 --index-url https://download.pytorch.org/whl/cu128
+pip install -r requirements.txt
+
+# CUDA 12.9 服务器示例
+pip install torch==2.8.0 --index-url https://download.pytorch.org/whl/cu129
+pip install -r requirements.txt
+
+# CUDA 12.6 服务器示例
+pip install torch==2.8.0 --index-url https://download.pytorch.org/whl/cu126
+pip install -r requirements.txt
+```
+
+说明：
+
+- macOS Apple Silicon 本地使用 `torch==2.8.0` 即可，MPS 是否可用由 `torch.backends.mps.is_available()` 判断；
+- CPU 环境同样使用 `torch==2.8.0`；
+- CUDA 服务器如果需要指定 CUDA wheel，优先按 PyTorch 官方安装页选择与驱动匹配的 index-url，再安装 `torch==2.8.0`；
+- 当前项目不需要 `torchvision` 和 `torchaudio`，除非后续新增视觉或音频相关模块；如果确实需要完整 PyTorch 套件，2.8.0 对应版本是 `torchvision==0.23.0`、`torchaudio==2.8.0`。
+
 运行模式由 `configs/config.yaml` 控制：
 
 ```yaml

@@ -3,6 +3,9 @@ pandas
 scikit-learn
 pyyaml
 joblib
+# Optional deep learning price models:
+# Required when enabling dlinear_price / nhits_price in configs/config.yaml.
+torch==2.8.0
 # Optional high-score models:
 lightgbm
 catboost

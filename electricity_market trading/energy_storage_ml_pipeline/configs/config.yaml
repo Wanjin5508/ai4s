@@ -24,6 +24,61 @@ data:
   target_col: A
   drop_duplicate_timestamps: true
   fill_method: ffill
+  complete_day_filter:
+    enabled: true
+    points_per_day: 96
+    train_policy: drop
+    test_policy: error
+  physical_cleaning:
+    enabled: true
+    # 不修改原始预测列，只新增 *_nonneg / *_flag / *_magnitude 等可解释特征。
+    preserve_raw_columns: true
+    solar_daylight_hours: [6, 20]
+    wind_solar_consistency_ratio_threshold: 0.20
+    nonnegative_boundary_cols:
+      - 系统负荷预测值
+      - 风光总加预测值
+      - 风电预测值
+      - 光伏预测值
+      - 水电预测值
+      - 非市场化机组预测值
+
+weather:
+  # 气象特征实验开关。false 时完全保持原管线；true 时需要安装 xarray/netCDF4。
+  enabled: false
+  nc_dir: data/external/all_nc
+  # 20250101.nc 表示 2025-01-01 发布、预测 2025-01-02。
+  forecast_date_offset_days: 1
+  # nc 中 time 为 UTC；合并到北京时间边界条件时需要 +8 小时。
+  timezone_offset_hours: 8
+  # 官方 nc: data(time, lead_time, channel, lat, lon)，channel 坐标顺序为
+  # ['ghi', 'sp', 't2m', 'tcc', 'tp', 'u100', 'v100']。
+  # 当前读取逻辑会优先使用 nc 自带的 channel 坐标；channel_names 只作为坐标缺失
+  # 或 channel 坐标不可解释时的 fallback，因此也应保持与官方顺序一致。
+  data_var: data
+  channel_names: [ghi, sp, t2m, tcc, tp, u100, v100]
+
+  # 只保留最有物理解释的变量：
+  # ghi: 光照，影响光伏；
+  # t2m: 温度，影响负荷；
+  # u100/v100: 百米风，影响风电。
+  # variables: [ghi, sp, t2m, tcc, tp, u100, v100]
+  variables: [ghi, t2m, u100, v100]
+
+  # 粗略蒙西范围，用于减少大范围天气噪声；后续可根据 nc 网格和业务区域继续收紧。
+  lat_bounds: [37.0, 43.5]
+  lon_bounds: [97.0, 112.0]
+  spatial_stats: [mean] # [mean, median, max, min]
+
+  # 关闭 daily summary，避免天气特征从 20+ 膨胀到 100+，
+  # 也减少模型学习“某天整体天气形状”的小样本过拟合。
+  include_daily_summary: false
+  saturation:
+    enabled: true
+    wind_speed_cap: 25.0
+    ghi_cap: 1000.0
+    temperature_cold_c: -20.0
+    temperature_hot_c: 35.0
 
 competition_features:
   raw_feature_cols:
@@ -37,8 +92,28 @@ competition_features:
   forbidden_keywords:
     - 实际值
 
+feature_engineering:
+  tie_direction_features:
+    # 新增联络线方向特征必须显式受配置控制。代码默认关闭，保证旧实验归档配置可复现。
+    enabled: true
+    # 备选符号口径：假设正联络线代表外部输入，作为模型对照特征，不命名为竞价空间。
+    include_minus_bidding_space: true
+    # 攻略口径与备选口径之差，等于 2 * 联络线预测值，保留有符号方向。
+    include_tie_effect: true
+    # 显式输电方向。若联络线未来出现负值，模型可区分外送与受入。
+    include_direction_flags: true
+    # 联络线相对攻略竞价空间的有符号比例，避免只看绝对加减量。
+    include_tie_bidding_ratio: true
+
 split:
   validation_ratio: 0.2
+  # 测试集是 2026-01-01 至 2026-02-28。主验证集用 2025 年 1-2 月，
+  # 比默认年底 holdout 更贴近线上分布；最终提交仍会用 2025 全量数据重训。
+  validation_strategy: target_months  # tail_ratio / target_months
+  target_months: [12]
+  target_month_train_policy: exclude_target_months  # exclude_target_months / exclude_validation_days
+  validation_complete_days_only: true
+  min_train_days: 180
 
 training:
   save_models: true
@@ -75,14 +150,16 @@ profit_pipeline:
   # - v2_price_only: v2，按验证集套利收益选择价格模型/融合模型，只导出 price-only
   # - v3_window_rerank: v3，在 v2 backbone 上增加 pure window rerank
   # - v3_1_hybrid_rerank: v3.1，增加 residual hybrid rerank，并自动选择主提交
-  algorithm: v3_1_hybrid_rerank
-  final_mode: auto  # auto / price_only / window_rerank / hybrid_residual
+  algorithm: v3_window_rerank
+  final_mode: window_rerank  # auto / price_only / window_rerank / hybrid_residual
 
   # A. rolling / walk-forward validation。默认关闭以节省训练时间；正式提交前建议打开做稳定性重排。
   validation:
     rolling:
       enabled: true
-      use_for_selection: true
+      # 当前测试集是 1-2 月，主选择指标应以 target_months holdout 为准；
+      # rolling 保留为稳定性报告，避免年底窗口覆盖季节匹配验证集。
+      use_for_selection: false
       n_folds: 3
       validation_days: 14
       min_train_days: 180
@@ -91,11 +168,26 @@ profit_pipeline:
       negative_day_penalty: 200.0
 
   # B. 保守 final mode 选择。避免 rerank/hybrid 只在单折验证集上小幅领先就替代 price-only。
+  # window/hybrid 的有效样本量接近日数而不是候选行数，因此需要显著领先才允许替代 price-only。
   final_selection:
     conservative_enabled: true
-    min_improvement_abs: 0.0
-    min_improvement_ratio: 0.015
+    min_improvement_abs: 150.0
+    min_improvement_ratio: 0.03
+    min_improvement_abs_by_mode:
+      window_rerank: 150.0
+      hybrid_residual: 250.0
+    min_improvement_ratio_by_mode:
+      window_rerank: 0.03
+      hybrid_residual: 0.05
     max_negative_day_increase: 0
+    max_negative_day_increase_by_mode:
+      window_rerank: 0
+      hybrid_residual: 0
+    # 防止复杂策略仅靠扩大交易天数获得验证集小幅领先。若后续多折证明稳健，可手动放宽。
+    max_trade_day_increase: 0
+    max_trade_day_increase_by_mode:
+      window_rerank: 0
+      hybrid_residual: 0
 
   price_selection:
     select_by: mean_daily_profit  # mean_daily_profit / rmse / mae
@@ -110,6 +202,12 @@ profit_pipeline:
     threshold_percentiles: [10, 20, 30, 40, 50, 60, 70, 80, 85, 90, 95]
 
 window_rerank:
+  # 用 OOF 价格生成训练候选，避免 window rerank 在 in-sample 价格候选上过拟合。
+  # 若要复现实验旧逻辑，可设为 false。
+  use_oof_train_candidates: true
+  oof:
+    n_folds: 5
+
   # C. 多路候选召回。topk_candidates 保留旧版含义；candidate_recall 会从多个角度扩充候选池。
   topk_candidates: 60
   candidate_recall:
@@ -120,7 +218,8 @@ window_rerank:
   enable_hybrid_residual: true
 
   # E. residual hybrid 细化：更细 alpha 搜索 + 残差分位数裁剪。
-  residual_alpha_grid: [0.0, 0.01, 0.02, 0.03, 0.05, 0.08, 0.10, 0.12, 0.15, 0.20, 0.30, 0.50, 0.80, 1.00]
+  # 先限制 residual 对 price-only 排序的干预强度；若跨验证集和线上均稳定，再扩大上限。
+  residual_alpha_grid: [0.0, 0.01, 0.02, 0.03, 0.05, 0.08, 0.10, 0.12, 0.15, 0.20]
   residual_clip:
     enabled: true
     quantiles: [0.01, 0.99]
@@ -137,6 +236,12 @@ trade_gate:
     max_features: 0.85
     random_state: 42
     n_jobs: -1
+
+# 日级风险控制：判断“今天是否值得交易”，区别于候选级 trade_gate。
+# 验证集会同时搜索 window profit threshold 和 day_risk_threshold；
+# 若低置信度交易日容易亏损，该 gate 会减少交易天数以控制回撤。
+risk_control:
+  enabled: true
 
 # ============================================================
 # 价格预测模型候选。新增模型时：

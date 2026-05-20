@@ -20,6 +20,8 @@ from __future__ import annotations
 import numpy as np
 import pandas as pd
 
+from ..utils.config_utils import get_config
+
 
 class FeatureEngineer:
     def __init__(self, config):
@@ -32,6 +34,7 @@ class FeatureEngineer:
         output = df.copy()
         output = self.add_time_features(output)
         output = self.add_power_system_features(output)
+        output = self.add_weather_saturation_features(output)
         output = self.add_intraday_context_features(output)
         output = self.add_intraday_rank_features(output)
         output = self.add_interaction_features(output)
@@ -74,6 +77,44 @@ class FeatureEngineer:
     # 电力系统供需结构特征
     # =========================
     def add_power_system_features(self, df: pd.DataFrame) -> pd.DataFrame:
+        """构造电力市场供需与竞价空间特征。
+
+        变量名与原始特征列对应关系：
+        - load: 系统负荷预测值，表示预期用电需求；
+        - wind_solar: 风光总加预测值，表示风电与光伏总预测出力；
+        - tie: 联络线预测值，按攻略公式作为外送/联络线需求侧增量，使用正号；
+        - wind: 风电预测值，表示风电预测出力；
+        - pv: 光伏预测值，表示光伏预测出力；
+        - hydro: 水电预测值，表示水电预测出力；
+        - non_market: 非市场化机组预测值，表示优先出清或固定出力。
+
+        核心业务公式：
+        bidding_space_pred = load - wind_solar - hydro + tie - non_market
+
+        `bidding_space_pred` 与赛题攻略的“竞价空间”公式严格一致：
+        预期负荷 - 风光总加预测值 - 水电预测值 + 联络线预测值 - 非市场化机组预测值。
+        注意联络线在攻略口径中使用正号。
+
+        `legacy_supply_demand_gap` 是早期留下的特征名，但数值也必须使用攻略口径。
+        旧口径曾使用 load - (wind + pv + hydro + non_market + tie)，其中联络线为
+        负号；这个符号与攻略竞价空间冲突，若继续进入模型会制造误导。因此当前
+        将它保留为 `bidding_space_pred` 的兼容别名，而不是保留旧公式。
+
+        可选联络线方向特征：
+        `feature_engineering.tie_direction_features.enabled=true` 时，会额外构造一组
+        明确命名的联络线假设与方向特征：
+        - bidding_space_tie_minus_pred: 备选符号口径，假设正联络线代表外部输入；
+        - bidding_space_tie_effect: 攻略口径与备选口径之差，等于 2 * tie，保留方向；
+        - tie_export_flag / tie_import_flag: 显式输电方向；
+        - tie_bidding_ratio: 联络线相对竞价空间的有符号比例。
+
+        这些列默认不进入模型，必须由 YAML 显式打开，避免旧实验归档配置在新代码
+        下重跑时自动改变特征空间。
+
+        该公式刻画需要由市场化机组竞价覆盖的剩余空间。竞价空间越大，
+        越可能需要高边际成本机组出清；竞价空间越小，新能源/固定出力挤压
+        火电空间，负价或低价概率上升。
+        """
         df = df.copy()
         eps = 1e-6
 
@@ -86,10 +127,28 @@ class FeatureEngineer:
         non_market = df["非市场化机组预测值"]
 
         df["net_load_pred"] = load - wind_solar
-        df["supply_pred"] = wind + pv + hydro + non_market + tie
-        df["supply_demand_gap"] = load - df["supply_pred"]
+        df["bidding_space_pred"] = load - wind_solar - hydro + tie - non_market
+        df["bidding_space_physical_pred"] = (
+            df.get("系统负荷预测值_nonneg", load.clip(lower=0))
+            - df.get("风光总加_reconciled_pred", wind_solar.clip(lower=0))
+            - df.get("水电预测值_nonneg", hydro.clip(lower=0))
+            + tie
+            - df.get("非市场化机组预测值_nonneg", non_market.clip(lower=0))
+        )
+
+        # 兼容旧特征名：这些列名保留给下游历史逻辑，但数值统一指向攻略口径。
+        # 不再保留联络线负号的旧公式，避免树模型把错误符号当成可学习信号。
+        df["legacy_supply_demand_gap"] = df["bidding_space_pred"]
+        df["supply_demand_gap"] = df["bidding_space_pred"]
+
+        # 可解释的供给侧聚合：不直接用于公式，但用于树模型学习分量贡献。
+        df["free_supply_pred"] = wind_solar + hydro + non_market
+        df["supply_pred"] = df["free_supply_pred"] - tie
 
         df["renewable_ratio"] = wind_solar / (np.abs(load) + eps)
+        df["bidding_space_load_ratio"] = df["bidding_space_pred"] / (np.abs(load) + eps)
+        df["bidding_space_physical_load_ratio"] = df["bidding_space_physical_pred"] / (np.abs(load) + eps)
+        df["free_supply_load_ratio"] = df["free_supply_pred"] / (np.abs(load) + eps)
         df["wind_ratio_in_renewable"] = wind / (np.abs(wind_solar) + eps)
         df["pv_ratio_in_renewable"] = pv / (np.abs(wind_solar) + eps)
 
@@ -97,9 +156,71 @@ class FeatureEngineer:
         df["hydro_load_ratio"] = hydro / (np.abs(load) + eps)
         df["non_market_load_ratio"] = non_market / (np.abs(load) + eps)
 
+        if self._tie_direction_features_enabled():
+            if bool(get_config(self.config, "feature_engineering.tie_direction_features.include_minus_bidding_space", True)):
+                df["bidding_space_tie_minus_pred"] = load - wind_solar - hydro - tie - non_market
+            if bool(get_config(self.config, "feature_engineering.tie_direction_features.include_tie_effect", True)):
+                tie_minus = df.get("bidding_space_tie_minus_pred", load - wind_solar - hydro - tie - non_market)
+                df["bidding_space_tie_effect"] = df["bidding_space_pred"] - tie_minus
+            if bool(get_config(self.config, "feature_engineering.tie_direction_features.include_direction_flags", True)):
+                df["tie_export_flag"] = (tie > 0).astype(int)
+                df["tie_import_flag"] = (tie < 0).astype(int)
+            if bool(get_config(self.config, "feature_engineering.tie_direction_features.include_tie_bidding_ratio", True)):
+                df["tie_bidding_ratio"] = tie / (np.abs(df["bidding_space_pred"]) + eps)
+
         df["wind_pv_consistency_gap"] = wind_solar - wind - pv
+        df["bidding_minus_net_load"] = df["bidding_space_pred"] - df["net_load_pred"]
+        df["bidding_physical_minus_raw"] = df["bidding_space_physical_pred"] - df["bidding_space_pred"]
 
         return df
+
+    def add_weather_saturation_features(self, df: pd.DataFrame) -> pd.DataFrame:
+        """构造极端天气饱和区间特征。
+
+        业务原因：
+        - 风速并非越大风电越高。风机存在额定风速和切出风速，极端大风可能触发
+          限功率或停机，因此原始风速和风电/价格之间是非线性、饱和关系。
+        - GHI/辐照度也不是无限线性增加。光伏组件达到额定功率后，继续增强的
+          光照不会等比例提高出力，且高温会降低效率。
+        - 温度极端会同时影响负荷和设备效率。
+
+        本方法不修改原始 weather_* 特征，只新增 capped/flag/degree 特征：
+        - weather_wind100_speed_capped / over_cap_flag
+        - weather_ghi_capped / over_cap_flag
+        - weather_t2m_cold_degree / hot_degree
+
+        这些特征只有 weather.enabled=true 且相应 weather 列存在时才生成。
+        """
+        if not bool(get_config(self.config, "weather.saturation.enabled", True)):
+            return df
+        output = df.copy()
+
+        wind_cap = float(get_config(self.config, "weather.saturation.wind_speed_cap", 25.0))
+        wind_col = "weather_wind100_speed_mean"
+        if wind_col in output.columns:
+            wind = pd.to_numeric(output[wind_col], errors="coerce")
+            output["weather_wind100_speed_capped"] = wind.clip(lower=0, upper=wind_cap)
+            output["weather_wind100_speed_over_cap_flag"] = (wind > wind_cap).astype(int)
+            output["weather_wind100_speed_cap_excess"] = (wind - wind_cap).clip(lower=0)
+
+        ghi_cap = float(get_config(self.config, "weather.saturation.ghi_cap", 1000.0))
+        ghi_col = "weather_ghi_mean"
+        if ghi_col in output.columns:
+            ghi = pd.to_numeric(output[ghi_col], errors="coerce")
+            output["weather_ghi_capped"] = ghi.clip(lower=0, upper=ghi_cap)
+            output["weather_ghi_over_cap_flag"] = (ghi > ghi_cap).astype(int)
+            output["weather_ghi_cap_excess"] = (ghi - ghi_cap).clip(lower=0)
+
+        cold = float(get_config(self.config, "weather.saturation.temperature_cold_c", -20.0))
+        hot = float(get_config(self.config, "weather.saturation.temperature_hot_c", 35.0))
+        temp_col = "weather_t2m_c_mean"
+        if temp_col in output.columns:
+            temp = pd.to_numeric(output[temp_col], errors="coerce")
+            output["weather_t2m_cold_degree"] = (cold - temp).clip(lower=0)
+            output["weather_t2m_hot_degree"] = (temp - hot).clip(lower=0)
+            output["weather_t2m_extreme_flag"] = ((temp < cold) | (temp > hot)).astype(int)
+
+        return output
 
     # =========================
     # 日内上下文特征
@@ -115,6 +236,8 @@ class FeatureEngineer:
             "风电预测值",
             "光伏预测值",
             "net_load_pred",
+            "bidding_space_pred",
+            "bidding_space_physical_pred",
             "supply_demand_gap",
         ]
 
@@ -148,6 +271,8 @@ class FeatureEngineer:
             "系统负荷预测值",
             "风光总加预测值",
             "net_load_pred",
+            "bidding_space_pred",
+            "bidding_space_physical_pred",
             "supply_demand_gap",
             "renewable_ratio",
         ]
@@ -172,9 +297,15 @@ class FeatureEngineer:
 
         df["net_load_x_slot_sin"] = df["net_load_pred"] * df["slot_sin"]
         df["net_load_x_slot_cos"] = df["net_load_pred"] * df["slot_cos"]
+        df["bidding_space_x_slot_sin"] = df["bidding_space_pred"] * df["slot_sin"]
+        df["bidding_space_x_slot_cos"] = df["bidding_space_pred"] * df["slot_cos"]
+        df["bidding_physical_x_slot_sin"] = df["bidding_space_physical_pred"] * df["slot_sin"]
+        df["bidding_physical_x_slot_cos"] = df["bidding_space_physical_pred"] * df["slot_cos"]
         df["renewable_ratio_x_slot_sin"] = df["renewable_ratio"] * df["slot_sin"]
         df["renewable_ratio_x_slot_cos"] = df["renewable_ratio"] * df["slot_cos"]
         df["supply_gap_x_is_peak_hour"] = df["supply_demand_gap"] * df["is_peak_hour"]
+        df["bidding_space_x_is_peak_hour"] = df["bidding_space_pred"] * df["is_peak_hour"]
+        df["bidding_physical_x_is_peak_hour"] = df["bidding_space_physical_pred"] * df["is_peak_hour"]
 
         return df
 
@@ -255,16 +386,27 @@ class FeatureEngineer:
 
         system_features = [
             "net_load_pred",
+            "bidding_space_pred",
+            "bidding_space_physical_pred",
             "supply_pred",
+            "free_supply_pred",
             "supply_demand_gap",
+            "legacy_supply_demand_gap",
             "renewable_ratio",
+            "bidding_space_load_ratio",
+            "bidding_space_physical_load_ratio",
+            "free_supply_load_ratio",
             "wind_ratio_in_renewable",
             "pv_ratio_in_renewable",
             "tie_load_ratio",
             "hydro_load_ratio",
             "non_market_load_ratio",
             "wind_pv_consistency_gap",
+            "bidding_minus_net_load",
+            "bidding_physical_minus_raw",
         ]
+        system_features.extend(self._get_tie_direction_feature_names())
+        system_features.extend(self._get_physical_cleaning_feature_names())
 
         context_base_cols = [
             "系统负荷预测值",
@@ -272,6 +414,8 @@ class FeatureEngineer:
             "风电预测值",
             "光伏预测值",
             "net_load_pred",
+            "bidding_space_pred",
+            "bidding_space_physical_pred",
             "supply_demand_gap",
         ]
 
@@ -294,6 +438,8 @@ class FeatureEngineer:
             "系统负荷预测值",
             "风光总加预测值",
             "net_load_pred",
+            "bidding_space_pred",
+            "bidding_space_physical_pred",
             "supply_demand_gap",
             "renewable_ratio",
         ]:
@@ -308,9 +454,15 @@ class FeatureEngineer:
         interaction_features = [
             "net_load_x_slot_sin",
             "net_load_x_slot_cos",
+            "bidding_space_x_slot_sin",
+            "bidding_space_x_slot_cos",
+            "bidding_physical_x_slot_sin",
+            "bidding_physical_x_slot_cos",
             "renewable_ratio_x_slot_sin",
             "renewable_ratio_x_slot_cos",
             "supply_gap_x_is_peak_hour",
+            "bidding_space_x_is_peak_hour",
+            "bidding_physical_x_is_peak_hour",
         ]
 
         profile_features = [
@@ -332,6 +484,7 @@ class FeatureEngineer:
             + rank_features
             + interaction_features
             + profile_features
+            + self._get_weather_feature_names()
         )
 
         forbidden_keywords = list(
@@ -348,6 +501,156 @@ class FeatureEngineer:
             raise ValueError(f"模型特征中不允许包含这些列: {bad_features}")
 
         return features
+
+    def _tie_direction_features_enabled(self) -> bool:
+        """是否启用新增联络线方向特征。
+
+        默认值必须是 False。旧实验的 `config.yaml` 没有
+        `feature_engineering.tie_direction_features` 配置，如果默认打开，旧实验即使
+        使用当时归档的配置文件，也会在新代码下得到不同的模型输入。
+        """
+        return bool(get_config(self.config, "feature_engineering.tie_direction_features.enabled", False))
+
+    def _get_tie_direction_feature_names(self) -> list[str]:
+        """返回由 YAML 显式控制的联络线方向特征列名。"""
+        if not self._tie_direction_features_enabled():
+            return []
+
+        feature_names: list[str] = []
+        if bool(get_config(self.config, "feature_engineering.tie_direction_features.include_minus_bidding_space", True)):
+            feature_names.append("bidding_space_tie_minus_pred")
+        if bool(get_config(self.config, "feature_engineering.tie_direction_features.include_tie_effect", True)):
+            feature_names.append("bidding_space_tie_effect")
+        if bool(get_config(self.config, "feature_engineering.tie_direction_features.include_direction_flags", True)):
+            feature_names.extend(["tie_export_flag", "tie_import_flag"])
+        if bool(get_config(self.config, "feature_engineering.tie_direction_features.include_tie_bidding_ratio", True)):
+            feature_names.append("tie_bidding_ratio")
+        return feature_names
+
+    def _get_physical_cleaning_feature_names(self) -> list[str]:
+        """返回 DataCleaner 生成的物理异常特征名。
+
+        这些特征来自测试集也可得的边界条件预测值，因此是竞赛安全特征。
+        它们用于让模型显式感知异常，而不是依赖树模型从原始列中隐式推断：
+        - *_nonneg: 非负物理口径；
+        - *_negative_flag/magnitude: 负值异常或站用电信号；
+        - 光伏夜间负值: 区分夜间站用电与白天预测异常；
+        - 风光一致性: 风光总加与风电+光伏之间的口径差异。
+        """
+        if not bool(get_config(self.config, "data.physical_cleaning.enabled", True)):
+            return []
+
+        cols = []
+        boundary_cols = list(get_config(
+            self.config,
+            "data.physical_cleaning.nonnegative_boundary_cols",
+            [
+                "系统负荷预测值",
+                "风光总加预测值",
+                "风电预测值",
+                "光伏预测值",
+                "水电预测值",
+                "非市场化机组预测值",
+            ],
+        ))
+        for col in boundary_cols:
+            cols.extend(
+                [
+                    f"{col}_nonneg",
+                    f"{col}_negative_flag",
+                    f"{col}_negative_magnitude",
+                ]
+            )
+
+        cols.extend(
+            [
+                "is_solar_night",
+                "光伏预测值_night_negative_flag",
+                "光伏预测值_night_negative_magnitude",
+                "光伏预测值_daylight_negative_flag",
+                "风光分项合计预测值_nonneg",
+                "风光总加_分项合计_gap",
+                "风光总加_分项合计_gap_abs",
+                "风光总加_分项合计_gap_ratio",
+                "风光总加_分项不一致_flag",
+                "风光总加_reconciled_pred",
+            ]
+        )
+        return cols
+
+    def _get_weather_feature_names(self) -> list[str]:
+        """按配置返回气象特征列名。
+
+        WeatherFeatureBuilder 负责实际生成列；这里显式列出模型可用列，保持
+        “只用安全特征”的约束。weather.enabled=false 时返回空列表。
+        """
+        if not bool(get_config(self.config, "weather.enabled", False)):
+            return []
+
+        variables = list(get_config(
+            self.config,
+            "weather.variables",
+            ["u100", "v100", "t2m", "tp", "tcc", "sp", "ghi"],
+        ))
+        stats = list(get_config(self.config, "weather.spatial_stats", ["mean", "std"]))
+
+        base_features: list[str] = []
+        for var in variables:
+            for stat in stats:
+                base_features.append(f"weather_{var}_{stat}")
+
+        if "u100" in variables and "v100" in variables:
+            base_features.extend(
+                [
+                    "weather_wind100_speed_mean",
+                    "weather_wind100_dir_sin",
+                    "weather_wind100_dir_cos",
+                ]
+            )
+        if "t2m" in variables:
+            base_features.append("weather_t2m_c_mean")
+
+        daily_context_base_features = list(base_features)
+
+        if bool(get_config(self.config, "weather.saturation.enabled", True)):
+            if "u100" in variables and "v100" in variables:
+                base_features.extend(
+                    [
+                        "weather_wind100_speed_capped",
+                        "weather_wind100_speed_over_cap_flag",
+                        "weather_wind100_speed_cap_excess",
+                    ]
+                )
+            if "ghi" in variables:
+                base_features.extend(
+                    [
+                        "weather_ghi_capped",
+                        "weather_ghi_over_cap_flag",
+                        "weather_ghi_cap_excess",
+                    ]
+                )
+            if "t2m" in variables:
+                base_features.extend(
+                    [
+                        "weather_t2m_cold_degree",
+                        "weather_t2m_hot_degree",
+                        "weather_t2m_extreme_flag",
+                    ]
+                )
+
+        if bool(get_config(self.config, "weather.include_daily_summary", True)):
+            daily_features = []
+            for col in daily_context_base_features:
+                daily_features.extend(
+                    [
+                        f"{col}_daily_mean",
+                        f"{col}_daily_z",
+                        f"{col}_daily_range_pos",
+                    ]
+                )
+            base_features.extend(daily_features)
+
+        return base_features
 
     # =========================
     # 模型矩阵准备

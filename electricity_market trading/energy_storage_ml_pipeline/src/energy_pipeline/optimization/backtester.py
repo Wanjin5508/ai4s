@@ -1,36 +1,46 @@
 """
-储能收益回测模块。
+储能策略回测模块。
 
-职责：
-- 根据预测结果和调度策略生成充放电动作；
-- 严格按照电池功率、容量、SOC 和效率约束修正动作；
-- 使用真实价格计算收益；
-- 输出每个时间点的 SOC、动作、现金流和总收益。
+当前主流程的收益评估主要在 `threshold_search.py` 和 `window_rerank.py` 中完成；
+本模块保留为一个轻量、可导入、与当前配置一致的辅助回测器，避免旧骨架误导新人。
 
-与其他模块的联动：
-- Evaluator 提供 best_prediction_frame；
-- BatterySpec 提供物理约束；
-- DispatchStrategy 提供目标动作；
-- ExperimentExporter 导出回测明细和汇总结果。
+清理过的设计约定：
+- 不再引用旧的 `DailySpreadStrategy`，该类在当前项目中不存在；
+- 不再读取旧配置字段 `backtest.datetime_col`、`backtest.price_col`、
+  `backtest.timestep_hours`，这些字段也不在 `configs/config.yaml` 中；
+- 使用当前管线真实存在的字段：
+  - `config.data.datetime_col`
+  - `config.data.target_col`
+  - `config.backtest.prediction_col`
+  - `config.backtest.strategy_params`
+- 策略统一使用当前项目主策略 `FixedWindowDailySpreadStrategy`；
+- 收益口径严格按赛题：`profit = sum(true_price * power)`，不额外乘 0.25。
 
-约定：
-- action_mw > 0 表示放电卖电，产生正现金流；
-- action_mw < 0 表示充电买电，产生负现金流；
-- price_col 使用真实市场价格，而 prediction_col 只用于生成动作。
+为什么要保留而不是删除：
+`ExperimentExporter.export_backtest()` 仍引用 `BacktestResult` 类型；保留这个模块
+可以维持公共接口稳定，同时避免遗留代码在被新人调用时直接 NameError。
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
 
+import numpy as np
 import pandas as pd
 
-from .battery import BatterySpec
-from .strategy import DispatchStrategy
+from ..utils.config_utils import namespace_to_dict
+from .strategy import FixedWindowDailySpreadStrategy
 
 
 @dataclass
 class BacktestResult:
+    """回测结果。
+
+    字段名 `total_charged_mwh/total_discharged_mwh/final_soc_mwh` 为兼容旧 exporter
+    保留。赛题中每个 15 分钟动作已经以 `power=±1000` 表示提交能量单位，
+    因此这里的数值是按提交 power 单位累计的简化 SOC，而不是物理 MWh 仿真。
+    """
+
     detail_frame: pd.DataFrame
     total_profit: float
     total_charged_mwh: float
@@ -39,89 +49,68 @@ class BacktestResult:
 
 
 class Backtester:
+    """使用当前 fixed-window 策略做赛题口径回测。"""
+
     def __init__(self, config):
         self.config = config
-        self.battery = BatterySpec.from_config(config.backtest.battery)
-        self.strategy = self._build_strategy(config)
 
     def run(self, prediction_frame: pd.DataFrame) -> BacktestResult:
-        cfg = self.config.backtest
+        """生成策略动作并用真实价格计算收益。
+
+        `prediction_frame` 至少需要包含：
+        - datetime 列：`config.data.datetime_col`
+        - 真实价格列：`config.data.target_col`
+        - 预测价格列：优先使用 `config.backtest.prediction_col`，若不存在则兼容 `y_pred`
+
+        注意：本函数用于本地验证和诊断，不参与正式提交生成。正式 output 仍由
+        `run_pipeline.py` 中的收益导向流程导出。
+        """
+        datetime_col = self.config.data.datetime_col
+        target_col = self.config.data.target_col
+        prediction_col = self.config.backtest.prediction_col
+
         frame = prediction_frame.copy()
-        frame[cfg.datetime_col] = pd.to_datetime(frame[cfg.datetime_col])
-        frame = frame.sort_values(cfg.datetime_col).reset_index(drop=True)
+        if datetime_col not in frame.columns:
+            raise KeyError(f"回测数据缺少时间列: {datetime_col}")
+        if target_col not in frame.columns:
+            raise KeyError(f"回测数据缺少真实价格列: {target_col}")
+        if prediction_col not in frame.columns:
+            if "y_pred" in frame.columns:
+                frame[prediction_col] = frame["y_pred"]
+            else:
+                raise KeyError(f"回测数据缺少预测价格列: {prediction_col}")
 
-        target_actions = self.strategy.generate_actions(
-            prediction_frame=frame,
-            battery=self.battery,
-            datetime_col=cfg.datetime_col,
-            prediction_col=cfg.prediction_col,
-            timestep_hours=float(cfg.timestep_hours),
-        ).reset_index(drop=True)
+        frame[datetime_col] = pd.to_datetime(frame[datetime_col])
+        frame = frame.sort_values(datetime_col).reset_index(drop=True)
 
-        detail = self._simulate(frame, target_actions)
+        strategy_params = namespace_to_dict(self.config.backtest.strategy_params) or {}
+        strategy = FixedWindowDailySpreadStrategy(
+            datetime_col=datetime_col,
+            prediction_col=prediction_col,
+            points_per_day=int(strategy_params.get("points_per_day", 96)),
+            charge_window_size=int(strategy_params.get("charge_window_size", 8)),
+            discharge_window_size=int(strategy_params.get("discharge_window_size", 8)),
+            power_abs=int(strategy_params.get("power_abs", 1000)),
+            min_predicted_profit=float(strategy_params.get("min_predicted_profit", 0.0)),
+        )
+
+        actions = strategy.generate_actions(frame[[datetime_col, prediction_col]])
+        detail = pd.merge(
+            frame[[datetime_col, target_col, prediction_col]],
+            actions[[datetime_col, "power", "predicted_day_profit", "best_charge_start", "best_discharge_start"]],
+            on=datetime_col,
+            how="inner",
+        )
+        detail["profit"] = detail[target_col].astype(float) * detail["power"].astype(float)
+
+        charged = np.where(detail["power"].to_numpy(dtype=float) < 0, -detail["power"].to_numpy(dtype=float), 0.0)
+        discharged = np.where(detail["power"].to_numpy(dtype=float) > 0, detail["power"].to_numpy(dtype=float), 0.0)
+        detail["soc_units"] = np.cumsum(charged - discharged)
 
         return BacktestResult(
             detail_frame=detail,
-            total_profit=float(detail["cashflow"].sum()),
-            total_charged_mwh=float(detail["charged_grid_mwh"].sum()),
-            total_discharged_mwh=float(detail["discharged_grid_mwh"].sum()),
-            final_soc_mwh=float(detail["soc_mwh"].iloc[-1]),
+            total_profit=float(detail["profit"].sum()),
+            total_charged_mwh=float(charged.sum()),
+            total_discharged_mwh=float(discharged.sum()),
+            final_soc_mwh=float(detail["soc_units"].iloc[-1]) if len(detail) > 0 else 0.0,
         )
-
-    def _build_strategy(self, config) -> DispatchStrategy:
-        if config.backtest.strategy != "daily_spread":
-            raise ValueError("Only daily_spread strategy is implemented in this skeleton.")
-
-        params = vars(config.backtest.strategy_params)
-        return DailySpreadStrategy(**params)
-
-    def _simulate(self, frame: pd.DataFrame, target_actions: pd.Series) -> pd.DataFrame:
-        cfg = self.config.backtest
-        battery = self.battery
-        timestep_hours = float(cfg.timestep_hours)
-
-        soc = battery.initial_soc_mwh
-
-        rows = []
-        for i, row in frame.iterrows():
-            price = float(row[cfg.price_col])
-            target_power = float(target_actions.iloc[i])
-
-            charged_grid_mwh = 0.0
-            discharged_grid_mwh = 0.0
-            actual_action_mw = 0.0
-
-            if target_power < 0:
-                # 充电：从电网购买 energy_grid，进入电池的能量为 energy_grid * efficiency
-                requested_grid_mwh = min(abs(target_power) * timestep_hours, battery.max_power_mw * timestep_hours)
-                available_room_mwh = battery.max_soc_mwh - soc
-                max_grid_by_capacity = available_room_mwh / battery.charge_efficiency
-                charged_grid_mwh = max(0.0, min(requested_grid_mwh, max_grid_by_capacity))
-                soc += charged_grid_mwh * battery.charge_efficiency
-                actual_action_mw = -charged_grid_mwh / timestep_hours
-
-            elif target_power > 0:
-                # 放电：电池减少 energy_battery，送到电网的能量为 energy_battery * efficiency
-                requested_grid_mwh = min(target_power * timestep_hours, battery.max_power_mw * timestep_hours)
-                available_battery_mwh = soc - battery.min_soc_mwh
-                max_grid_by_soc = available_battery_mwh * battery.discharge_efficiency
-                discharged_grid_mwh = max(0.0, min(requested_grid_mwh, max_grid_by_soc))
-                soc -= discharged_grid_mwh / battery.discharge_efficiency
-                actual_action_mw = discharged_grid_mwh / timestep_hours
-
-            cashflow = discharged_grid_mwh * price - charged_grid_mwh * price
-
-            result_row = row.to_dict()
-            result_row.update(
-                {
-                    "target_action_mw": target_power,
-                    "actual_action_mw": actual_action_mw,
-                    "charged_grid_mwh": charged_grid_mwh,
-                    "discharged_grid_mwh": discharged_grid_mwh,
-                    "soc_mwh": soc,
-                    "cashflow": cashflow,
-                }
-            )
-            rows.append(result_row)
-
-        return pd.DataFrame(rows)

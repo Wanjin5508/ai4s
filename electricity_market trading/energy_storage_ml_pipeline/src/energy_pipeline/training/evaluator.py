@@ -11,7 +11,7 @@
 - Trainer 输出 TrainedModel 列表；
 - DataPipeline 输出 DatasetBundle；
 - ExperimentExporter 导出本模块生成的指标与预测；
-- Backtester 使用 best_prediction_frame 执行收益回测。
+- legacy_rmse 模式会把 best_prediction_frame 交给阈值搜索模块做收益回测。
 """
 
 from __future__ import annotations

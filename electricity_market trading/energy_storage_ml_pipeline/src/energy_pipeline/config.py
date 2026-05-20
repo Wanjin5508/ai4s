@@ -8,7 +8,7 @@
 
 与其他模块的联动：
 - run_pipeline.py 调用 load_config() 生成全局配置对象；
-- DataPipeline、Trainer、Evaluator、Backtester、Exporter 都依赖该配置对象；
+- DataPipeline、Trainer、Evaluator、Exporter 以及可选诊断工具都依赖该配置对象；
 - 模型开关、模型参数、路径、字段名和储能约束都从该模块提供的配置中读取。
 """
 

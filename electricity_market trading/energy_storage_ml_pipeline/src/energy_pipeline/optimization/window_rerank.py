@@ -15,16 +15,18 @@ E. residual hybrid 细化：更细 alpha 搜索，并可对残差预测做分位
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 import pandas as pd
 
 from ..models.base import BasePriceModel
 from ..models.registry import ModelRegistry
-from ..training.profit_selection import PriceCandidateResult
 from ..utils.config_utils import get_config, namespace_to_dict
 from ..utils.logging import get_logger
+
+if TYPE_CHECKING:
+    from ..training.profit_selection import PriceCandidateResult
 
 
 @dataclass
@@ -42,6 +44,8 @@ class WindowRerankResult:
     delta_vs_price_only: float | None = None
     used_trade_gate: bool = False
     gate_min_probability: float | None = None
+    used_day_risk_gate: bool = False
+    day_risk_threshold: float | None = None
 
 
 @dataclass
@@ -198,20 +202,38 @@ def get_window_curve_cols(df: pd.DataFrame) -> list[str]:
         "水电预测值",
         "非市场化机组预测值",
         "net_load_pred",
+        "bidding_space_pred",
+        "bidding_space_physical_pred",
         "supply_demand_gap",
         "renewable_ratio",
+        "风光总加_分项合计_gap_ratio",
+        "风光总加_分项不一致_flag",
+        "光伏预测值_night_negative_magnitude",
+        "风光总加_reconciled_pred",
         "price_profile_blend",
         "price_profile_rank_by_slot",
         "系统负荷预测值_daily_z",
         "风光总加预测值_daily_z",
         "net_load_pred_daily_z",
+        "bidding_space_pred_daily_z",
+        "bidding_space_physical_pred_daily_z",
         "supply_demand_gap_daily_z",
         "系统负荷预测值_daily_rank_pct",
         "风光总加预测值_daily_rank_pct",
         "net_load_pred_daily_rank_pct",
+        "bidding_space_pred_daily_rank_pct",
+        "bidding_space_physical_pred_daily_rank_pct",
         "supply_demand_gap_daily_rank_pct",
     ]
-    return [c for c in preferred if c in df.columns]
+    cols = [c for c in preferred if c in df.columns]
+    weather_cols = [
+        c
+        for c in df.columns
+        if c.startswith("weather_")
+        and c not in cols
+        and pd.api.types.is_numeric_dtype(df[c])
+    ]
+    return cols + weather_cols
 
 
 def build_one_day_candidates(
@@ -255,6 +277,11 @@ def build_one_day_candidates(
     arrays: dict[str, np.ndarray] = {"pred_price": pred_prices}
     for col in window_curve_cols:
         arrays[col] = day_df[col].values.astype(float)
+    risk_context_cols = [
+        c
+        for c in day_df.columns
+        if str(c).startswith("risk_") and pd.api.types.is_numeric_dtype(day_df[c])
+    ]
 
     true_price = None
     if target_col is not None and target_col in day_df.columns:
@@ -292,6 +319,9 @@ def build_one_day_candidates(
         for k, v in rec.items():
             if str(k).startswith("recall_from_"):
                 row[str(k)] = int(v)
+
+        for col in risk_context_cols:
+            row[col] = float(pd.to_numeric(day_df[col], errors="coerce").mean())
 
         for col, arr in arrays.items():
             cstats = window_stats(arr, tc, charge_window_size)
@@ -363,8 +393,14 @@ def build_candidate_dataset(
 
 
 def get_window_feature_cols(candidate_df: pd.DataFrame) -> list[str]:
-    excluded = {"date", "target_profit", "window_pred_profit", "gate_profit_prob"}
-    return [col for col in candidate_df.columns if col not in excluded and pd.api.types.is_numeric_dtype(candidate_df[col])]
+    excluded = {"date", "target_profit", "window_pred_profit", "gate_profit_prob", "day_risk_score"}
+    return [
+        col
+        for col in candidate_df.columns
+        if col not in excluded
+        and not col.startswith("risk_")
+        and pd.api.types.is_numeric_dtype(candidate_df[col])
+    ]
 
 
 def prepare_window_matrix(
@@ -399,6 +435,140 @@ def build_window_threshold_grid(candidate_df: pd.DataFrame) -> np.ndarray:
     return np.sort(np.maximum(grid[np.isfinite(grid)], 0.0))
 
 
+def _rank_confidence(values: pd.Series, higher_is_better: bool = True) -> pd.Series:
+    """把任意日级信号转成 0-1 置信度分位数。"""
+    values = pd.to_numeric(values, errors="coerce")
+    if values.notna().sum() <= 1:
+        return pd.Series(0.5, index=values.index, dtype=float)
+    return values.rank(pct=True, ascending=higher_is_better).fillna(0.5).astype(float)
+
+
+def add_day_risk_scores(candidate_df: pd.DataFrame, score_col: str = "window_pred_profit") -> pd.DataFrame:
+    """为每天附加日级风险/置信度分数。
+
+    这个 gate 解决的问题与 trade_gate 不同：
+    - trade_gate 是候选级分类器，判断某个 (tc, td) 窗口是否可能盈利；
+    - day_risk_score 是日级信心评分，回答“今天是否应该交易”。
+
+    为什么需要日级信心：
+    赛题收益不是逐点 RMSE，而是每天只允许一次完整充放电。如果价格曲线整体
+    猜不准，即使某个候选窗口分数很高，也可能高买低卖。此时最优动作往往是
+    不交易。日级 risk gate 用验证集搜索一个最低置信度阈值，低于阈值的日子
+    整天不交易。
+
+    当前内置的可部署风险信号：
+    1. risk_candidate_margin：
+       当天最高窗口分数与第二高窗口分数的差距。margin 大表示最优窗口更明确；
+       margin 小表示多个窗口难分伯仲，策略对预测误差更敏感。
+    2. risk_predicted_profit_strength：
+       当天最高窗口分数的相对强度。预测套利空间越弱，越应该谨慎。
+    3. risk_price_support：
+       rerank 选中的窗口与 price-only 价差收益是否一致。若 rerank 选中窗口的
+       price_pred_profit 远低于当天 price-only 最优窗口，说明 rerank 在强行反转
+       价格模型排序，过拟合风险更高。
+    4. risk_model_disagreement：
+       若上游传入该列，表示价格 backbone 组件模型的日级分歧。分歧越大，价格
+       曲线越不可靠，置信度越低。
+    5. risk_predicted_abs_residual：
+       若未来新增残差/误差模型，可传入该列。预测残差越大，置信度越低。
+    6. risk_weather_anomaly：
+       若候选中存在 weather_*_daily_z 统计，自动计算天气异常强度。极端天气下
+       风光出力和价格关系更容易失真，置信度应降低。
+
+    注意：真实测试集没有真实价格，因此不能使用真实残差做 gate。这里所有信号
+    都必须是提交日前可得或可由模型预测得到的量。
+    """
+    if len(candidate_df) == 0 or score_col not in candidate_df.columns:
+        return candidate_df
+
+    rows = []
+    for date, group in candidate_df.groupby("date", sort=True):
+        group = group.copy()
+        scores = group[score_col].to_numpy(dtype=float)
+        order = np.argsort(scores)[::-1]
+        best = group.iloc[int(order[0])]
+        best_score = float(scores[order[0]])
+        second_score = float(scores[order[1]]) if len(order) > 1 else 0.0
+        margin = best_score - second_score
+        margin_ratio = margin / (abs(best_score) + 1e-6)
+
+        max_price_profit = float(group["price_pred_profit"].max()) if "price_pred_profit" in group.columns else best_score
+        selected_price_profit = float(best.get("price_pred_profit", best_score))
+        price_support = selected_price_profit / (abs(max_price_profit) + 1e-6)
+
+        weather_cols = [
+            c
+            for c in group.columns
+            if "weather_" in c and "daily_z" in c and pd.api.types.is_numeric_dtype(group[c])
+        ]
+        if weather_cols:
+            weather_anomaly = float(np.nanmax(np.abs(pd.to_numeric(best[weather_cols], errors="coerce").to_numpy(dtype=float))))
+        else:
+            weather_anomaly = np.nan
+
+        model_disagreement = float(best["risk_model_disagreement"]) if "risk_model_disagreement" in group.columns else np.nan
+        predicted_abs_residual = float(best["risk_predicted_abs_residual"]) if "risk_predicted_abs_residual" in group.columns else np.nan
+
+        rows.append(
+            {
+                "date": date,
+                "risk_candidate_margin": margin,
+                "risk_candidate_margin_ratio": margin_ratio,
+                "risk_predicted_profit_strength": best_score,
+                "risk_price_support": price_support,
+                "risk_model_disagreement": model_disagreement,
+                "risk_predicted_abs_residual": predicted_abs_residual,
+                "risk_weather_anomaly": weather_anomaly,
+            }
+        )
+
+    daily = pd.DataFrame(rows)
+    signals: dict[str, pd.Series] = {
+        "margin": _rank_confidence(daily["risk_candidate_margin_ratio"], higher_is_better=True),
+        "profit_strength": _rank_confidence(daily["risk_predicted_profit_strength"], higher_is_better=True),
+        "price_support": daily["risk_price_support"].clip(lower=0.0, upper=1.0).fillna(0.5),
+    }
+
+    if daily["risk_model_disagreement"].notna().any():
+        signals["model_disagreement"] = _rank_confidence(daily["risk_model_disagreement"], higher_is_better=False)
+    if daily["risk_predicted_abs_residual"].notna().any():
+        signals["predicted_residual"] = _rank_confidence(daily["risk_predicted_abs_residual"], higher_is_better=False)
+    if daily["risk_weather_anomaly"].notna().any():
+        signals["weather_anomaly"] = _rank_confidence(daily["risk_weather_anomaly"], higher_is_better=False)
+
+    weights = {
+        "margin": 0.35,
+        "profit_strength": 0.25,
+        "price_support": 0.20,
+        "model_disagreement": 0.10,
+        "predicted_residual": 0.10,
+        "weather_anomaly": 0.10,
+    }
+    total_weight = sum(weights[k] for k in signals)
+    score = sum(weights[k] * signals[k] for k in signals) / max(total_weight, 1e-6)
+    daily["day_risk_score"] = score.clip(lower=0.0, upper=1.0)
+
+    daily_cols = ["date"] + [c for c in daily.columns if c != "date" and c not in candidate_df.columns]
+    return pd.merge(candidate_df, daily[daily_cols], on="date", how="left")
+
+
+def build_day_risk_threshold_grid(candidate_df: pd.DataFrame) -> np.ndarray:
+    if "day_risk_score" not in candidate_df.columns:
+        return np.array([0.0])
+    daily_score = candidate_df.groupby("date")["day_risk_score"].first().dropna().to_numpy(dtype=float)
+    if len(daily_score) == 0:
+        return np.array([0.0])
+    grid = np.unique(
+        np.concatenate(
+            [
+                np.array([0.0]),
+                np.nanpercentile(daily_score, [5, 10, 20, 30, 40, 50, 60, 70]),
+            ]
+        )
+    )
+    return np.sort(np.clip(grid[np.isfinite(grid)], 0.0, 1.0))
+
+
 def add_extra_thresholds(grid: np.ndarray, extra_thresholds: list[float] | None = None) -> np.ndarray:
     if extra_thresholds is None:
         extra_thresholds = []
@@ -413,44 +583,56 @@ def evaluate_window_rerank_thresholds(
     threshold_grid: np.ndarray,
     gate_prob_col: str | None = None,
     min_gate_probability: float = 0.0,
+    day_risk_score_col: str | None = None,
+    day_risk_threshold_grid: np.ndarray | None = None,
 ) -> pd.DataFrame:
     records = []
     use_gate = gate_prob_col is not None and gate_prob_col in candidate_df.columns and min_gate_probability > 0.0
-    for th in threshold_grid:
-        daily_profits = []
-        trade_days = 0
-        negative_days = 0
-        for _, group in candidate_df.groupby("date", sort=True):
-            if len(group) == 0:
-                continue
-            if use_gate:
-                group = group[group[gate_prob_col] >= min_gate_probability]
+    use_day_risk = day_risk_score_col is not None and day_risk_score_col in candidate_df.columns
+    if day_risk_threshold_grid is None or not use_day_risk:
+        day_risk_threshold_grid = np.array([0.0])
+
+    for day_risk_th in day_risk_threshold_grid:
+        for th in threshold_grid:
+            daily_profits = []
+            trade_days = 0
+            negative_days = 0
+            for _, group in candidate_df.groupby("date", sort=True):
                 if len(group) == 0:
+                    continue
+                day_risk_score = float(group[day_risk_score_col].iloc[0]) if use_day_risk else 1.0
+                if use_day_risk and day_risk_score < float(day_risk_th):
                     daily_profits.append(0.0)
                     continue
-            best_idx = group["window_pred_profit"].values.argmax()
-            best_row = group.iloc[int(best_idx)]
-            pred_profit = float(best_row["window_pred_profit"])
-            if pred_profit > th:
-                actual_profit = float(best_row["target_profit"])
-                trade_days += 1
-                if actual_profit < 0:
-                    negative_days += 1
-            else:
-                actual_profit = 0.0
-            daily_profits.append(actual_profit)
+                if use_gate:
+                    group = group[group[gate_prob_col] >= min_gate_probability]
+                    if len(group) == 0:
+                        daily_profits.append(0.0)
+                        continue
+                best_idx = group["window_pred_profit"].values.argmax()
+                best_row = group.iloc[int(best_idx)]
+                pred_profit = float(best_row["window_pred_profit"])
+                if pred_profit > th:
+                    actual_profit = float(best_row["target_profit"])
+                    trade_days += 1
+                    if actual_profit < 0:
+                        negative_days += 1
+                else:
+                    actual_profit = 0.0
+                daily_profits.append(actual_profit)
 
-        if daily_profits:
-            records.append(
-                {
-                    "threshold": float(th),
-                    "mean_daily_profit": float(np.mean(daily_profits)),
-                    "total_profit": float(np.sum(daily_profits)),
-                    "trade_days": int(trade_days),
-                    "negative_profit_days": int(negative_days),
-                    "total_days": int(len(daily_profits)),
-                }
-            )
+            if daily_profits:
+                records.append(
+                    {
+                        "threshold": float(th),
+                        "day_risk_threshold": float(day_risk_th),
+                        "mean_daily_profit": float(np.mean(daily_profits)),
+                        "total_profit": float(np.sum(daily_profits)),
+                        "trade_days": int(trade_days),
+                        "negative_profit_days": int(negative_days),
+                        "total_days": int(len(daily_profits)),
+                    }
+                )
     return pd.DataFrame(records).sort_values(["mean_daily_profit", "negative_profit_days"], ascending=[False, True]).reset_index(drop=True)
 
 
@@ -467,6 +649,8 @@ def make_submission_from_window_candidates(
     power_abs: int,
     gate_probability: np.ndarray | None = None,
     min_gate_probability: float = 0.0,
+    day_risk_score: np.ndarray | None = None,
+    min_day_risk_score: float = 0.0,
 ) -> pd.DataFrame:
     df_time = test_frame.copy().sort_values(datetime_col).reset_index(drop=True)
     df_time["__pred_price__"] = np.asarray(pred_price, dtype=float)
@@ -476,13 +660,20 @@ def make_submission_from_window_candidates(
     cand["window_pred_profit"] = np.asarray(window_pred_profit, dtype=float)
     if gate_probability is not None:
         cand["gate_profit_prob"] = np.asarray(gate_probability, dtype=float)
+    if day_risk_score is not None:
+        cand["day_risk_score"] = np.asarray(day_risk_score, dtype=float)
 
     outputs = []
     use_gate = gate_probability is not None and min_gate_probability > 0.0
+    use_day_risk = day_risk_score is not None and min_day_risk_score > 0.0
     for date, day_df in df_time.groupby("date", sort=True):
         if len(day_df) != points_per_day:
             continue
         day_cand = cand[cand["date"] == date]
+        if use_day_risk and len(day_cand) > 0:
+            score = float(day_cand["day_risk_score"].iloc[0])
+            if score < float(min_day_risk_score):
+                day_cand = day_cand.iloc[0:0]
         if use_gate and len(day_cand) > 0:
             day_cand = day_cand[day_cand["gate_profit_prob"] >= min_gate_probability]
 
@@ -555,10 +746,13 @@ class WindowRerankSelector:
 
         gate_enabled = bool(get_config(self.config, "trade_gate.enabled", False))
         gate_min_prob = float(get_config(self.config, "trade_gate.min_probability", 0.55))
+        day_risk_enabled = bool(get_config(self.config, "risk_control.enabled", True))
         gate_valid_prob: np.ndarray | None = None
         if gate_enabled:
             gate_valid_prob, _ = self.fit_predict_trade_gate_from_matrices(X_train, y_train, X_valid)
             self.logger.info("trade gate 已启用: min_probability=%.3f", gate_min_prob)
+        if day_risk_enabled:
+            self.logger.info("day risk gate 已启用: 将在验证集搜索日级最低置信度阈值")
 
         pure_results: list[WindowRerankResult] = []
         hybrid_results: list[WindowRerankResult] = []
@@ -579,11 +773,15 @@ class WindowRerankSelector:
             tmp["window_pred_profit"] = pred
             if gate_enabled and gate_valid_prob is not None:
                 tmp["gate_profit_prob"] = gate_valid_prob
+            if day_risk_enabled:
+                tmp = add_day_risk_scores(tmp, score_col="window_pred_profit")
             threshold_result = evaluate_window_rerank_thresholds(
                 tmp,
                 build_window_threshold_grid(tmp),
                 gate_prob_col="gate_profit_prob" if gate_enabled else None,
                 min_gate_probability=gate_min_prob if gate_enabled else 0.0,
+                day_risk_score_col="day_risk_score" if day_risk_enabled else None,
+                day_risk_threshold_grid=build_day_risk_threshold_grid(tmp) if day_risk_enabled else None,
             )
             best_row = threshold_result.iloc[0]
             result = WindowRerankResult(
@@ -599,6 +797,8 @@ class WindowRerankSelector:
                 delta_vs_price_only=float(best_row["mean_daily_profit"] - price_only.mean_daily_profit),
                 used_trade_gate=gate_enabled,
                 gate_min_probability=gate_min_prob if gate_enabled else None,
+                used_day_risk_gate=day_risk_enabled,
+                day_risk_threshold=float(best_row.get("day_risk_threshold", 0.0)) if day_risk_enabled else None,
             )
             pure_results.append(result)
             self.logger.info("  -> val_profit=%.6f, best_th=%.2f", result.mean_daily_profit, result.best_threshold)
@@ -628,12 +828,16 @@ class WindowRerankSelector:
                     tmp["window_pred_profit"] = tmp["price_pred_profit"].values.astype(float) + float(alpha) * residual_pred
                     if gate_enabled and gate_valid_prob is not None:
                         tmp["gate_profit_prob"] = gate_valid_prob
+                    if day_risk_enabled:
+                        tmp = add_day_risk_scores(tmp, score_col="window_pred_profit")
                     grid = add_extra_thresholds(build_window_threshold_grid(tmp), [price_only.best_threshold])
                     threshold_result = evaluate_window_rerank_thresholds(
                         tmp,
                         grid,
                         gate_prob_col="gate_profit_prob" if gate_enabled else None,
                         min_gate_probability=gate_min_prob if gate_enabled else 0.0,
+                        day_risk_score_col="day_risk_score" if day_risk_enabled else None,
+                        day_risk_threshold_grid=build_day_risk_threshold_grid(tmp) if day_risk_enabled else None,
                     )
                     best_row = threshold_result.iloc[0]
                     hybrid_results.append(
@@ -651,6 +855,8 @@ class WindowRerankSelector:
                             delta_vs_price_only=float(best_row["mean_daily_profit"] - price_only.mean_daily_profit),
                             used_trade_gate=gate_enabled,
                             gate_min_probability=gate_min_prob if gate_enabled else None,
+                            used_day_risk_gate=day_risk_enabled,
+                            day_risk_threshold=float(best_row.get("day_risk_threshold", 0.0)) if day_risk_enabled else None,
                         )
                     )
 
@@ -680,12 +886,39 @@ class WindowRerankSelector:
         best_window: WindowRerankResult | None,
         best_hybrid: WindowRerankResult | None,
     ) -> tuple[str, float]:
+        """选择最终提交模式。
+
+        `window_rerank` 和 `hybrid_residual` 的自由度明显高于 price-only：
+        它们在同一条价格预测曲线上额外学习“哪个窗口更赚钱”，有效样本数接近
+        日期数而不是候选窗口行数。因此验证集上的小幅领先很容易来自候选相关性、
+        单月噪声或 residual 过拟合。这里对复杂策略使用更严格的准入门槛：
+
+        - 收益必须同时满足绝对提升和相对提升；
+        - 负收益日不能超过 price-only 的容忍增量；
+        - 交易天数不能无约束增加，否则“多交易”可能只是把验证集噪声当成机会。
+
+        配置上可以用 `*_by_mode` 为 hybrid 设置比 pure rerank 更高的门槛。
+        """
         final_mode_cfg = str(get_config(self.config, "profit_pipeline.final_mode", "auto"))
-        candidates: dict[str, tuple[float, int]] = {"price_only": (price_only.mean_daily_profit, price_only.negative_profit_days)}
+        candidates: dict[str, tuple[float, int, int]] = {
+            "price_only": (
+                price_only.mean_daily_profit,
+                price_only.negative_profit_days,
+                price_only.trade_days,
+            )
+        }
         if best_window is not None:
-            candidates["window_rerank"] = (best_window.mean_daily_profit, best_window.negative_profit_days)
+            candidates["window_rerank"] = (
+                best_window.mean_daily_profit,
+                best_window.negative_profit_days,
+                best_window.trade_days,
+            )
         if best_hybrid is not None:
-            candidates["hybrid_residual"] = (best_hybrid.mean_daily_profit, best_hybrid.negative_profit_days)
+            candidates["hybrid_residual"] = (
+                best_hybrid.mean_daily_profit,
+                best_hybrid.negative_profit_days,
+                best_hybrid.trade_days,
+            )
 
         if final_mode_cfg != "auto":
             if final_mode_cfg not in candidates:
@@ -694,35 +927,53 @@ class WindowRerankSelector:
 
         conservative = bool(get_config(self.config, "profit_pipeline.final_selection.conservative_enabled", True))
         if not conservative:
-            mode, (score, _) = max(candidates.items(), key=lambda x: x[1][0])
+            mode, (score, _, _) = max(candidates.items(), key=lambda x: x[1][0])
             return mode, score
 
         min_abs = float(get_config(self.config, "profit_pipeline.final_selection.min_improvement_abs", 0.0))
         min_ratio = float(get_config(self.config, "profit_pipeline.final_selection.min_improvement_ratio", 0.0))
+        min_abs_by_mode = namespace_to_dict(get_config(self.config, "profit_pipeline.final_selection.min_improvement_abs_by_mode", {})) or {}
+        min_ratio_by_mode = namespace_to_dict(get_config(self.config, "profit_pipeline.final_selection.min_improvement_ratio_by_mode", {})) or {}
         max_neg_inc = int(get_config(self.config, "profit_pipeline.final_selection.max_negative_day_increase", 0))
+        max_neg_inc_by_mode = namespace_to_dict(get_config(self.config, "profit_pipeline.final_selection.max_negative_day_increase_by_mode", {})) or {}
+        max_trade_inc = int(get_config(self.config, "profit_pipeline.final_selection.max_trade_day_increase", 0))
+        max_trade_inc_by_mode = namespace_to_dict(get_config(self.config, "profit_pipeline.final_selection.max_trade_day_increase_by_mode", {})) or {}
         base_score = price_only.mean_daily_profit
         base_neg = price_only.negative_profit_days
+        base_trade_days = price_only.trade_days
 
-        eligible: dict[str, tuple[float, int]] = {"price_only": (base_score, base_neg)}
+        eligible: dict[str, tuple[float, int, int]] = {"price_only": (base_score, base_neg, base_trade_days)}
         for mode in ["window_rerank", "hybrid_residual"]:
             if mode not in candidates:
                 continue
-            score, neg = candidates[mode]
-            pass_abs = score >= base_score + min_abs
-            pass_ratio = score >= base_score * (1.0 + min_ratio)
-            pass_neg = neg <= base_neg + max_neg_inc
-            if pass_abs and pass_ratio and pass_neg:
-                eligible[mode] = (score, neg)
+            score, neg, trade_days = candidates[mode]
+            required_abs = float(min_abs_by_mode.get(mode, min_abs))
+            required_ratio = float(min_ratio_by_mode.get(mode, min_ratio))
+            allowed_neg_inc = int(max_neg_inc_by_mode.get(mode, max_neg_inc))
+            allowed_trade_inc = int(max_trade_inc_by_mode.get(mode, max_trade_inc))
+
+            pass_abs = score >= base_score + required_abs
+            pass_ratio = score >= base_score * (1.0 + required_ratio)
+            pass_neg = neg <= base_neg + allowed_neg_inc
+            pass_trade = trade_days <= base_trade_days + allowed_trade_inc
+            if pass_abs and pass_ratio and pass_neg and pass_trade:
+                eligible[mode] = (score, neg, trade_days)
             else:
                 self.logger.info(
-                    "保守 final selection 拒绝 %s: score=%.4f, base=%.4f, neg=%s, base_neg=%s",
+                    "保守 final selection 拒绝 %s: score=%.4f, base=%.4f, "
+                    "required_abs=%.4f, required_ratio=%.4f, neg=%s, base_neg=%s, "
+                    "trade_days=%s, base_trade_days=%s",
                     mode,
                     score,
                     base_score,
+                    required_abs,
+                    required_ratio,
                     neg,
                     base_neg,
+                    trade_days,
+                    base_trade_days,
                 )
-        mode, (score, _) = max(eligible.items(), key=lambda x: x[1][0])
+        mode, (score, _, _) = max(eligible.items(), key=lambda x: x[1][0])
         return mode, score
 
     def fit_predict_trade_gate_from_matrices(self, X_train: pd.DataFrame, target_profit: np.ndarray, X_valid: pd.DataFrame) -> tuple[np.ndarray, Any | None]:
@@ -819,9 +1070,20 @@ class WindowRerankSelector:
         pred_price: np.ndarray,
         datetime_col: str,
         gate_probability: np.ndarray | None = None,
+        day_risk_threshold: float | None = None,
     ) -> pd.DataFrame:
         gate_enabled = bool(get_config(self.config, "trade_gate.enabled", False)) and gate_probability is not None
         gate_min_prob = float(get_config(self.config, "trade_gate.min_probability", 0.55)) if gate_enabled else 0.0
+        day_risk_enabled = bool(get_config(self.config, "risk_control.enabled", True))
+        day_risk_score = None
+        min_day_risk_score = 0.0
+        if day_risk_enabled and day_risk_threshold is not None:
+            scored = add_day_risk_scores(
+                test_candidates.assign(window_pred_profit=np.asarray(window_score, dtype=float)),
+                score_col="window_pred_profit",
+            )
+            day_risk_score = scored["day_risk_score"].to_numpy(dtype=float)
+            min_day_risk_score = float(day_risk_threshold)
         return make_submission_from_window_candidates(
             test_frame=test_frame,
             test_candidate_df=test_candidates,
@@ -835,6 +1097,8 @@ class WindowRerankSelector:
             power_abs=int(self.strategy_cfg["power_abs"]),
             gate_probability=gate_probability if gate_enabled else None,
             min_gate_probability=gate_min_prob,
+            day_risk_score=day_risk_score,
+            min_day_risk_score=min_day_risk_score,
         )
 
     def _strategy_params(self) -> dict[str, Any]:

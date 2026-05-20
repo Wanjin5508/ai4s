@@ -97,6 +97,8 @@ class RefitPriceResult:
     models: dict[str, BasePriceModel]
     train_prediction: np.ndarray
     test_prediction: np.ndarray
+    component_train_predictions: dict[str, np.ndarray]
+    component_test_predictions: dict[str, np.ndarray]
 
 
 class ProfitPriceSelector:
@@ -240,7 +242,120 @@ class ProfitPriceSelector:
             models=models,
             train_prediction=train_prediction,
             test_prediction=test_prediction,
+            component_train_predictions=full_train_preds,
+            component_test_predictions=full_test_preds,
         )
+
+    def predict_oof_candidate(
+        self,
+        candidate: PriceCandidateResult,
+        dataset: DatasetBundle,
+    ) -> np.ndarray:
+        """为选中的价格 candidate 生成训练集 OOF 预测。
+
+        OOF(out-of-fold) 的目的不是提高价格模型本身，而是修正 window rerank
+        训练数据的分布。
+
+        旧逻辑中，train_candidates 使用的是：
+        1. 价格模型在 dataset.X_train / dataset.y_train 上训练；
+        2. 同一个模型再回头预测 dataset.X_train；
+        3. 用这些 in-sample 价格生成窗口候选并训练 window_profit_model。
+
+        这会带来一个结构性问题：训练候选的 price_pred_profit 来自“见过答案”的
+        价格模型，通常过于平滑、排序过于乐观；而 valid/test 候选来自真正的
+        out-of-sample 价格预测。于是 rerank 模型训练时看到的是理想化价格骨架，
+        推理时面对的是更 noisy 的价格骨架，容易把验证集小收益学成线上过拟合。
+
+        OOF 逻辑改为：
+        - 按日期把训练集切成 n 个连续 fold；
+        - 对每个 fold，用其他日期训练价格模型；
+        - 只预测该 fold；
+        - 拼回整段训练集预测。
+
+        这样每个训练时间点的价格预测都来自“没有用该时间点标签训练过”的模型。
+        它更接近 valid/test 的生成方式，因此用它构造 train_candidates 时，窗口
+        rerank 学到的是“带真实预测误差的候选窗口分布”，而不是 in-sample 幻觉。
+
+        这里使用 blocked OOF 而不是纯 expanding OOF，是因为最终测试预测会使用
+        2025 全量训练集重训；blocked OOF 在每折中使用除当前块外的其余日期，
+        既保证当前块 out-of-sample，又尽量保持训练样本量接近最终模型。
+        """
+        folds = self._build_oof_date_folds(dataset)
+        if not folds:
+            raise RuntimeError("无法生成 OOF fold，请检查 window_rerank.oof 配置和训练日期数量。")
+
+        component_oof: dict[str, np.ndarray] = {}
+        for model_name in candidate.model_names:
+            component_oof[model_name] = self._predict_oof_single_model(model_name, dataset, folds)
+
+        pred = np.zeros(len(dataset.X_train), dtype=float)
+        for model_name, weight in zip(candidate.model_names, candidate.weights):
+            pred += float(weight) * component_oof[model_name]
+
+        if not np.all(np.isfinite(pred)):
+            raise RuntimeError(f"{candidate.name} 的 OOF 预测包含非有限值。")
+
+        self.logger.info(
+            "已生成 OOF 训练预测: candidate=%s, folds=%s, rows=%s",
+            candidate.name,
+            len(folds),
+            len(pred),
+        )
+        return pred
+
+    def _build_oof_date_folds(self, dataset: DatasetBundle) -> list[tuple[np.ndarray, np.ndarray]]:
+        """按日期生成 blocked OOF folds，返回 train_idx/valid_idx。"""
+        n_folds = int(get_config(self.config, "window_rerank.oof.n_folds", 5))
+        n_folds = max(2, n_folds)
+        datetime_col = dataset.datetime_col
+        dates = pd.to_datetime(dataset.train_frame[datetime_col]).dt.date
+        unique_dates = np.array(sorted(dates.unique()))
+        if len(unique_dates) < n_folds:
+            n_folds = max(2, len(unique_dates))
+
+        fold_dates = [arr for arr in np.array_split(unique_dates, n_folds) if len(arr) > 0]
+        folds: list[tuple[np.ndarray, np.ndarray]] = []
+        all_idx = np.arange(len(dataset.train_frame))
+        for valid_dates in fold_dates:
+            valid_mask = dates.isin(set(valid_dates)).to_numpy()
+            train_idx = all_idx[~valid_mask]
+            valid_idx = all_idx[valid_mask]
+            if len(train_idx) == 0 or len(valid_idx) == 0:
+                continue
+            folds.append((train_idx, valid_idx))
+        return folds
+
+    def _predict_oof_single_model(
+        self,
+        model_name: str,
+        dataset: DatasetBundle,
+        folds: list[tuple[np.ndarray, np.ndarray]],
+    ) -> np.ndarray:
+        model_cfg = get_model_cfg_by_name(self.config, model_name, section="models")
+        params = namespace_to_dict(getattr(model_cfg, "params", {})) or {}
+        pred = np.full(len(dataset.X_train), np.nan, dtype=float)
+
+        for fold_idx, (train_idx, valid_idx) in enumerate(folds, start=1):
+            self.logger.info(
+                "OOF 价格预测: model=%s fold=%s/%s train_rows=%s valid_rows=%s",
+                model_name,
+                fold_idx,
+                len(folds),
+                len(train_idx),
+                len(valid_idx),
+            )
+            model = ModelRegistry.create(
+                model_cfg.class_key,
+                f"{model_name}_oof_{fold_idx}",
+                params=params,
+            )
+            model.fit(dataset.X_train.iloc[train_idx], dataset.y_train.iloc[train_idx])
+            pred[valid_idx] = np.asarray(model.predict(dataset.X_train.iloc[valid_idx]), dtype=float)
+
+        missing = int(np.isnan(pred).sum())
+        if missing > 0:
+            raise RuntimeError(f"{model_name} 的 OOF 预测缺失 {missing} 行。")
+        return pred
 
     def evaluate_candidate(
         self,

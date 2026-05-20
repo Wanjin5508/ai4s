@@ -295,3 +295,152 @@ hybrid-residual 对照: outputs/submissions/output_hybrid_residual.csv
 建议：优先提交 output.csv；如果 output.csv 不是 hybrid_residual，可把 output_hybrid_residual.csv 作为额外实验。
 ```
 
+
+# 引入气象数据后结果反而更差
+这个结果并不意外，但需要定位到底是哪个环节出了问题。先系统性地排查原因，再给出针对性的解决方案。
+
+## 先做诊断：气象特征是真的有害，还是引入了其他变化
+
+在加入气象特征之前，需要确认一件事：**两次实验是否除了 `weather.enabled` 之外完全一致？** 包括验证集切分、模型参数、随机种子。如果是，才能把性能下降归因于气象特征本身。
+
+---
+
+## 可能的原因分类
+
+### 原因 1：特征数量膨胀导致树模型退化（最可能）
+
+看你的配置：
+
+```yaml
+variables: [ghi, sp, t2m, tcc, tp, u100, v100]
+spatial_stats: [mean, std, min, max]
+include_daily_summary: true
+saturation:
+  enabled: true
+```
+
+每个气象变量有 4 个空间统计量（mean/std/min/max），7 个变量 × 4 = 28 个基础气象特征。加上 `include_daily_summary=true`，每个基础特征再生成 `_daily_mean`、`_daily_z`、`_daily_range_pos` 3 个，28 × 3 = 84 个。再加饱和特征（wind_capped/ghi_capped/temp_degree 等约 9 个），**气象特征总计约 120 个以上**。
+
+你原有的特征体系（时间、供需、context、rank、profile）大约是 80-100 个特征。气象特征一旦加入，特征数量翻倍，而训练样本量（约 300 天 × 96 点 ≈ 28800 行）没有变化。
+
+对于树模型，特征数量翻倍本身不是问题（树模型有特征选择能力），**但有一个具体的负面效应**：`colsample` 或 `max_features` 是按特征总数的比例抽样的。原先 `max_features=0.85` 在 100 个特征时每次分裂看 85 个，现在在 220 个特征时看 187 个，噪声特征被选中的绝对次数上升，对分裂质量有轻微但可测量的负面影响。
+
+### 原因 2：气象数据的时区/日期对齐出了问题
+
+你的配置注释写得很清楚：
+
+```yaml
+# 20250101.nc 表示 2025-01-01 发布、预测 2025-01-02。
+forecast_date_offset_days: 1
+timezone_offset_hours: 8
+```
+
+`weather.py` 的 `_build_weather_frame_for_times` 里，文件日期的计算是：
+
+```python
+file_dates = pd.date_range(
+    pd.Timestamp(min(dates)) - pd.Timedelta(days=forecast_offset),
+    pd.Timestamp(max(dates)) - pd.Timedelta(days=forecast_offset),
+    ...
+)
+```
+
+即对于目标日期 `2025-01-02`，会去读 `20250101.nc`，这是正确的。但**合并时对齐的粒度是小时**（`weather_hour_tmp = floor("h")`），而边界条件是15分钟分辨率。同一小时内4个点共享同一组气象特征，这本身没问题。
+
+**潜在风险**：如果 nc 文件的 `time` 坐标解析失败（`_valid_beijing_hours` 的 `try/except` 会静默回退到文件名日期推算），`base_time` 会是 None，此时用的是 `target_date + hour` 而非 UTC 转北京时间。如果 nc 里的 `time` 坐标是 UTC 但解析路径走错，可能产生 **8小时偏移**，导致气象特征和电价数据在时间上错位。
+
+错位的气象特征不是 0 信息，而是**负信息**——它实际上把"明天白天的天气"对应到了"今天夜间的电价"，模型可能学到反向的虚假相关。
+
+### 原因 3：空间范围太大引入噪声
+
+```yaml
+lat_bounds: [37.0, 43.5]
+lon_bounds: [97.0, 112.0]
+```
+
+这个范围的跨度是 6.5° 纬度 × 15° 经度，约 700km × 1300km，相当于整个华北加内蒙古西部的面积。蒙西的核心电网区域实际只是其中一部分。在这么大的范围内做空间均值，会把与蒙西节点电价无关的区域气象信号混入，稀释真正有用的局部气象信号。
+
+`spatial_stats` 里有 `std`，这会捕捉到空间异质性，但这个"空间异质性"并不等于"对目标节点有影响的气象信号"。
+
+### 原因 4：验证集的季节导致气象特征反而有害
+
+你的主验证集是 2025 年 1-2 月（`target_months: [1, 2]`），冬季。冬季蒙西的电价驱动因素主要是**供暖负荷和火电出力**，气象对新能源发电的影响（风速影响风电、GHI 影响光伏）在冬季相对较弱，光照时间短，光伏贡献少。如果模型在 1-2 月的数据上多了大量气象特征，却这些特征在冬季与电价的相关性本身就低，反而会引入噪声方差。
+
+这意味着气象特征对 3-9 月的预测可能有正向贡献，但测试集恰好也是 1-2 月，所以**即使气象特征在整体上有用，在目标月份上也可能无效**。
+
+---
+
+## 快速验证：确认哪个原因是主因
+
+```python
+# 在跑完实验后，检查以下几点
+
+# 1. 确认气象特征merge后的缺失率
+weather_cols = [c for c in df.columns if c.startswith('weather_')]
+print(df[weather_cols].isna().mean().sort_values(ascending=False).head(20))
+# 如果缺失率 > 20%，说明大量日期的 nc 文件没找到或合并失败
+
+# 2. 检查对齐是否正确：找一个已知的晴天，看 ghi 特征是否在白天高、夜间低
+sample = df[df['times'].dt.date == some_date][['times', 'weather_ghi_mean']]
+print(sample)
+# 如果夜间 ghi 反而高，说明有时区对齐问题
+
+# 3. 比较加入气象前后的特征重要性（用 HGB 的 feature_importances_）
+# 如果气象特征的重要性集体很低，说明它们对模型没有贡献但引入了噪声方差
+```
+
+---
+
+## 解决方案
+
+**方案 1（最优先）：验证时区对齐是否正确**
+
+在 `weather.py` 的 `_load_one_nc` 里加一个简单断言，打印第一个文件的前几行对应关系：
+
+```python
+# 临时调试：在 _build_weather_frame_for_times 末尾加
+sample = weather[weather['weather_hour_tmp'].dt.date == weather['weather_hour_tmp'].dt.date.iloc[0]]
+logger.info("气象特征样本（应白天ghi高、夜间低）:\n%s",
+            sample[['weather_hour_tmp', 'weather_ghi_mean']].to_string())
+```
+
+如果发现 ghi 在夜间时段（0-5点北京时间）有值且偏高，说明时区偏移了 8 小时，需要检查 `_valid_beijing_hours` 的回退路径。
+
+**方案 2：收紧空间范围，先用小范围实验**
+
+蒙西核心区域大致在：
+
+```yaml
+lat_bounds: [39.0, 42.0]
+lon_bounds: [106.0, 112.0]
+```
+
+先用这个更小的范围重跑，如果性能恢复，说明空间噪声是主因，之后可以逐步扩大范围做消融实验。
+
+**方案 3：减少气象特征数量，做特征筛选**
+
+有两个快速做法：
+
+第一，关闭 `include_daily_summary` 和 `saturation`，只保留最核心的逐小时气象特征：
+
+```yaml
+weather:
+  spatial_stats: [mean]          # 先只用均值，去掉std/min/max
+  include_daily_summary: false   # 关掉日汇总，减少特征数量
+  saturation:
+    enabled: false               # 先关掉，验证基础气象是否有用
+```
+
+第二，训练完后看特征重要性，只保留重要性排名前 10-15 位的气象特征，其余设为不使用。
+
+**方案 4：对气象特征做单独的贡献验证（消融实验）**
+
+这是最稳健的诊断方式。在验证集上，只改变 `weather.enabled`，保持其他一切不变，分别跑：
+
+- `weather.enabled: false` → 基准分
+- 只加 `weather_wind100_speed_mean`（最相关，影响风电）
+- 只加 `weather_ghi_mean`（影响光伏）
+- 只加 `weather_t2m_c_mean`（影响负荷）
+- 全部气象特征
+
+如果单个气象变量能带来正向贡献，而全部特征反而有害，说明是特征数量膨胀或多重共线性的问题，而不是气象特征本质上无效。

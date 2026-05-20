@@ -6,6 +6,7 @@
 - 构建训练/验证 DatasetBundle；
 - 构建 rolling validation 数据集，用于收益导向模型选择的稳定性评估；
 - 构建全量训练集和测试集推理所需的数据；
+- 在特征工程前过滤训练集不完整日期；
 - 保证价格画像不泄漏验证集标签；
 - 保证验证集和测试集复用训练集 fill_values。
 """
@@ -16,10 +17,12 @@ from dataclasses import dataclass
 
 import pandas as pd
 
+from ..utils.config_utils import get_config
 from .cleaner import DataCleaner
 from .feature_engineering import FeatureEngineer
 from .loader import DataLoader
 from .splitter import DatasetBundle, TimeSeriesSplitter
+from .weather import WeatherFeatureBuilder
 
 
 @dataclass
@@ -39,12 +42,15 @@ class DataPipeline:
         self.config = config
         self.loader = DataLoader(config)
         self.cleaner = DataCleaner(config)
+        self.weather = WeatherFeatureBuilder(config)
         self.feature_engineer = FeatureEngineer(config)
         self.splitter = TimeSeriesSplitter(config)
 
     def build_validation_dataset(self) -> DatasetBundle:
         raw_train = self.loader.load_training_data()
         clean_train = self.cleaner.clean(raw_train, require_target=True)
+        clean_train = self.filter_complete_days(clean_train, dataset_name="train", policy="drop")
+        clean_train = self.weather.add_weather_features(clean_train)
         base_train = self.feature_engineer.build_basic_features(clean_train)
         train_part, valid_part = self.splitter.split_frames_by_complete_days(base_train)
         return self._make_dataset_bundle(train_part, valid_part, fold_name="single_holdout")
@@ -62,9 +68,71 @@ class DataPipeline:
         """
         raw_train = self.loader.load_training_data()
         clean_train = self.cleaner.clean(raw_train, require_target=True)
+        clean_train = self.filter_complete_days(clean_train, dataset_name="train", policy="drop")
+        clean_train = self.weather.add_weather_features(clean_train)
         base_train = self.feature_engineer.build_basic_features(clean_train)
         folds = self.splitter.split_frames_by_rolling_windows(base_train)
         return [self._make_dataset_bundle(train_part, valid_part, fold_name=fold_name) for fold_name, train_part, valid_part in folds]
+
+    def filter_complete_days(
+        self,
+        df: pd.DataFrame,
+        dataset_name: str,
+        policy: str | None = None,
+    ) -> pd.DataFrame:
+        """在特征工程前处理非完整日期。
+
+        为什么必须前置：
+        本项目大量特征是按“日”计算的，包括 daily mean、daily z、daily rank、
+        top/bottom8 标记，以及历史价格 profile。如果某天只有 1、79 或 95 个点：
+        - daily mean/std 会基于残缺曲线，不能代表真实日内结构；
+        - daily rank/top8 会把缺失日错误地压缩排序，窗口候选学习到的高低点位置
+          会偏移；
+        - price_profile 按 slot 聚合时会把缺点日期的局部样本当成完整日期使用，
+          对只有一年数据的小样本场景尤其容易污染月份/slot 画像；
+        - 策略回测会跳过非 96 点日期，但逐点价格模型若已经吃过这些行，
+          训练目标和最终策略收益口径就不一致。
+
+        因此训练集默认 drop 非完整日期；测试集默认 error，因为提交文件必须覆盖
+        每个测试日 96 个点，静默跳过会直接造成 output.csv 行数或日期错位。
+        """
+        if not bool(get_config(self.config, "data.complete_day_filter.enabled", True)):
+            return df
+
+        datetime_col = self.config.data.datetime_col
+        points_per_day = int(get_config(self.config, "data.complete_day_filter.points_per_day", 96))
+        if policy is None:
+            key = "test_policy" if dataset_name == "test" else "train_policy"
+            policy = str(get_config(self.config, f"data.complete_day_filter.{key}", "drop"))
+
+        output = df.copy()
+        output[datetime_col] = pd.to_datetime(output[datetime_col])
+        output["date_tmp"] = output[datetime_col].dt.date
+        day_counts = output.groupby("date_tmp").size()
+        incomplete = day_counts[day_counts != points_per_day]
+
+        if len(incomplete) == 0:
+            return output.drop(columns=["date_tmp"])
+
+        detail = {str(k): int(v) for k, v in incomplete.items()}
+        if policy == "drop":
+            keep_dates = set(day_counts[day_counts == points_per_day].index)
+            before_rows = len(output)
+            output = output[output["date_tmp"].isin(keep_dates)].drop(columns=["date_tmp"]).reset_index(drop=True)
+            self.loader.logger.info(
+                "%s 非完整日期已过滤: days=%s, rows_removed=%s, detail=%s",
+                dataset_name,
+                len(incomplete),
+                before_rows - len(output),
+                detail,
+            )
+            return output
+        if policy == "error":
+            raise ValueError(f"{dataset_name} 存在非完整日期，无法安全生成特征/提交: {detail}")
+        if policy == "keep":
+            self.loader.logger.warning("%s 存在非完整日期但按配置保留: %s", dataset_name, detail)
+            return output.drop(columns=["date_tmp"])
+        raise ValueError(f"未知 complete_day_filter policy: {policy}")
 
     def _make_dataset_bundle(
         self,
@@ -107,6 +175,8 @@ class DataPipeline:
     def build_full_train_and_test(self) -> FullTrainTestBundle:
         raw_train = self.loader.load_training_data()
         clean_train = self.cleaner.clean(raw_train, require_target=True)
+        clean_train = self.filter_complete_days(clean_train, dataset_name="train", policy="drop")
+        clean_train = self.weather.add_weather_features(clean_train)
         train_full = self.feature_engineer.build_basic_features(clean_train)
 
         # 全量重训阶段：可以使用所有训练集拟合价格画像。
@@ -115,6 +185,8 @@ class DataPipeline:
 
         raw_test = self.loader.load_test_data()
         clean_test = self.cleaner.clean(raw_test, require_target=False)
+        clean_test = self.filter_complete_days(clean_test, dataset_name="test", policy="error")
+        clean_test = self.weather.add_weather_features(clean_test)
         test_full = self.feature_engineer.build_basic_features(clean_test)
         test_full = self.feature_engineer.apply_price_profile(test_full, profile_full)
 

@@ -6,6 +6,11 @@
 - 避免把同一天的 96 个点拆到训练集和验证集两侧；
 - 可选生成 rolling / walk-forward 验证折，用于收益导向模型选择的稳定性评估；
 - 保存训练、验证、特征列、填充值和价格画像等信息。
+
+注意：
+- 完整日过滤必须发生在 DataPipeline 的特征工程之前；
+- 本模块只负责按日期切分，不应承担清洗残缺日期的主要职责；
+- 如果残缺日期先进入 daily z/rank 或 price_profile，再在这里切掉，污染已经发生。
 """
 
 from __future__ import annotations
@@ -44,7 +49,26 @@ class TimeSeriesSplitter:
         self,
         df: pd.DataFrame,
     ) -> tuple[pd.DataFrame, pd.DataFrame]:
-        """保留原始单折切分：最后 validation_ratio 的完整日期作为验证集。"""
+        """构建主验证集。
+
+        默认兼容旧行为：最后 validation_ratio 的日期作为验证集。
+
+        当 split.validation_strategy=target_months 时，使用指定月份作为验证集。
+        本赛题测试集是 2026 年 1-2 月，因此用 2025 年 1-2 月做主验证集，
+        会比年底 holdout 更贴近线上分布。
+        """
+        strategy = str(get_config(self.config, "split.validation_strategy", "tail_ratio"))
+        if strategy == "tail_ratio":
+            return self._split_by_tail_ratio(df)
+        if strategy == "target_months":
+            return self._split_by_target_months(df)
+        raise ValueError(f"未知 split.validation_strategy: {strategy}")
+
+    def _split_by_tail_ratio(
+        self,
+        df: pd.DataFrame,
+    ) -> tuple[pd.DataFrame, pd.DataFrame]:
+        """保留原始单折切分：最后 validation_ratio 的日期作为验证集。"""
         datetime_col = self.config.data.datetime_col
         val_ratio = float(self.config.split.validation_ratio)
 
@@ -65,6 +89,55 @@ class TimeSeriesSplitter:
         valid_dates = set(dates[-n_val_days:])
 
         return self._slice_by_dates(output, train_dates, valid_dates)
+
+    def _split_by_target_months(
+        self,
+        df: pd.DataFrame,
+    ) -> tuple[pd.DataFrame, pd.DataFrame]:
+        """按目标月份构建季节匹配验证集。
+
+        该模式不是严格 walk-forward；它用于模型/阈值选择时对齐测试集月份分布。
+        最终提交仍会用全量训练集重训，因此主验证集更应该回答：
+        “这个模型在 1-2 月这种季节结构下能否赚钱？”
+        """
+        datetime_col = self.config.data.datetime_col
+        output = df.copy().sort_values(datetime_col).reset_index(drop=True)
+        output["date_tmp"] = pd.to_datetime(output[datetime_col]).dt.date
+        output["month_tmp"] = pd.to_datetime(output[datetime_col]).dt.month
+
+        target_months = list(get_config(self.config, "split.target_months", [1, 2]))
+        target_months = {int(m) for m in target_months}
+        if not target_months:
+            raise ValueError("split.target_months 不能为空。")
+
+        valid_mask = output["month_tmp"].isin(target_months)
+
+        if bool(get_config(self.config, "split.validation_complete_days_only", True)):
+            points_per_day = int(get_config(self.config, "backtest.strategy_params.points_per_day", 96))
+            day_counts = output.groupby("date_tmp").size()
+            complete_days = set(day_counts[day_counts == points_per_day].index)
+            valid_mask = valid_mask & output["date_tmp"].isin(complete_days)
+
+        valid_dates = set(output.loc[valid_mask, "date_tmp"].unique())
+        train_policy = str(get_config(self.config, "split.target_month_train_policy", "exclude_target_months"))
+        if train_policy == "exclude_target_months":
+            train_mask = ~output["month_tmp"].isin(target_months)
+        elif train_policy == "exclude_validation_days":
+            train_mask = ~output["date_tmp"].isin(valid_dates)
+        else:
+            raise ValueError(f"未知 split.target_month_train_policy: {train_policy}")
+        train_dates = set(output.loc[train_mask, "date_tmp"].unique())
+
+        min_train_days = int(get_config(self.config, "split.min_train_days", 180))
+        if len(valid_dates) == 0:
+            raise ValueError(f"target_months={sorted(target_months)} 没有生成验证日期。")
+        if len(train_dates) < min_train_days:
+            raise ValueError(
+                f"target_months 切分后训练日期不足: {len(train_dates)} < {min_train_days}。"
+            )
+
+        sliced = self._slice_by_dates(output, train_dates, valid_dates)
+        return tuple(part.drop(columns=["month_tmp"], errors="ignore") for part in sliced)
 
     def split_frames_by_rolling_windows(
         self,

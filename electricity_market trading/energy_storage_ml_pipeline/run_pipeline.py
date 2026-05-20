@@ -19,6 +19,7 @@ from __future__ import annotations
 
 from dataclasses import asdict
 from pathlib import Path
+import re
 
 import numpy as np
 import pandas as pd
@@ -266,6 +267,20 @@ def run_profit_pipeline(config, algorithm: str) -> None:
         submission_filename="output_price_only.csv" if do_window else "output.csv",
     )
 
+    strategy_exports = run_strategy_experiment_exports(
+        config=config,
+        exporter=exporter,
+        price_selector=price_selector,
+        price_result=price_result,
+        full_bundle=full_bundle,
+        best_price=best_price,
+        best_refit=refit_price,
+        best_submission=price_only_submission,
+        logger=logger,
+    )
+    if strategy_exports:
+        logger.info("策略层实验导出完成: %s 个 backbone", len(strategy_exports))
+
     if not do_window:
         logger.info("v2_price_only 管线运行完成。")
         return
@@ -385,6 +400,385 @@ def run_profit_pipeline(config, algorithm: str) -> None:
 
     exporter.export_power_submission(main_submission, "output.csv")
     logger.info("收益导向管线运行完成。最终提交: outputs/submissions/output.csv")
+
+
+def run_strategy_experiment_exports(
+    config,
+    exporter: ExperimentExporter,
+    price_selector: ProfitPriceSelector,
+    price_result,
+    full_bundle,
+    best_price,
+    best_refit,
+    best_submission: pd.DataFrame,
+    logger,
+) -> dict[str, dict[str, pd.DataFrame]]:
+    """导出 A/B/C 策略层实验产物。
+
+    这个阶段只在 `strategy_experiments.enabled=true` 时运行，默认不改变主提交
+    `output.csv`。目标是把 18_5500 策略分析中的前三类实验工程化：
+
+    A. 多 backbone price-only 提交：同一份 full train/test 下导出多个价格候选；
+    B. top-percent trade filter：只保留高置信交易日，其余日期 power 置零；
+    C. day-level ensemble：每天在多个 backbone 策略之间选择置信度最高的一份。
+
+    所有产物都通过 ExperimentExporter 进入 experiment 目录，便于线上分数回填。
+    """
+    if not bool(get_config(config, "strategy_experiments.enabled", False)):
+        return {}
+
+    candidate_list = select_strategy_experiment_candidates(config, price_result.candidates, best_price)
+    if not candidate_list:
+        logger.warning("strategy_experiments 已启用，但没有可导出的候选。")
+        return {}
+
+    logger.info("运行策略层 A/B/C 实验导出，候选数=%s", len(candidate_list))
+    exported: dict[str, dict[str, pd.DataFrame]] = {}
+
+    for candidate in candidate_list:
+        safe_name = safe_filename(candidate.name)
+        if candidate.name == best_price.name:
+            test_pred = np.asarray(best_refit.test_prediction, dtype=float)
+            submission = best_submission.copy()
+        else:
+            logger.info("策略实验全量重训候选: %s", candidate.name)
+            refit = price_selector.refit_candidate(
+                candidate=candidate,
+                bundle=full_bundle,
+                save_dir=None,
+            )
+            test_pred = np.asarray(refit.test_prediction, dtype=float)
+            submission = build_price_only_submission(
+                config=config,
+                test_frame=full_bundle.test_frame,
+                test_pred=test_pred,
+                threshold=float(candidate.best_threshold),
+            )
+
+        if bool(get_config(config, "strategy_experiments.multi_backbone.export_submissions", True)):
+            exporter.export_power_submission(submission, f"output_backbone_{safe_name}.csv")
+
+        diagnostics = build_daily_strategy_diagnostics(
+            config=config,
+            test_frame=full_bundle.test_frame,
+            test_pred=test_pred,
+            threshold=float(candidate.best_threshold),
+            candidate_name=candidate.name,
+        )
+        exporter.export_dataframe(diagnostics, "reports", f"strategy_daily_{safe_name}.csv")
+
+        exported[candidate.name] = {
+            "submission": submission,
+            "diagnostics": diagnostics,
+        }
+
+    if bool(get_config(config, "strategy_experiments.top_percent.enabled", False)):
+        export_top_percent_variants(config, exporter, exported)
+
+    if bool(get_config(config, "strategy_experiments.day_ensemble.enabled", False)):
+        export_day_ensemble_variants(config, exporter, exported)
+
+    summary = build_strategy_experiment_summary(exported)
+    exporter.export_dataframe(summary, "reports", "strategy_experiment_summary.csv")
+    return exported
+
+
+def select_strategy_experiment_candidates(config, candidates: list, best_price) -> list:
+    """按配置选择 A/C 实验要导出的 price backbone 候选。"""
+    by_name = {candidate.name: candidate for candidate in candidates}
+    selected = []
+    seen = set()
+
+    if bool(get_config(config, "strategy_experiments.multi_backbone.include_best", True)):
+        selected.append(best_price)
+        seen.add(best_price.name)
+
+    for name in list(get_config(config, "strategy_experiments.multi_backbone.names", [])):
+        if name in by_name and name not in seen:
+            selected.append(by_name[name])
+            seen.add(name)
+
+    top_k = int(get_config(config, "strategy_experiments.multi_backbone.top_k", 0))
+    if top_k > 0:
+        for candidate in candidates[:top_k]:
+            if candidate.name not in seen:
+                selected.append(candidate)
+                seen.add(candidate.name)
+
+    return selected
+
+
+def build_price_only_submission(config, test_frame: pd.DataFrame, test_pred, threshold: float) -> pd.DataFrame:
+    """生成 price-only 策略明细，不做文件导出。"""
+    datetime_col = config.data.datetime_col
+    prediction_col = config.backtest.prediction_col
+    strategy_params = namespace_to_dict(config.backtest.strategy_params) or {}
+    strategy_input = pd.DataFrame({datetime_col: test_frame[datetime_col].values, prediction_col: test_pred})
+    strategy = FixedWindowDailySpreadStrategy(
+        datetime_col=datetime_col,
+        prediction_col=prediction_col,
+        points_per_day=int(strategy_params.get("points_per_day", 96)),
+        charge_window_size=int(strategy_params.get("charge_window_size", 8)),
+        discharge_window_size=int(strategy_params.get("discharge_window_size", 8)),
+        power_abs=int(strategy_params.get("power_abs", 1000)),
+        min_predicted_profit=float(threshold),
+    )
+    return strategy.generate_actions(strategy_input)
+
+
+def build_daily_strategy_diagnostics(
+    config,
+    test_frame: pd.DataFrame,
+    test_pred,
+    threshold: float,
+    candidate_name: str,
+) -> pd.DataFrame:
+    """计算测试集每一天的策略置信度诊断。
+
+    这些诊断不使用真实价格，可直接用于提交阶段：
+    - predicted_day_profit: 该模型预测曲线下的最优窗口收益；
+    - top2_margin: 最优窗口和次优窗口的预测收益差；
+    - margin_ratio: margin / abs(predicted_day_profit)；
+    - confidence_score: top-percent filter 和 day ensemble 使用的默认置信度。
+    """
+    datetime_col = config.data.datetime_col
+    strategy_params = namespace_to_dict(config.backtest.strategy_params) or {}
+    points_per_day = int(strategy_params.get("points_per_day", 96))
+    charge_window_size = int(strategy_params.get("charge_window_size", 8))
+    discharge_window_size = int(strategy_params.get("discharge_window_size", 8))
+    power_abs = int(strategy_params.get("power_abs", 1000))
+
+    tmp = pd.DataFrame({datetime_col: pd.to_datetime(test_frame[datetime_col].values), "pred_price": test_pred})
+    tmp = tmp.sort_values(datetime_col).reset_index(drop=True)
+    tmp["date"] = tmp[datetime_col].dt.date
+
+    records = []
+    for date, group in tmp.groupby("date", sort=True):
+        prices = group["pred_price"].to_numpy(dtype=float)
+        if len(prices) != points_per_day:
+            continue
+
+        window_df = enumerate_daily_window_profits(
+            prices=prices,
+            points_per_day=points_per_day,
+            charge_window_size=charge_window_size,
+            discharge_window_size=discharge_window_size,
+            power_abs=power_abs,
+        )
+        if len(window_df) == 0:
+            continue
+        best = window_df.iloc[0]
+        second_profit = float(window_df.iloc[1]["predicted_profit"]) if len(window_df) > 1 else 0.0
+        best_profit = float(best["predicted_profit"])
+        margin = best_profit - second_profit
+        margin_ratio = margin / (abs(best_profit) + 1e-6)
+        should_trade = best_profit > float(threshold)
+        confidence_score = best_profit * max(margin_ratio, 0.0) if should_trade else 0.0
+
+        records.append(
+            {
+                "candidate_name": candidate_name,
+                "date": date,
+                "predicted_day_profit": best_profit,
+                "second_best_profit": second_profit,
+                "top2_margin": margin,
+                "margin_ratio": margin_ratio,
+                "confidence_score": confidence_score,
+                "threshold": float(threshold),
+                "should_trade_by_threshold": bool(should_trade),
+                "best_charge_start": int(best["tc"]),
+                "best_discharge_start": int(best["td"]),
+                "mean_pred_price": float(np.mean(prices)),
+                "std_pred_price": float(np.std(prices)),
+                "min_pred_price": float(np.min(prices)),
+                "max_pred_price": float(np.max(prices)),
+            }
+        )
+
+    return pd.DataFrame(records)
+
+
+def enumerate_daily_window_profits(
+    prices: np.ndarray,
+    points_per_day: int,
+    charge_window_size: int,
+    discharge_window_size: int,
+    power_abs: int,
+) -> pd.DataFrame:
+    prices = np.asarray(prices, dtype=float)
+    if len(prices) != int(points_per_day):
+        return pd.DataFrame(columns=["tc", "td", "predicted_profit"])
+
+    cumsum = np.concatenate([[0.0], np.cumsum(prices)])
+    charge_window_sum = cumsum[charge_window_size:] - cumsum[:-charge_window_size]
+    discharge_window_sum = cumsum[discharge_window_size:] - cumsum[:-discharge_window_size]
+
+    rows = []
+    max_charge_start = points_per_day - charge_window_size - discharge_window_size
+    max_discharge_start = points_per_day - discharge_window_size
+    for tc in range(0, max_charge_start + 1):
+        first_discharge_start = tc + charge_window_size
+        for td in range(first_discharge_start, max_discharge_start + 1):
+            profit = float(power_abs) * (
+                float(discharge_window_sum[td]) - float(charge_window_sum[tc])
+            )
+            rows.append({"tc": int(tc), "td": int(td), "predicted_profit": profit})
+    return pd.DataFrame(rows).sort_values("predicted_profit", ascending=False).reset_index(drop=True)
+
+
+def export_top_percent_variants(config, exporter: ExperimentExporter, exported: dict[str, dict[str, pd.DataFrame]]) -> None:
+    """导出 B 实验：只交易置信度排名靠前的日期。"""
+    percents = list(get_config(config, "strategy_experiments.top_percent.keep_percents", [60, 70, 80, 90, 100]))
+    metric = str(get_config(config, "strategy_experiments.top_percent.metric", "confidence_score"))
+
+    records = []
+    for candidate_name, payload in exported.items():
+        submission = payload["submission"]
+        diagnostics = payload["diagnostics"]
+        if len(diagnostics) == 0 or metric not in diagnostics.columns:
+            continue
+        for percent in percents:
+            filtered, keep_dates = filter_submission_by_top_percent(
+                config=config,
+                submission=submission,
+                diagnostics=diagnostics,
+                percent=float(percent),
+                metric=metric,
+            )
+            safe_name = safe_filename(candidate_name)
+            filename = f"output_top{int(percent):03d}_{safe_name}.csv"
+            exporter.export_power_submission(filtered, filename)
+            records.append(
+                {
+                    "candidate_name": candidate_name,
+                    "filename": filename,
+                    "keep_percent": float(percent),
+                    "metric": metric,
+                    "kept_days": len(keep_dates),
+                    "total_days": int(diagnostics["date"].nunique()),
+                    "nonzero_rows": int((filtered["power"] != 0).sum()),
+                }
+            )
+
+    if records:
+        exporter.export_dataframe(pd.DataFrame(records), "reports", "strategy_top_percent_exports.csv")
+
+
+def filter_submission_by_top_percent(
+    config,
+    submission: pd.DataFrame,
+    diagnostics: pd.DataFrame,
+    percent: float,
+    metric: str,
+) -> tuple[pd.DataFrame, set]:
+    datetime_col = config.data.datetime_col
+    total_days = int(diagnostics["date"].nunique())
+    keep_n = int(np.ceil(total_days * max(0.0, min(float(percent), 100.0)) / 100.0))
+    ranked = diagnostics.sort_values(metric, ascending=False)
+    keep_dates = set(ranked.head(keep_n)["date"].tolist())
+
+    output = submission.copy()
+    output[datetime_col] = pd.to_datetime(output[datetime_col])
+    date_series = output[datetime_col].dt.date
+    output.loc[~date_series.isin(keep_dates), "power"] = 0
+    return output, keep_dates
+
+
+def export_day_ensemble_variants(config, exporter: ExperimentExporter, exported: dict[str, dict[str, pd.DataFrame]]) -> None:
+    """导出 C 实验：每天选择置信度最高的 backbone 策略。"""
+    metric = str(get_config(config, "strategy_experiments.day_ensemble.metric", "confidence_score"))
+    keep_percents = list(get_config(config, "strategy_experiments.day_ensemble.keep_percents", [100]))
+    if len(exported) < 2:
+        return
+
+    ensemble, selection = build_day_ensemble_submission(config, exported, metric=metric)
+    exporter.export_dataframe(selection, "reports", "strategy_day_ensemble_selection.csv")
+
+    pseudo_diag = selection.rename(columns={"selected_confidence": metric})[["date", metric]].copy()
+    for percent in keep_percents:
+        filtered, keep_dates = filter_submission_by_top_percent(
+            config=config,
+            submission=ensemble,
+            diagnostics=pseudo_diag,
+            percent=float(percent),
+            metric=metric,
+        )
+        filename = f"output_day_ensemble_top{int(percent):03d}.csv"
+        exporter.export_power_submission(filtered, filename)
+
+    exporter.export_power_submission(ensemble, "output_day_ensemble.csv")
+
+
+def build_day_ensemble_submission(
+    config,
+    exported: dict[str, dict[str, pd.DataFrame]],
+    metric: str,
+) -> tuple[pd.DataFrame, pd.DataFrame]:
+    datetime_col = config.data.datetime_col
+    all_diag = []
+    for candidate_name, payload in exported.items():
+        diag = payload["diagnostics"].copy()
+        if metric not in diag.columns:
+            continue
+        diag["candidate_name"] = candidate_name
+        all_diag.append(diag)
+    if not all_diag:
+        raise ValueError(f"day ensemble 找不到 metric={metric} 的 diagnostics。")
+
+    diag_all = pd.concat(all_diag, axis=0, ignore_index=True)
+    selected = (
+        diag_all.sort_values(["date", metric], ascending=[True, False])
+        .groupby("date", as_index=False)
+        .head(1)
+        .reset_index(drop=True)
+    )
+
+    outputs = []
+    records = []
+    for _, row in selected.iterrows():
+        candidate_name = row["candidate_name"]
+        submission = exported[candidate_name]["submission"].copy()
+        submission[datetime_col] = pd.to_datetime(submission[datetime_col])
+        day = row["date"]
+        day_rows = submission[submission[datetime_col].dt.date == day].copy()
+        outputs.append(day_rows)
+        records.append(
+            {
+                "date": day,
+                "selected_candidate": candidate_name,
+                "selected_confidence": float(row[metric]),
+                "predicted_day_profit": float(row.get("predicted_day_profit", np.nan)),
+                "top2_margin": float(row.get("top2_margin", np.nan)),
+                "margin_ratio": float(row.get("margin_ratio", np.nan)),
+            }
+        )
+
+    if not outputs:
+        raise ValueError("day ensemble 没有生成任何日期。")
+    ensemble = pd.concat(outputs, axis=0).sort_values(datetime_col).reset_index(drop=True)
+    return ensemble, pd.DataFrame(records)
+
+
+def build_strategy_experiment_summary(exported: dict[str, dict[str, pd.DataFrame]]) -> pd.DataFrame:
+    rows = []
+    for candidate_name, payload in exported.items():
+        submission = payload["submission"]
+        diagnostics = payload["diagnostics"]
+        rows.append(
+            {
+                "candidate_name": candidate_name,
+                "days": int(diagnostics["date"].nunique()) if len(diagnostics) else 0,
+                "mean_predicted_day_profit": float(diagnostics["predicted_day_profit"].mean()) if len(diagnostics) else 0.0,
+                "mean_top2_margin": float(diagnostics["top2_margin"].mean()) if len(diagnostics) else 0.0,
+                "mean_confidence_score": float(diagnostics["confidence_score"].mean()) if len(diagnostics) else 0.0,
+                "nonzero_rows": int((submission["power"] != 0).sum()) if "power" in submission.columns else 0,
+            }
+        )
+    return pd.DataFrame(rows)
+
+
+def safe_filename(name: str) -> str:
+    return re.sub(r"[^A-Za-z0-9_.-]+", "_", str(name)).strip("_")
 
 
 def export_price_and_price_only_submission(

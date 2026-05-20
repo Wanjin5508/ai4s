@@ -68,7 +68,7 @@ weather:
   # 粗略蒙西范围，用于减少大范围天气噪声；后续可根据 nc 网格和业务区域继续收紧。
   lat_bounds: [37.0, 43.5]
   lon_bounds: [97.0, 112.0]
-  spatial_stats: [mean] # [mean, median, max, min]
+  spatial_stats: [max, min] # [mean, median, max, min]
 
   # 关闭 daily summary，避免天气特征从 20+ 膨胀到 100+，
   # 也减少模型学习“某天整体天气形状”的小样本过拟合。
@@ -93,9 +93,17 @@ competition_features:
     - 实际值
 
 feature_engineering:
+  bidding_space_features:
+    # bidding_space_pred 始终使用攻略公式：
+    # load - wind_solar - hydro + tie - non_market。
+    # legacy_supply_demand_gap 是历史特征名，可显式选择旧实验口径。
+    # - guide_alias: 等于 bidding_space_pred，保持攻略口径；
+    # - old: load - wind_solar - hydro - tie - non_market，恢复 002 高分时期的旧符号假设。
+    legacy_supply_demand_gap_mode: old  # guide_alias / old
+
   tie_direction_features:
     # 新增联络线方向特征必须显式受配置控制。代码默认关闭，保证旧实验归档配置可复现。
-    enabled: true
+    enabled: false
     # 备选符号口径：假设正联络线代表外部输入，作为模型对照特征，不命名为竞价空间。
     include_minus_bidding_space: true
     # 攻略口径与备选口径之差，等于 2 * 联络线预测值，保留有符号方向。
@@ -110,7 +118,7 @@ split:
   # 测试集是 2026-01-01 至 2026-02-28。主验证集用 2025 年 1-2 月，
   # 比默认年底 holdout 更贴近线上分布；最终提交仍会用 2025 全量数据重训。
   validation_strategy: target_months  # tail_ratio / target_months
-  target_months: [12]
+  target_months: [1, 2]
   target_month_train_policy: exclude_target_months  # exclude_target_months / exclude_validation_days
   validation_complete_days_only: true
   min_train_days: 180
@@ -150,13 +158,13 @@ profit_pipeline:
   # - v2_price_only: v2，按验证集套利收益选择价格模型/融合模型，只导出 price-only
   # - v3_window_rerank: v3，在 v2 backbone 上增加 pure window rerank
   # - v3_1_hybrid_rerank: v3.1，增加 residual hybrid rerank，并自动选择主提交
-  algorithm: v3_window_rerank
-  final_mode: window_rerank  # auto / price_only / window_rerank / hybrid_residual
+  algorithm: v2_price_only
+  final_mode: auto  # auto / price_only / window_rerank / hybrid_residual
 
   # A. rolling / walk-forward validation。默认关闭以节省训练时间；正式提交前建议打开做稳定性重排。
   validation:
     rolling:
-      enabled: true
+      enabled: false
       # 当前测试集是 1-2 月，主选择指标应以 target_months holdout 为准；
       # rolling 保留为稳定性报告，避免年底窗口覆盖季节匹配验证集。
       use_for_selection: false
@@ -242,6 +250,36 @@ trade_gate:
 # 若低置信度交易日容易亏损，该 gate 会减少交易天数以控制回撤。
 risk_control:
   enabled: true
+
+# ============================================================
+# 策略层 A/B/C 实验。默认关闭，不影响 v2_price_only 主流程复现。
+# ============================================================
+strategy_experiments:
+  enabled: true
+
+  # A. 多 backbone price-only 导出。用于恢复强基线并生成 B/C 的输入候选。
+  multi_backbone:
+    include_best: true
+    top_k: 0
+    names:
+      - gbr_fast_current
+      - extra_trees
+      - safe_sklearn_voting
+      - blend_top2_70_30
+      - blend_top2_equal
+    export_submissions: true
+
+  # B. 只交易高置信日期。不会改主 output.csv，只额外导出 output_topXXX_*.csv。
+  top_percent:
+    enabled: true
+    metric: predicted_day_profit  # confidence_score / predicted_day_profit / top2_margin / margin_ratio
+    keep_percents: [ 80, 90, 100]
+
+  # C. day-level ensemble：每天在多个 backbone 策略中选置信度最高的一份。
+  day_ensemble:
+    enabled: false
+    metric: confidence_score
+    keep_percents: [80, 90, 100]
 
 # ============================================================
 # 价格预测模型候选。新增模型时：

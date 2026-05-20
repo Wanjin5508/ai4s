@@ -54,8 +54,8 @@ class TimeSeriesSplitter:
         默认兼容旧行为：最后 validation_ratio 的日期作为验证集。
 
         当 split.validation_strategy=target_months 时，使用指定月份作为验证集。
-        本赛题测试集是 2026 年 1-2 月，因此用 2025 年 1-2 月做主验证集，
-        会比年底 holdout 更贴近线上分布。
+        例如 target_months=[12] 表示用 2025 年 12 月做主验证集；
+        target_months=[1, 2] 表示用 2025 年 1-2 月做季节匹配验证集。
         """
         strategy = str(get_config(self.config, "split.validation_strategy", "tail_ratio"))
         if strategy == "tail_ratio":

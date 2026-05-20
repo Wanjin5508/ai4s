@@ -14,6 +14,7 @@ from __future__ import annotations
 from dataclasses import asdict, is_dataclass
 from datetime import datetime
 from pathlib import Path
+import hashlib
 import json
 import shutil
 from typing import TYPE_CHECKING, Any
@@ -110,6 +111,7 @@ class ExperimentExporter:
             f"- 导出策略文件 `{filename}`: rows={len(output)}, "
             f"legacy=`{legacy_path}`, archive=`{archive_path}`"
         )
+        self._export_submission_duplicate_report(output, filename)
 
     def export_dataframe(self, df: pd.DataFrame, subdir: str, filename: str) -> None:
         directory = self._resolve_dir(subdir)
@@ -193,6 +195,145 @@ class ExperimentExporter:
     def _append_experiment_log(self, line: str) -> None:
         with self.experiment_log_path.open("a", encoding="utf-8") as f:
             f.write(line + "\n")
+
+    def _export_submission_duplicate_report(self, output: pd.DataFrame, filename: str) -> None:
+        """检查当前提交文件是否与历史提交重复或高度相似。
+
+        竞赛提交的真实得分只由 `power` 和隐藏真实价格决定；`实时价格` 主要用于
+        复盘。因此本报告同时给出：
+        - exact_duplicate: times / 实时价格 / power 三列完全一致；
+        - power_duplicate: times / power 完全一致，即使预测价格不同，通常也不值得重复提交；
+        - power_diff_rows / price_mae: 近似重复程度。
+
+        报告只提示，不阻止导出，避免影响复现实验或手动提交策略。
+        """
+        history_files = self._iter_historical_submission_files(current_filename=filename)
+        if not history_files:
+            return
+
+        current = self._normalize_submission_frame(output)
+        current_full_hash = self._hash_submission_frame(current, ["times", "实时价格", "power"])
+        current_power_hash = self._hash_submission_frame(current, ["times", "power"])
+
+        records = []
+        for path in history_files:
+            try:
+                previous = pd.read_csv(path)
+                previous = self._normalize_submission_frame(previous)
+            except Exception:
+                continue
+
+            if len(previous) == 0:
+                continue
+
+            previous_full_hash = self._hash_submission_frame(previous, ["times", "实时价格", "power"])
+            previous_power_hash = self._hash_submission_frame(previous, ["times", "power"])
+            exact_duplicate = current_full_hash == previous_full_hash
+            power_duplicate = current_power_hash == previous_power_hash
+
+            merged = current.merge(
+                previous,
+                on="times",
+                how="inner",
+                suffixes=("_current", "_previous"),
+            )
+            if len(merged) == 0:
+                continue
+
+            power_diff_rows = int((merged["power_current"] != merged["power_previous"]).sum())
+            price_mae = float(
+                (merged["实时价格_current"] - merged["实时价格_previous"]).abs().mean()
+            )
+            same_power_ratio = float(1.0 - power_diff_rows / max(len(current), 1))
+            relation = self._duplicate_relation(exact_duplicate, power_duplicate, power_diff_rows)
+
+            records.append(
+                {
+                    "current_filename": filename,
+                    "history_path": str(path),
+                    "relation": relation,
+                    "exact_duplicate": bool(exact_duplicate),
+                    "power_duplicate": bool(power_duplicate),
+                    "rows_current": int(len(current)),
+                    "rows_history": int(len(previous)),
+                    "rows_matched_on_times": int(len(merged)),
+                    "power_diff_rows": power_diff_rows,
+                    "same_power_ratio": same_power_ratio,
+                    "price_mae": price_mae,
+                }
+            )
+
+        if not records:
+            return
+
+        report = pd.DataFrame(records).sort_values(
+            ["power_diff_rows", "price_mae", "history_path"],
+            ascending=[True, True, True],
+        )
+        report_name = f"submission_duplicate_check_{Path(filename).stem}.csv"
+        self.export_dataframe(report, "reports", report_name)
+
+        best = report.iloc[0]
+        if bool(best["exact_duplicate"]):
+            message = f"exact duplicate with `{best['history_path']}`"
+        elif bool(best["power_duplicate"]):
+            message = f"power duplicate with `{best['history_path']}`"
+        else:
+            message = (
+                f"closest `{best['history_path']}`, "
+                f"power_diff_rows={int(best['power_diff_rows'])}, "
+                f"price_mae={float(best['price_mae']):.6f}"
+            )
+        self._append_experiment_log(f"- duplicate check `{filename}`: {message}")
+
+    def _iter_historical_submission_files(self, current_filename: str) -> list[Path]:
+        """列出历史提交 CSV，排除当前 experiment 目录和刚写出的 legacy 文件。"""
+        files: list[Path] = []
+        if not self.submission_dir.exists():
+            return files
+
+        for path in self.submission_dir.rglob("*.csv"):
+            if not path.is_file():
+                continue
+            if self.experiment_dir in path.parents:
+                continue
+            if path.parent == self.submission_dir and path.name == current_filename:
+                # export_power_submission 已经覆盖了 legacy 文件，不能把它当历史重复项。
+                continue
+            files.append(path)
+        return sorted(files)
+
+    def _normalize_submission_frame(self, df: pd.DataFrame) -> pd.DataFrame:
+        datetime_col = self.config.data.datetime_col
+        required_cols = [datetime_col, "实时价格", "power"]
+        missing_cols = [col for col in required_cols if col not in df.columns]
+        if missing_cols:
+            raise KeyError(f"提交文件缺少必要列: {missing_cols}")
+
+        output = df[required_cols].copy()
+        output[datetime_col] = pd.to_datetime(output[datetime_col]).dt.strftime("%Y-%m-%d %H:%M:%S")
+        output["实时价格"] = pd.to_numeric(output["实时价格"], errors="coerce").round(10)
+        output["power"] = pd.to_numeric(output["power"], errors="coerce").fillna(0).astype(int)
+        output = output.rename(columns={datetime_col: "times"})
+        output = output.sort_values("times").reset_index(drop=True)
+        return output
+
+    @staticmethod
+    def _hash_submission_frame(df: pd.DataFrame, cols: list[str]) -> str:
+        payload = df[cols].to_csv(index=False, lineterminator="\n")
+        return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+    @staticmethod
+    def _duplicate_relation(exact_duplicate: bool, power_duplicate: bool, power_diff_rows: int) -> str:
+        if exact_duplicate:
+            return "exact_duplicate"
+        if power_duplicate:
+            return "power_duplicate"
+        if power_diff_rows <= 20:
+            return "near_duplicate"
+        if power_diff_rows <= 200:
+            return "related_variant"
+        return "different"
 
     def _archive_auxiliary_file(self, subdir: str, filename: str, source_path: Path) -> None:
         """把本次实验的辅助产物同步归档到 experiment 目录。

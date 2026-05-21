@@ -153,7 +153,7 @@ class WeatherFeatureBuilder:
         weather = weather.sort_values("weather_hour_tmp").reset_index(drop=True)
         weather = self._add_regional_ramp_features(weather)
 
-        include_daily = bool(get_config(self.config, "weather.include_daily_summary", True))
+        include_daily = self._base_spatial_enabled() and bool(get_config(self.config, "weather.include_daily_summary", True))
         if include_daily:
             weather = self._add_daily_weather_context(weather)
 
@@ -204,7 +204,8 @@ class WeatherFeatureBuilder:
 
         arr = self._select_first_forecast_time(arr, hour_dim=hour_dim)
         regional_arr = arr
-        base_arr = self._select_region(arr)
+        base_spatial_enabled = self._base_spatial_enabled()
+        base_arr = self._select_region(arr) if base_spatial_enabled else arr
         channel_names = self._channel_names(base_arr, channel_dim)
         variables = list(get_config(self.config, "weather.variables", channel_names))
         stats = list(get_config(self.config, "weather.spatial_stats", ["mean", "std"]))
@@ -214,13 +215,15 @@ class WeatherFeatureBuilder:
         records: list[dict[str, float | pd.Timestamp]] = []
         for hour_pos, valid_hour in enumerate(valid_hours):
             record: dict[str, float | pd.Timestamp] = {"weather_hour_tmp": valid_hour}
-            for channel_idx, channel_name in enumerate(channel_names):
-                if channel_name not in variables:
-                    continue
-                values = self._values_for_channel_hour(base_arr, channel_dim, channel_idx, hour_dim, hour_pos)
-                self._add_spatial_stats(record, channel_name, values, stats)
+            if base_spatial_enabled:
+                for channel_idx, channel_name in enumerate(channel_names):
+                    if channel_name not in variables:
+                        continue
+                    values = self._values_for_channel_hour(base_arr, channel_dim, channel_idx, hour_dim, hour_pos)
+                    self._add_spatial_stats(record, channel_name, values, stats)
             self._add_regional_weather_features(record, regional_arr, channel_dim, channel_names, hour_dim, hour_pos)
-            self._add_derived_weather_features(record)
+            if base_spatial_enabled:
+                self._add_derived_weather_features(record)
             records.append(record)
         return pd.DataFrame(records)
 
@@ -236,6 +239,7 @@ class WeatherFeatureBuilder:
             "weather.variables",
             ["u100", "v100", "t2m", "tp", "tcc", "sp", "ghi"],
         ))
+        base_spatial_enabled = self._base_spatial_enabled()
         stats = list(get_config(self.config, "weather.spatial_stats", ["mean", "std"]))
         available = [var for var in variables if var in ds.data_vars]
         if not available:
@@ -265,12 +269,13 @@ class WeatherFeatureBuilder:
         records: list[dict[str, float | pd.Timestamp]] = []
         for hour_pos, valid_hour in enumerate(valid_hours):
             record: dict[str, float | pd.Timestamp] = {"weather_hour_tmp": valid_hour}
-            for var in available:
-                arr = self._select_first_forecast_time(ds[var], hour_dim=hour_dim)
-                arr = self._select_region(arr)
-                values = self._values_for_variable_hour(arr, hour_dim, hour_pos)
-                self._add_spatial_stats(record, var, values, stats)
-            self._add_derived_weather_features(record)
+            if base_spatial_enabled:
+                for var in available:
+                    arr = self._select_first_forecast_time(ds[var], hour_dim=hour_dim)
+                    arr = self._select_region(arr)
+                    values = self._values_for_variable_hour(arr, hour_dim, hour_pos)
+                    self._add_spatial_stats(record, var, values, stats)
+                self._add_derived_weather_features(record)
             records.append(record)
         return pd.DataFrame(records)
 
@@ -325,6 +330,16 @@ class WeatherFeatureBuilder:
 
     def _regional_enabled(self) -> bool:
         return bool(get_config(self.config, "weather.regional.enabled", False))
+
+    def _base_spatial_enabled(self) -> bool:
+        """是否生成普通粗区域天气统计特征。
+
+        该开关只控制 `weather_{var}_{stat}`、基于这些统计量的风速/风向/温度
+        代表值，以及基于代表值的 daily summary。区域加权天气特征
+        `weather_load_*` / `weather_renewable_*` 独立受 `weather.regional.*`
+        控制，便于消融实验只保留新能源数据驱动天气。
+        """
+        return bool(get_config(self.config, "weather.base_spatial.enabled", True))
 
     def _add_regional_weather_features(
         self,

@@ -4,7 +4,8 @@
 `src/energy_pipeline/data/feature_engineering.py::FeatureEngineer.get_model_features()`，
 列出当前进入价格模型训练矩阵的特征，并说明每个主要配置开关会影响哪些特征。
 
-当前配置下，模型特征总数为 **191**。
+024 锚点配置下，模型特征总数为 **191**。消融实验分支会临时调整
+`configs/config.yaml`，具体实验特征数以第 5 节对应实验记录为准。
 
 ## 1. 特征入口
 
@@ -853,6 +854,17 @@ weather:
     enabled: true
 ```
 
+实现状态：
+
+```text
+已在 feature/feature-ablation-study 分支实现。
+代码位置：
+- src/energy_pipeline/data/weather.py
+- src/energy_pipeline/data/feature_engineering.py
+配置位置：
+- configs/config.yaml
+```
+
 预期行为：
 
 - `true`：保持当前行为，继续生成普通粗区域天气特征；
@@ -870,6 +882,17 @@ weather:
 #### 5.1.2 实验 W-B0：关闭粗区域天气和饱和特征
 
 目的：只保留新能源侧数据驱动天气，验证最纯净的 `weather_3` 是否更稳。
+
+当前分支已切换到该实验配置：
+
+```text
+base_spatial.enabled = false
+saturation.enabled = false
+candidate_lon_bounds = [97.0, 112.0]
+strategy_experiments.enabled = false
+当前模型特征数 = 170
+当前 weather_* 模型特征数 = 4
+```
 
 配置差异：
 

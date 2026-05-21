@@ -80,6 +80,50 @@ weather:
     temperature_cold_c: -20.0
     temperature_hot_c: 35.0
 
+  regional:
+    # 区域加权天气特征实验开关。关闭时只保留上面的普通 bounds 聚合天气。
+    enabled: false
+
+    load_city_weighted:
+      # 负荷侧天气不能简单用全蒙西均值。蒙西人口/工业负荷高度集中，
+      # 这里用代表城市坐标做高斯核加权，得到更接近负荷敏感区域的温度/风/光照。
+      # 坐标均位于官方 nc 网格范围内，也位于当前粗蒙西 bounds 内。
+      enabled: true
+      gaussian_sigma_deg: 0.45
+      min_total_weight: 1.0e-12
+      features: [t2m, wind100_speed, ghi]
+      cities:
+        - {name: hohhot, lat: 40.82, lon: 111.67, weight: 1.0}
+        - {name: baotou, lat: 40.66, lon: 109.84, weight: 1.0}
+        - {name: ordos, lat: 39.61, lon: 109.78, weight: 1.0}
+        - {name: wuhai, lat: 39.66, lon: 106.79, weight: 1.0}
+        - {name: bayannur, lat: 40.74, lon: 107.39, weight: 1.0}
+        - {name: alxa_left_banner, lat: 38.84, lon: 105.67, weight: 1.0}
+
+    renewable_data_driven:
+      # 新能源侧不使用外部电厂坐标，而是用训练期官方风/光预测与 nc 网格天气
+      # 做相关性筛选，半监督学习“哪些格点的天气更像系统级新能源出力 proxy”。
+      # 注意：DataPipeline 会按训练折拟合权重，再复用到验证/测试，避免验证集分布
+      # 参与空间权重选择。
+      enabled: true
+      candidate_lat_bounds: [37.0, 43.5]
+      candidate_lon_bounds: [97.0, 112.0]
+      top_k: 120
+      min_samples: 240
+      min_abs_corr: 0.05
+      add_ramp_features: true
+      targets:
+        - name: wind
+          target_col: 风电预测值
+          source: wind100_speed
+          output_col: weather_renewable_wind_speed_weighted
+          corr_direction: positive
+        - name: pv
+          target_col: 光伏预测值
+          source: ghi
+          output_col: weather_renewable_pv_ghi_weighted
+          corr_direction: positive
+
 competition_features:
   raw_feature_cols:
     - 系统负荷预测值
@@ -255,11 +299,11 @@ profit_pipeline:
       # C 实验：N-HiTS + 低维天气预测层融合。DLinear 已在线上验证为负增益，
       # 这里仅测试 N-HiTS 单模型及 5%/10% 小权重融合。
       - name: blend_gbr_nhits_95_05
-        enabled: true
+        enabled: false
         model_names: [gbr_fast_current, nhits_price]
         weights: [0.95, 0.05]
       - name: blend_gbr_nhits_90_10
-        enabled: true
+        enabled: false
         model_names: [gbr_fast_current, nhits_price]
         weights: [0.90, 0.10]
       - name: blend_gbr_nhits_80_20
@@ -324,7 +368,7 @@ strategy_experiments:
 
   # A. 多 backbone price-only 导出。用于恢复强基线并生成 B/C 的输入候选。
   multi_backbone:
-    include_best: true
+    include_best: false
     include_profit_tie_candidates: false
     top_k: 0
     names:
@@ -332,9 +376,9 @@ strategy_experiments:
       - extra_trees
       - blend_top2_equal
       - blend_top2_70_30
-      - nhits_price
-      - blend_gbr_nhits_95_05
-      - blend_gbr_nhits_90_10
+      # - nhits_price
+      # - blend_gbr_nhits_95_05
+      # - blend_gbr_nhits_90_10
 
     export_submissions: true
 
@@ -510,7 +554,7 @@ models:
 
   - name: nhits_price
     class_key: nhits
-    enabled: true
+    enabled: false
     params:
       points_per_day: 96
       target_mode: residual_profile_blend  # absolute / residual_profile_blend

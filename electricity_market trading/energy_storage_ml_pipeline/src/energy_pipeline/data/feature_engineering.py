@@ -708,7 +708,56 @@ class FeatureEngineer:
                 )
             base_features.extend(daily_features)
 
+        base_features.extend(self._get_regional_weather_feature_names())
         return base_features
+
+    def _get_regional_weather_feature_names(self) -> list[str]:
+        """返回区域加权天气特征列名。
+
+        这些特征与普通 `weather_xxx_mean/max/min` 的含义不同：
+        - `weather_load_*` 是负荷侧城市高斯核加权天气，强调人口/工业负荷集中地；
+        - `weather_renewable_*` 是新能源侧数据驱动权重天气，权重只应由训练折的
+          官方风/光预测与 nc 网格天气相关性拟合，避免验证/测试分布参与权重选择。
+        """
+        if not bool(get_config(self.config, "weather.regional.enabled", False)):
+            return []
+
+        features: list[str] = []
+        if bool(get_config(self.config, "weather.regional.load_city_weighted.enabled", False)):
+            load_features = set(get_config(
+                self.config,
+                "weather.regional.load_city_weighted.features",
+                ["t2m", "wind100_speed", "ghi"],
+            ))
+            if "t2m" in load_features:
+                features.extend(
+                    [
+                        "weather_load_t2m_weighted",
+                        "weather_load_t2m_c_weighted",
+                        "weather_load_cold_degree",
+                        "weather_load_hot_degree",
+                        "weather_load_extreme_flag",
+                    ]
+                )
+            if "wind100_speed" in load_features:
+                features.append("weather_load_wind100_speed_weighted")
+            if "ghi" in load_features:
+                features.append("weather_load_ghi_weighted")
+
+        if bool(get_config(self.config, "weather.regional.renewable_data_driven.enabled", False)):
+            add_ramp = bool(get_config(self.config, "weather.regional.renewable_data_driven.add_ramp_features", True))
+            targets = list(get_config(self.config, "weather.regional.renewable_data_driven.targets", []))
+            for target in targets:
+                if isinstance(target, dict):
+                    output_col = target.get("output_col")
+                else:
+                    output_col = getattr(target, "output_col", None)
+                if output_col:
+                    features.append(str(output_col))
+                    if add_ramp:
+                        features.append(f"{output_col}_hourly_diff")
+
+        return features
 
     # =========================
     # 模型矩阵准备

@@ -124,12 +124,16 @@ weather:
           output_col: weather_renewable_wind_speed_weighted
           corr_direction: positive
           top_k: 120
+          lat_bounds: [37.0, 43.5]
+          lon_bounds: [97.0, 113.0]
         - name: pv
           target_col: 光伏预测值
           source: ghi
           output_col: weather_renewable_pv_ghi_weighted
           corr_direction: positive
-          top_k: 80
+          top_k: 120
+          lat_bounds: [37.0, 42.5]
+          lon_bounds: [97.0, 112.0]
 
 competition_features:
   raw_feature_cols:

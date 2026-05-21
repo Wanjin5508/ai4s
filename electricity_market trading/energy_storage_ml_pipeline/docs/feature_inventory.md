@@ -1188,6 +1188,38 @@ min_abs_corr = 0.05
 - 如果线上提升，继续围绕 `pv top_k=60/100` 小步搜索；
 - 如果下降，恢复统一 `top_k=120`。
 
+实验记录：
+
+```text
+实验编号：033 / experiment_033_20260522_053924
+配置摘要：W-R0，base_spatial=true，spatial_stats=[max,min]，saturation=true，
+          load_city_weighted=false，renewable_data_driven=true，
+          candidate_lon_bounds=[97.0,112.0]，global top_k=120，
+          wind top_k=120，pv top_k=80，min_abs_corr=0.05。
+当前模型特征数：191。
+当前 weather_* 模型特征数：25。
+验证 best candidate：blend_top2_equal = 0.5*gbr_fast_current + 0.5*extra_trees。
+验证 val_profit / trade_days / negative_profit_days：14494.443997 / 55 / 0。
+验证 regret：2160.610303。
+与 024 对比：024 val=14454.100693，033 高 40.343304；
+             033 vs 024 output.csv price_mae=0.044408，
+             power_diff_rows=314，same_power_ratio=0.944562。
+与 031 对比：033 高 25.551051；
+             033 vs 031 output.csv price_mae=0.030491，
+             power_diff_rows=214，same_power_ratio=0.962218。
+与 032 对比：033 高 49.824955；
+             033 vs 032 output.csv price_mae=0.034560，
+             power_diff_rows=176，same_power_ratio=0.968927。
+输出重复检查：不是 exact duplicate，也不是 power duplicate。
+线上得分：5119。
+结论：pv top_k 从 120 收缩到 80 后，验证收益超过 024/031/032，
+      但线上明显低于 024 的 5275，也低于 031 的 5199。该结果否定
+      “只收缩 pv top_k=80 就能稳定提升”的假设。
+提交结论：033 不应作为新锚点。
+下一步：恢复统一 top_k=120，进入 W-R1 分目标 lon/lat bounds；不要继续围绕
+        pv top_k=60/100 做搜索，否则容易继续追逐验证集偶然收益。
+```
+
 #### 5.3.2 实验 W-R1：风电和光伏拆分候选区域
 
 目的：风资源和光伏资源的地理分布可能不同，不应完全共享一个候选区域。

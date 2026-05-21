@@ -953,6 +953,32 @@ weather_renewable_pv_ghi_weighted_hourly_diff
 - 如果线上高于 5275，后续默认关闭粗区域天气；
 - 如果线上明显低于 5275，说明粗区域天气仍提供背景信号，恢复 `base_spatial.enabled: true`。
 
+实验记录：
+
+```text
+实验编号：030 / experiment_030_20260522_033154
+配置摘要：W-B0，base_spatial=false，saturation=false，
+  load_city_weighted=false，renewable_data_driven=true，
+  candidate_lon_bounds=[97.0,112.0]，top_k=120，min_abs_corr=0.05。
+验证 best candidate：blend_top2_equal = gbr_fast_current + extra_trees，权重 [0.5,0.5]。
+验证 val_profit / trade_days / negative_profit_days：
+  14393.761905 / 56 / 0。
+验证 regret：2261.292394。
+与 024 锚点对比：
+  024 best val_profit = 14454.100693，030 低 60.338788；
+  030 vs 024 output.csv: price_mae=0.048152，power_diff_rows=378，
+  same_power_ratio=0.933263。
+输出重复检查：不是 exact duplicate，也不是 power duplicate。
+线上得分：未记录。
+结论：
+  只保留 weather_renewable_* 不会导致验证收益崩溃，说明新能源数据驱动天气是
+  weather_3 的主信号；但相对 024 略降，且 CatBoost/ExtraTrees 单模型收益下降，
+  说明粗区域 max/min 与 saturation 仍可能提供背景天气信息。
+下一步：
+  不应直接默认关闭 base_spatial。优先做 W-B1，恢复 base_spatial 但把
+  spatial_stats 从 [max,min] 改为 [mean]，判断粗区域极值是否可替换为更稳的均值。
+```
+
 #### 5.1.3 实验 W-B1：只保留粗区域均值，不用极值
 
 目的：判断 `max/min` 是否过于极端，是否换成 `mean` 更稳。

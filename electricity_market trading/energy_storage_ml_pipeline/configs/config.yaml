@@ -69,16 +69,16 @@ weather:
   # W-B0 消融实验关闭 base_spatial，只保留新能源数据驱动区域天气；
   # 若要恢复 024 锚点，将 base_spatial.enabled 和 saturation.enabled 改回 true。
   base_spatial:
-    enabled: false
+    enabled: true
   lat_bounds: [37.0, 43.5]
   lon_bounds: [97.0, 112.0]
-  spatial_stats: [max, min] # [mean, median, max, min]
+  spatial_stats: [mean] # [mean, median, max, min]
 
   # 关闭 daily summary，避免天气特征从 20+ 膨胀到 100+，
   # 也减少模型学习“某天整体天气形状”的小样本过拟合。
   include_daily_summary: false
   saturation:
-    enabled: false
+    enabled: true
     wind_speed_cap: 25.0
     ghi_cap: 1000.0
     temperature_cold_c: -20.0

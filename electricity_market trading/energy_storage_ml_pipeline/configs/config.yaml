@@ -81,15 +81,16 @@ weather:
     temperature_hot_c: 35.0
 
   regional:
-    # weather_2: 在普通 bounds 聚合天气基础上，只开启负荷侧城市高斯核加权；
-    # 新能源侧数据驱动权重保持关闭，避免一次实验同时改变负荷侧和供给侧天气。
+    # weather_4_stability_top80: 以 022 的 weather_4 组合为基线，
+    # 只把新能源数据驱动权重的 top_k 从 120 收紧到 80。
+    # 目的：验证 022 的增益是否依赖过多相关网格；若 top80 仍稳，说明信号集中。
     enabled: true
 
     load_city_weighted:
       # 负荷侧天气不能简单用全蒙西均值。蒙西人口/工业负荷高度集中，
       # 这里用代表城市坐标做高斯核加权，得到更接近负荷敏感区域的温度/风/光照。
       # 坐标均位于官方 nc 网格范围内，也位于当前粗蒙西 bounds 内。
-      enabled: false
+      enabled: true
       gaussian_sigma_deg: 0.45
       min_total_weight: 1.0e-12
       features: [t2m, wind100_speed, ghi]
@@ -109,7 +110,7 @@ weather:
       enabled: true
       candidate_lat_bounds: [37.0, 43.5]
       candidate_lon_bounds: [97.0, 112.0]
-      top_k: 120
+      top_k: 160
       min_samples: 240
       min_abs_corr: 0.05
       add_ramp_features: true

@@ -9,6 +9,7 @@ torch==2.8.0
 # Optional high-score models:
 lightgbm
 catboost
+xgboost
 # Optional weather feature pipeline:
 xarray
 netCDF4

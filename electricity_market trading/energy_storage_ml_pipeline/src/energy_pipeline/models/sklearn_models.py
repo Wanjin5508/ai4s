@@ -10,7 +10,7 @@
 设计约定：
 - class_key 控制“模型类型”，name 控制“一次实验配置”。同一个 class_key 可以
   在 config.yaml 中出现多次，配不同 params，即可形成多个候选模型。
-- LightGBM/CatBoost 是可选依赖；只有启用对应 class_key 时才会导入。
+- LightGBM/CatBoost/XGBoost 是可选依赖；只有启用对应 class_key 时才会导入。
 """
 
 from __future__ import annotations
@@ -141,6 +141,30 @@ class CatBoostPriceModel(_JoblibMixin, BasePriceModel):
         self.model = CatBoostRegressor(**self.params)
 
     def fit(self, X: pd.DataFrame, y: pd.Series) -> "CatBoostPriceModel":
+        self.model.fit(X, y)
+        return self
+
+    def predict(self, X: pd.DataFrame) -> pd.Series:
+        return pd.Series(self.model.predict(X), index=X.index, name="y_pred")
+
+
+class XGBoostPriceModel(_JoblibMixin, BasePriceModel):
+    """XGBoost 回归器包装。需要额外安装 xgboost。
+
+    XGBoost 与 LightGBM/CatBoost 同属强树模型候选，适合用来验证 weather_1
+    这类表格天气特征是否只是被 sklearn GBDT/ExtraTrees 低估。它仍然遵守
+    BasePriceModel 接口，不改变主 pipeline、收益选模和策略导出逻辑。
+    """
+
+    def __init__(self, name: str, params: dict[str, Any] | None = None):
+        super().__init__(name, params)
+        try:
+            from xgboost import XGBRegressor
+        except Exception as exc:  # pragma: no cover - optional dependency
+            raise ImportError("启用了 xgboost 模型，但当前环境未安装 xgboost。") from exc
+        self.model = XGBRegressor(**self.params)
+
+    def fit(self, X: pd.DataFrame, y: pd.Series) -> "XGBoostPriceModel":
         self.model.fit(X, y)
         return self
 

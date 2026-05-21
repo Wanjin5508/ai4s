@@ -55,6 +55,7 @@ def register_builtin_models() -> None:
         LightGBMPriceModel,
         RandomForestPriceModel,
         SafeSklearnVotingPriceModel,
+        XGBoostPriceModel,
     )
     from .torch_sequence_models import (
         DLinearDailyPriceModel,
@@ -71,6 +72,7 @@ def register_builtin_models() -> None:
         "safe_sklearn_voting": SafeSklearnVotingPriceModel,
         "lightgbm": LightGBMPriceModel,
         "catboost": CatBoostPriceModel,
+        "xgboost": XGBoostPriceModel,
         "dlinear": DLinearDailyPriceModel,
         "nhits": NHiTSDailyPriceModel,
     }

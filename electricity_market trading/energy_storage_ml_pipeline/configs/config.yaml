@@ -90,7 +90,7 @@ weather:
       # 负荷侧天气不能简单用全蒙西均值。蒙西人口/工业负荷高度集中，
       # 这里用代表城市坐标做高斯核加权，得到更接近负荷敏感区域的温度/风/光照。
       # 坐标均位于官方 nc 网格范围内，也位于当前粗蒙西 bounds 内。
-      enabled: true
+      enabled: false
       gaussian_sigma_deg: 0.45
       min_total_weight: 1.0e-12
       features: [t2m, wind100_speed, ghi]
@@ -110,7 +110,7 @@ weather:
       enabled: true
       candidate_lat_bounds: [37.0, 43.5]
       candidate_lon_bounds: [97.0, 112.0]
-      top_k: 160
+      top_k: 100
       min_samples: 240
       min_abs_corr: 0.05
       add_ramp_features: true

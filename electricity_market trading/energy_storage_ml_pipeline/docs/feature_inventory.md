@@ -1013,6 +1013,39 @@ weather:
 - 只有当验证不低于 024 太多，且输出与 024 有足够差异时再提交；
 - 如果 W-B0 已经明显优于 024，可以跳过 W-B1。
 
+实验记录：
+
+```text
+实验编号：031 / experiment_031_20260522_041617
+配置摘要：W-B1，base_spatial=true，spatial_stats=[mean]，
+  saturation=true，load_city_weighted=false，renewable_data_driven=true，
+  candidate_lon_bounds=[97.0,112.0]，top_k=120，min_abs_corr=0.05。
+当前模型特征数：187。
+当前 weather_* 模型特征数：21。
+验证 best candidate：blend_top2_equal = gbr_fast_current + extra_trees，权重 [0.5,0.5]。
+验证 val_profit / trade_days / negative_profit_days：
+  14468.892946 / 56 / 0。
+验证 regret：2186.161353。
+与 024 锚点对比：
+  024 best val_profit = 14454.100693，031 高 14.792253；
+  031 vs 024 output.csv: price_mae=0.050128，power_diff_rows=316，
+  same_power_ratio=0.944209。
+与 030 对比：
+  030 best val_profit = 14393.761905，031 高 75.131041；
+  031 vs 030 output.csv: price_mae=0.031829，power_diff_rows=204，
+  same_power_ratio=0.963983。
+输出重复检查：不是 exact duplicate，也不是 power duplicate。
+线上得分：未记录。
+结论：
+  W-B1 是目前 5.1 中最好的消融结果。粗区域天气不应完全删除；
+  但把 [max,min] 极值替换为 [mean] 后，验证收益超过 024，且 regret 更低。
+  这支持“粗区域极值有噪声，均值作为背景天气更稳”的判断。
+下一步：
+  建议优先提交 031/output.csv 验证线上。若线上高于 5275，可把
+  spatial_stats=[mean] 升级为新的天气基线，再继续做 saturation 消融 W-S0。
+  若线上低于 024，则仍以 024 的 [max,min] 为线上锚点，只把 W-B1 作为离线参考。
+```
+
 ### 5.2 天气饱和特征消融
 
 目标：判断 `weather.saturation` 生成的 9 个极端天气边界特征是否有效。

@@ -72,13 +72,13 @@ weather:
     enabled: true
   lat_bounds: [37.0, 43.5]
   lon_bounds: [97.0, 112.0]
-  spatial_stats: [mean] # [mean, median, max, min]
+  spatial_stats: [max, min] # [mean, median, max, min]
 
   # 关闭 daily summary，避免天气特征从 20+ 膨胀到 100+，
   # 也减少模型学习“某天整体天气形状”的小样本过拟合。
   include_daily_summary: false
   saturation:
-    enabled: true
+    enabled: false
     wind_speed_cap: 25.0
     ghi_cap: 1000.0
     temperature_cold_c: -20.0

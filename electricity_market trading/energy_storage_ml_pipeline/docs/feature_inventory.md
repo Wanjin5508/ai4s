@@ -1251,6 +1251,38 @@ targets:
 - 只有当输出和 024 有明显差异且验证不差时提交；
 - 如果 wind 扩展导致模型一致性下降，恢复风电 `lon_bounds: [97.0,112.0]`。
 
+实验记录：
+
+```text
+实验编号：034 / experiment_034_20260522_062219
+配置摘要：W-R1，base_spatial=true，spatial_stats=[max,min]，saturation=true，
+          load_city_weighted=false，renewable_data_driven=true，
+          global candidate_lon_bounds=[97.0,112.0]，global top_k=120，
+          wind top_k=120，wind bounds=lat[37.0,43.5]/lon[97.0,113.0]，
+          pv top_k=120，pv bounds=lat[37.0,42.5]/lon[97.0,112.0]，
+          min_abs_corr=0.05。
+当前模型特征数：191。
+当前 weather_* 模型特征数：25。
+验证 best candidate：gbr_fast_current。
+验证 val_profit / trade_days / negative_profit_days：14434.136965 / 56 / 0。
+验证 regret：2220.917334。
+与 024 对比：024 val=14454.100693，034 低 19.963728；
+             034 vs 024 output.csv price_mae=0.104411，
+             power_diff_rows=516，same_power_ratio=0.908898。
+与 033 对比：033 val=14494.443997，034 低 60.307031；
+             034 vs 033 output.csv price_mae=0.090583，
+             power_diff_rows=436，same_power_ratio=0.923023。
+输出重复检查：duplicate report 显示与历史 gbr_fast_current 输出完全重复；
+              本地可见 034 与 027_20260521_230255 不是完全重复。
+线上得分：未记录。
+结论：W-R1 未带来收益，模型选择退化为单一 gbr_fast_current，说明当前
+      wind 东扩 / pv 北侧收缩的 bounds 假设不稳定。分目标 bounds 不应继续
+      作为优先搜索方向。
+提交结论：不建议提交 034。
+下一步：恢复 024 锚点配置；5.3 新能源空间微调暂时停止，转入 5.4 只验证
+        城市负荷温度天气，或进入非天气特征消融。
+```
+
 ### 5.4 城市负荷天气特征复核
 
 目标：确认 `weather_load_*` 是否确实应该长期关闭。

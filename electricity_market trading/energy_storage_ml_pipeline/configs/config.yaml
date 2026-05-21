@@ -66,8 +66,8 @@ weather:
   variables: [ghi, t2m, u100, v100]
 
   # 粗略蒙西范围，用于减少大范围天气噪声；后续可根据 nc 网格和业务区域继续收紧。
-  # 5.3 W-R0 消融：恢复 024 锚点的 base_spatial/saturation，
-  # 只测试新能源数据驱动权重里 wind/pv target 级 top_k 拆分。
+  # 5.4 W-L0 消融：恢复 024 锚点的 base_spatial/saturation/renewable top_k，
+  # 只额外开启城市负荷温度天气，验证 weather_load_t2m_* 是否有稳定增益。
   base_spatial:
     enabled: true
   lat_bounds: [37.0, 43.5]
@@ -85,18 +85,18 @@ weather:
     temperature_hot_c: 35.0
 
   regional:
-    # 5.3 W-R0: 继续关闭城市负荷天气，保留粗区域天气和新能源数据驱动天气；
-    # 本轮只改变 wind/pv 的 target 级 top_k，用于判断光伏是否需要更集中的 GHI 网格。
+    # 5.4 W-L0: 保留粗区域天气和新能源数据驱动天气；
+    # 本轮只新增城市负荷侧温度天气，避免风速/光照负荷天气同时进入造成归因混乱。
     enabled: true
 
     load_city_weighted:
       # 负荷侧天气不能简单用全蒙西均值。蒙西人口/工业负荷高度集中，
       # 这里用代表城市坐标做高斯核加权，得到更接近负荷敏感区域的温度/风/光照。
       # 坐标均位于官方 nc 网格范围内，也位于当前粗蒙西 bounds 内。
-      enabled: false
+      enabled: true
       gaussian_sigma_deg: 0.45
       min_total_weight: 1.0e-12
-      features: [t2m, wind100_speed, ghi]
+      features: [t2m]
       cities:
         - {name: hohhot, lat: 40.82, lon: 111.67, weight: 1.0}
         - {name: baotou, lat: 40.66, lon: 109.84, weight: 1.0}
@@ -113,7 +113,7 @@ weather:
       enabled: true
       candidate_lat_bounds: [37.0, 43.5]
       candidate_lon_bounds: [97.0, 112.0]
-      top_k: 120  # 全局 fallback；targets 下的 top_k 会覆盖该值。
+      top_k: 120
       min_samples: 240
       min_abs_corr: 0.05
       add_ramp_features: true
@@ -123,17 +123,11 @@ weather:
           source: wind100_speed
           output_col: weather_renewable_wind_speed_weighted
           corr_direction: positive
-          top_k: 120
-          lat_bounds: [37.0, 43.5]
-          lon_bounds: [97.0, 113.0]
         - name: pv
           target_col: 光伏预测值
           source: ghi
           output_col: weather_renewable_pv_ghi_weighted
           corr_direction: positive
-          top_k: 120
-          lat_bounds: [37.0, 42.5]
-          lon_bounds: [97.0, 112.0]
 
 competition_features:
   raw_feature_cols:

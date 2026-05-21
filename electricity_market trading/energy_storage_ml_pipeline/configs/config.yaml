@@ -109,7 +109,7 @@ weather:
       # 参与空间权重选择。
       enabled: true
       candidate_lat_bounds: [37.0, 43.5]
-      candidate_lon_bounds: [97.0, 114.5] # 原本 [97.0, 112.0]，可能会忽略乌兰察布附近的风电区域
+      candidate_lon_bounds: [97.0, 113.5] # 原本 [97.0, 112.0]，可能会忽略乌兰察布附近的风电区域
       top_k: 120
       min_samples: 240
       min_abs_corr: 0.05

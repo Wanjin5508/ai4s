@@ -45,7 +45,7 @@ data:
 
 weather:
   # 气象特征实验开关。false 时完全保持原管线；true 时需要安装 xarray/netCDF4。
-  enabled: false
+  enabled: true
   nc_dir: data/external/all_nc
   # 20250101.nc 表示 2025-01-01 发布、预测 2025-01-02。
   forecast_date_offset_days: 1
@@ -203,7 +203,7 @@ profit_pipeline:
       # 多个候选在验证集收益非常接近时，不直接相信最高的几个收益点。
       # 容忍区间采用 OR 逻辑：max(abs, ratio * best_profit)。
       # 当前设置约等于“100 元/天或 0.5% 以内视为近似打平”。
-      enabled: true
+      enabled: false
       profit_tie_tolerance_abs: 100.0
       profit_tie_tolerance_ratio: 0.005
       # 历史线上表现/人工经验优先级。越靠前越优先；为空则主要按
@@ -252,7 +252,7 @@ profit_pipeline:
         model_names: [gbr_fast_current, dlinear_price]
         weights: [0.85, 0.15]
 
-      # B 实验：N-HiTS 无天气预测层融合。DLinear 已在线上验证为负增益，
+      # C 实验：N-HiTS + 低维天气预测层融合。DLinear 已在线上验证为负增益，
       # 这里仅测试 N-HiTS 单模型及 5%/10% 小权重融合。
       - name: blend_gbr_nhits_95_05
         enabled: true
@@ -325,9 +325,11 @@ strategy_experiments:
   # A. 多 backbone price-only 导出。用于恢复强基线并生成 B/C 的输入候选。
   multi_backbone:
     include_best: true
-    include_profit_tie_candidates: true
+    include_profit_tie_candidates: false
     top_k: 0
     names:
+      - gbr_fast_current
+      - extra_trees
       - blend_top2_equal
       - blend_top2_70_30
       - nhits_price

@@ -110,9 +110,9 @@ weather:
       enabled: true
       candidate_lat_bounds: [37.0, 43.5]
       candidate_lon_bounds: [97.0, 112.0]
-      top_k: 100
+      top_k: 120
       min_samples: 240
-      min_abs_corr: 0.05
+      min_abs_corr: 0.08
       add_ramp_features: true
       targets:
         - name: wind

@@ -81,14 +81,15 @@ weather:
     temperature_hot_c: 35.0
 
   regional:
-    # 区域加权天气特征实验开关。关闭时只保留上面的普通 bounds 聚合天气。
-    enabled: false
+    # weather_2: 在普通 bounds 聚合天气基础上，只开启负荷侧城市高斯核加权；
+    # 新能源侧数据驱动权重保持关闭，避免一次实验同时改变负荷侧和供给侧天气。
+    enabled: true
 
     load_city_weighted:
       # 负荷侧天气不能简单用全蒙西均值。蒙西人口/工业负荷高度集中，
       # 这里用代表城市坐标做高斯核加权，得到更接近负荷敏感区域的温度/风/光照。
       # 坐标均位于官方 nc 网格范围内，也位于当前粗蒙西 bounds 内。
-      enabled: true
+      enabled: false
       gaussian_sigma_deg: 0.45
       min_total_weight: 1.0e-12
       features: [t2m, wind100_speed, ghi]

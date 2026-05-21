@@ -218,31 +218,67 @@ class FeatureEngineer:
         output = df.copy()
 
         wind_cap = float(get_config(self.config, "weather.saturation.wind_speed_cap", 25.0))
-        wind_col = "weather_wind100_speed_mean"
-        if wind_col in output.columns:
-            wind = pd.to_numeric(output[wind_col], errors="coerce")
+        wind = self._representative_weather_series(output, "weather_wind100_speed")
+        if wind is None:
+            u = self._representative_weather_series(output, "weather_u100")
+            v = self._representative_weather_series(output, "weather_v100")
+            if u is not None and v is not None:
+                wind = np.sqrt(u.astype(float) ** 2 + v.astype(float) ** 2)
+                output["weather_wind100_speed_mean"] = wind
+                output["weather_wind100_dir_sin"] = v.astype(float) / (wind + 1e-6)
+                output["weather_wind100_dir_cos"] = u.astype(float) / (wind + 1e-6)
+        if wind is not None:
             output["weather_wind100_speed_capped"] = wind.clip(lower=0, upper=wind_cap)
             output["weather_wind100_speed_over_cap_flag"] = (wind > wind_cap).astype(int)
             output["weather_wind100_speed_cap_excess"] = (wind - wind_cap).clip(lower=0)
 
         ghi_cap = float(get_config(self.config, "weather.saturation.ghi_cap", 1000.0))
-        ghi_col = "weather_ghi_mean"
-        if ghi_col in output.columns:
-            ghi = pd.to_numeric(output[ghi_col], errors="coerce")
+        ghi = self._representative_weather_series(output, "weather_ghi")
+        if ghi is not None:
             output["weather_ghi_capped"] = ghi.clip(lower=0, upper=ghi_cap)
             output["weather_ghi_over_cap_flag"] = (ghi > ghi_cap).astype(int)
             output["weather_ghi_cap_excess"] = (ghi - ghi_cap).clip(lower=0)
 
         cold = float(get_config(self.config, "weather.saturation.temperature_cold_c", -20.0))
         hot = float(get_config(self.config, "weather.saturation.temperature_hot_c", 35.0))
-        temp_col = "weather_t2m_c_mean"
-        if temp_col in output.columns:
-            temp = pd.to_numeric(output[temp_col], errors="coerce")
+        temp = self._representative_weather_series(output, "weather_t2m_c")
+        if temp is None:
+            t2m = self._representative_weather_series(output, "weather_t2m")
+            if t2m is not None:
+                temp = t2m - 273.15
+                output["weather_t2m_c_mean"] = temp
+        if temp is not None:
             output["weather_t2m_cold_degree"] = (cold - temp).clip(lower=0)
             output["weather_t2m_hot_degree"] = (temp - hot).clip(lower=0)
             output["weather_t2m_extreme_flag"] = ((temp < cold) | (temp > hot)).astype(int)
 
         return output
+
+    @staticmethod
+    def _representative_weather_series(df: pd.DataFrame, prefix: str) -> pd.Series | None:
+        """返回天气变量代表序列，兼容 mean 或仅 max/min 的低维配置。
+
+        当 `weather.spatial_stats=[max, min]` 时，原始 `weather_xxx_mean` 不存在；
+        但 capped/flag/degree 等饱和特征仍应可生成。这里优先使用 mean，没有
+        mean 时使用 (min + max) / 2，再退化到 max 或 min。
+        """
+        mean_col = f"{prefix}_mean"
+        if mean_col in df.columns:
+            return pd.to_numeric(df[mean_col], errors="coerce")
+
+        min_col = f"{prefix}_min"
+        max_col = f"{prefix}_max"
+        has_min = min_col in df.columns
+        has_max = max_col in df.columns
+        if has_min and has_max:
+            min_value = pd.to_numeric(df[min_col], errors="coerce")
+            max_value = pd.to_numeric(df[max_col], errors="coerce")
+            return 0.5 * (min_value + max_value)
+        if has_max:
+            return pd.to_numeric(df[max_col], errors="coerce")
+        if has_min:
+            return pd.to_numeric(df[min_col], errors="coerce")
+        return None
 
     # =========================
     # 日内上下文特征

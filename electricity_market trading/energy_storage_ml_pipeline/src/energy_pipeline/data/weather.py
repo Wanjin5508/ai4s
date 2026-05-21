@@ -393,16 +393,40 @@ class WeatherFeatureBuilder:
 
     @staticmethod
     def _add_derived_weather_features(record: dict[str, float | pd.Timestamp]) -> None:
-        u = record.get("weather_u100_mean")
-        v = record.get("weather_v100_mean")
+        u = WeatherFeatureBuilder._representative_record_value(record, "weather_u100")
+        v = WeatherFeatureBuilder._representative_record_value(record, "weather_v100")
         if u is not None and v is not None and np.isfinite(u) and np.isfinite(v):
             record["weather_wind100_speed_mean"] = float(np.sqrt(float(u) ** 2 + float(v) ** 2))
             record["weather_wind100_dir_sin"] = float(float(v) / (record["weather_wind100_speed_mean"] + 1e-6))
             record["weather_wind100_dir_cos"] = float(float(u) / (record["weather_wind100_speed_mean"] + 1e-6))
 
-        t2m = record.get("weather_t2m_mean")
+        t2m = WeatherFeatureBuilder._representative_record_value(record, "weather_t2m")
         if t2m is not None and np.isfinite(t2m):
             record["weather_t2m_c_mean"] = float(t2m) - 273.15
+
+    @staticmethod
+    def _representative_record_value(record: dict[str, float | pd.Timestamp], prefix: str) -> float | None:
+        """返回天气变量的代表值，兼容 mean 或仅 max/min 的低维天气配置。
+
+        C 实验为控制特征数使用 `spatial_stats: [max, min]`，此时不会生成
+        `weather_xxx_mean`。但风速、风向、摄氏温度等派生特征仍需要一个代表值。
+        这里优先使用 mean；没有 mean 时使用 (min + max) / 2；再退化到 max/min。
+        """
+        mean = record.get(f"{prefix}_mean")
+        if mean is not None and np.isfinite(mean):
+            return float(mean)
+
+        min_value = record.get(f"{prefix}_min")
+        max_value = record.get(f"{prefix}_max")
+        min_ok = min_value is not None and np.isfinite(min_value)
+        max_ok = max_value is not None and np.isfinite(max_value)
+        if min_ok and max_ok:
+            return 0.5 * (float(min_value) + float(max_value))
+        if max_ok:
+            return float(max_value)
+        if min_ok:
+            return float(min_value)
+        return None
 
     @staticmethod
     def _add_daily_weather_context(weather: pd.DataFrame) -> pd.DataFrame:

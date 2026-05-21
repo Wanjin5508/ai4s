@@ -1095,6 +1095,32 @@ weather_t2m_extreme_flag
 - 如果线上提升或持平，默认关闭 saturation；
 - 如果下降，说明物理边界对树模型有帮助，保留。
 
+实验记录：
+
+```text
+实验编号：032 / experiment_032_20260522_045632
+配置摘要：W-S0，base_spatial=true，spatial_stats=[max,min]，saturation=false，
+          load_city_weighted=false，renewable_data_driven=true，
+          candidate_lon_bounds=[97.0,112.0]，top_k=120，min_abs_corr=0.05。
+当前模型特征数：182。
+当前 weather_* 模型特征数：16。
+验证 best candidate：blend_top2_70_30 = 0.7*gbr_fast_current + 0.3*extra_trees。
+验证 val_profit / trade_days / negative_profit_days：14444.619041 / 56 / 0。
+验证 regret：2210.435258。
+与 024 对比：024 val=14454.100693，032 低 9.481651；
+             032 vs 024 output.csv price_mae=0.058730，power_diff_rows=342，
+             same_power_ratio=0.939619。
+与 030 对比：032 高 50.857136。
+与 031 对比：032 低 24.273904。
+输出重复检查：不是 exact duplicate，也不是 power duplicate。
+线上得分：未记录。
+结论：关闭 saturation 后验证略低于 024，但差距很小；saturation 有轻微正贡献，
+      不是主信号。结合 031 online=5199，当前线上锚点仍应保持
+      024 的 [max,min]+saturation=true。
+下一步：不建议提交 032。恢复 024 为稳定基线；5.2 saturation 消融可结束。
+        后续进入 5.3 新能源数据驱动天气细化，优先 target 级 wind/pv 拆分 top_k。
+```
+
 ### 5.3 新能源数据驱动天气细化
 
 目标：继续围绕当前最有效的 `weather_renewable_*` 做小步实验。
@@ -1116,7 +1142,8 @@ lon_bounds=[97.0,114.5] -> 验证略弱，模型一致性变差
 
 目的：风电和光伏的空间分布不同，不一定适合同一个 `top_k`。
 
-需要先支持 target 级别覆盖：
+代码已支持 target 级别覆盖。`targets[*].top_k/min_abs_corr/min_samples/lat_bounds/lon_bounds`
+缺省时回退到 `weather.regional.renewable_data_driven.*` 全局配置，因此历史配置仍可复现。
 
 ```yaml
 weather:
@@ -1140,8 +1167,17 @@ weather:
 第一轮建议：
 
 ```text
+W-R0:
+base_spatial.enabled = true
+spatial_stats = [max, min]
+saturation.enabled = true
+load_city_weighted.enabled = false
+renewable_data_driven.enabled = true
+candidate_lon_bounds = [97.0, 112.0]
+global top_k = 120
 wind top_k = 120
 pv top_k = 80
+min_abs_corr = 0.05
 ```
 
 原因：光伏有效区域可能比风电更集中，过多 GHI 网格容易引入无关辐照差异。

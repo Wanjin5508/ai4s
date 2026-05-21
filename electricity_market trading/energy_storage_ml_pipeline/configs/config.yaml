@@ -66,8 +66,8 @@ weather:
   variables: [ghi, t2m, u100, v100]
 
   # 粗略蒙西范围，用于减少大范围天气噪声；后续可根据 nc 网格和业务区域继续收紧。
-  # W-B0 消融实验关闭 base_spatial，只保留新能源数据驱动区域天气；
-  # 若要恢复 024 锚点，将 base_spatial.enabled 和 saturation.enabled 改回 true。
+  # 5.3 W-R0 消融：恢复 024 锚点的 base_spatial/saturation，
+  # 只测试新能源数据驱动权重里 wind/pv target 级 top_k 拆分。
   base_spatial:
     enabled: true
   lat_bounds: [37.0, 43.5]
@@ -78,16 +78,15 @@ weather:
   # 也减少模型学习“某天整体天气形状”的小样本过拟合。
   include_daily_summary: false
   saturation:
-    enabled: false
+    enabled: true
     wind_speed_cap: 25.0
     ghi_cap: 1000.0
     temperature_cold_c: -20.0
     temperature_hot_c: 35.0
 
   regional:
-    # W-B0: 只保留新能源侧数据驱动区域天气，关闭城市负荷天气和粗区域天气。
-    # 目的：验证 024 的涨分是否主要来自 weather_renewable_*，
-    # 而不是 weather_ghi/t2m/u100/v100 的粗区域 max/min 与 saturation 特征。
+    # 5.3 W-R0: 继续关闭城市负荷天气，保留粗区域天气和新能源数据驱动天气；
+    # 本轮只改变 wind/pv 的 target 级 top_k，用于判断光伏是否需要更集中的 GHI 网格。
     enabled: true
 
     load_city_weighted:
@@ -114,7 +113,7 @@ weather:
       enabled: true
       candidate_lat_bounds: [37.0, 43.5]
       candidate_lon_bounds: [97.0, 112.0]
-      top_k: 120
+      top_k: 120  # 全局 fallback；targets 下的 top_k 会覆盖该值。
       min_samples: 240
       min_abs_corr: 0.05
       add_ramp_features: true
@@ -124,11 +123,13 @@ weather:
           source: wind100_speed
           output_col: weather_renewable_wind_speed_weighted
           corr_direction: positive
+          top_k: 120
         - name: pv
           target_col: 光伏预测值
           source: ghi
           output_col: weather_renewable_pv_ghi_weighted
           corr_direction: positive
+          top_k: 80
 
 competition_features:
   raw_feature_cols:

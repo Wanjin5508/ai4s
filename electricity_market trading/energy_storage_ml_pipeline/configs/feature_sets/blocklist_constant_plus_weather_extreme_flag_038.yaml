@@ -1,0 +1,35 @@
+name: blocklist_constant_plus_weather_extreme_flag_038
+description: >
+  F-S1d / experiment_043 候选配置。在 040/F-S1a 的
+  blocklist_constant_both_splits_038 基础上，保留 041 已验证不可删除的
+  wind_pv_consistency_gap，也保留 042 中可能有用的连续冬季温度强度特征
+  weather_t2m_cold_degree，只额外删除 weather_t2m_extreme_flag。
+  042 同时删除 cold_degree 和 extreme_flag 后线上下降到 5211，因此 043
+  用于拆分判断：是否只有二值 extreme flag 可删，而连续 cold degree 必须保留。
+features:
+  # 040 / F-S1a: train 和 valid 两侧都恒定的 22 个特征。
+  - bidding_physical_minus_raw
+  - weather_ghi_cap_excess
+  - weather_ghi_over_cap_flag
+  - weather_t2m_hot_degree
+  - weather_wind100_speed_cap_excess
+  - weather_wind100_speed_over_cap_flag
+  - 光伏预测值_daylight_negative_flag
+  - 光伏预测值_negative_flag
+  - 光伏预测值_negative_magnitude
+  - 光伏预测值_night_negative_flag
+  - 光伏预测值_night_negative_magnitude
+  - 水电预测值_negative_flag
+  - 水电预测值_negative_magnitude
+  - 系统负荷预测值_negative_flag
+  - 系统负荷预测值_negative_magnitude
+  - 非市场化机组预测值_negative_flag
+  - 非市场化机组预测值_negative_magnitude
+  - 风光总加_分项不一致_flag
+  - 风光总加预测值_negative_flag
+  - 风光总加预测值_negative_magnitude
+  - 风电预测值_negative_flag
+  - 风电预测值_negative_magnitude
+
+  # 043 / F-S1d: 只测试删除冬季极端温度二值 flag。
+  - weather_t2m_extreme_flag

@@ -164,13 +164,13 @@ feature_engineering:
 # 特征精简 / 筛选
 # ============================================================
 feature_selection:
-  # F-S1b / 041：在 040/F-S1a 基础上，只额外删除 wind_pv_consistency_gap。
+  # F-S1c / 042：回到 040/F-S1a，保留 wind_pv_consistency_gap，只测试删除冬季温度极端特征。
   # 若需要复现 024/038 的完整 191 特征锚点，将 enabled 改回 false 即可。
   # 打开后，FeatureEngineer 会在生成完整特征名之后应用 allowlist/blocklist/topK。
   enabled: true
   mode: blocklist  # none / allowlist / blocklist / topk
   allowlist_path: configs/feature_sets/core_market_weather.yaml
-  blocklist_path: configs/feature_sets/blocklist_constant_plus_wind_pv_gap_038.yaml
+  blocklist_path: configs/feature_sets/blocklist_constant_plus_weather_cold_038.yaml
   selected_features_path: configs/feature_sets/selected_stable_top60.yaml
   top_k: 60
 

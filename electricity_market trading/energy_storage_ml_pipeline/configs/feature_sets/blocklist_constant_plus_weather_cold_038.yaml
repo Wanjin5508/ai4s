@@ -1,0 +1,36 @@
+name: blocklist_constant_plus_weather_cold_038
+description: >
+  F-S1c / experiment_042 候选配置。在 040/F-S1a 的
+  blocklist_constant_both_splits_038 基础上，保留 041 已验证不可删除的
+  wind_pv_consistency_gap，只额外删除 weather_t2m_cold_degree 和
+  weather_t2m_extreme_flag。两者在 target_months 切分中训练侧恒为 0、
+  验证侧有波动，可能是冬季有效信号，也可能是验证/测试季节特化噪声。
+  本实验用于单独验证天气极端温度饱和特征是否应保留。
+features:
+  # 040 / F-S1a: train 和 valid 两侧都恒定的 22 个特征。
+  - bidding_physical_minus_raw
+  - weather_ghi_cap_excess
+  - weather_ghi_over_cap_flag
+  - weather_t2m_hot_degree
+  - weather_wind100_speed_cap_excess
+  - weather_wind100_speed_over_cap_flag
+  - 光伏预测值_daylight_negative_flag
+  - 光伏预测值_negative_flag
+  - 光伏预测值_negative_magnitude
+  - 光伏预测值_night_negative_flag
+  - 光伏预测值_night_negative_magnitude
+  - 水电预测值_negative_flag
+  - 水电预测值_negative_magnitude
+  - 系统负荷预测值_negative_flag
+  - 系统负荷预测值_negative_magnitude
+  - 非市场化机组预测值_negative_flag
+  - 非市场化机组预测值_negative_magnitude
+  - 风光总加_分项不一致_flag
+  - 风光总加预测值_negative_flag
+  - 风光总加预测值_negative_magnitude
+  - 风电预测值_negative_flag
+  - 风电预测值_negative_magnitude
+
+  # 042 / F-S1c: 单独测试的冬季温度极端特征。
+  - weather_t2m_cold_degree
+  - weather_t2m_extreme_flag

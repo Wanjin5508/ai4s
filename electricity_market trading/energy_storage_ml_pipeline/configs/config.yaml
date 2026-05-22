@@ -31,7 +31,7 @@ data:
     test_policy: error
   physical_cleaning:
     enabled: true
-    # 不修改原始预测列，只新增 *_nonneg / *_flag / *_magnitude 等可解释特征。
+    # 024 天气锚点配置：不修改原始预测列，只新增 *_nonneg / *_flag / *_magnitude 等可解释特征。
     preserve_raw_columns: true
     solar_daylight_hours: [6, 20]
     wind_solar_consistency_ratio_threshold: 0.20
@@ -66,6 +66,9 @@ weather:
   variables: [ghi, t2m, u100, v100]
 
   # 粗略蒙西范围，用于减少大范围天气噪声；后续可根据 nc 网格和业务区域继续收紧。
+  # 024 天气锚点：base_spatial + [max, min] + saturation + 新能源数据驱动权重。
+  base_spatial:
+    enabled: true
   lat_bounds: [37.0, 43.5]
   lon_bounds: [97.0, 112.0]
   spatial_stats: [max, min] # [mean, median, max, min]
@@ -81,9 +84,7 @@ weather:
     temperature_hot_c: 35.0
 
   regional:
-    # weather_4_stability_top80: 以 022 的 weather_4 组合为基线，
-    # 只把新能源数据驱动权重的 top_k 从 120 收紧到 80。
-    # 目的：验证 022 的增益是否依赖过多相关网格；若 top80 仍稳，说明信号集中。
+    # 024 天气锚点：保留粗区域天气和新能源数据驱动天气；关闭城市负荷天气。
     enabled: true
 
     load_city_weighted:
@@ -109,7 +110,7 @@ weather:
       # 参与空间权重选择。
       enabled: true
       candidate_lat_bounds: [37.0, 43.5]
-      candidate_lon_bounds: [97.0, 113.5] # 原本 [97.0, 112.0]，可能会忽略乌兰察布附近的风电区域
+      candidate_lon_bounds: [97.0, 112.0]
       top_k: 120
       min_samples: 240
       min_abs_corr: 0.05
@@ -393,7 +394,7 @@ risk_control:
 # 策略层 A/B/C 实验。默认关闭，不影响 v2_price_only 主流程复现。
 # ============================================================
 strategy_experiments:
-  enabled: true
+  enabled: false
 
   # A. 多 backbone price-only 导出。用于恢复强基线并生成 B/C 的输入候选。
   multi_backbone:

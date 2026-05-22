@@ -60,6 +60,10 @@ class WeatherFeatureBuilder:
         作为系统级出力 proxy，与每个 nc 网格点的天气序列计算相关性，然后选出
         相关性最高的网格形成空间权重。这里没有使用真实出力、真实价格或测试标签，
         但仍必须只在训练折上拟合，否则验证集会间接受到自身分布影响。
+
+        target 配置允许覆盖全局 `top_k/min_abs_corr/min_samples/lat_bounds/lon_bounds`。
+        这用于 5.3 消融：风电和光伏的有效空间范围不同，统一 top_k 可能让
+        光伏引入过多无关 GHI 网格，或让风电漏掉更分散的风资源区域。
         """
         self._regional_weight_specs = {}
         self._regional_weights_fit_done = True
@@ -85,6 +89,8 @@ class WeatherFeatureBuilder:
                     "target_col": spec.get("target_col"),
                     "selected_grids": int(np.sum(np.asarray(spec["weights"]) > 0)),
                     "mean_abs_corr": round(float(spec.get("mean_abs_corr", 0.0)), 4),
+                    "top_k": spec.get("top_k"),
+                    "min_abs_corr": spec.get("min_abs_corr"),
                 }
                 for name, spec in self._regional_weight_specs.items()
             }
@@ -153,7 +159,7 @@ class WeatherFeatureBuilder:
         weather = weather.sort_values("weather_hour_tmp").reset_index(drop=True)
         weather = self._add_regional_ramp_features(weather)
 
-        include_daily = bool(get_config(self.config, "weather.include_daily_summary", True))
+        include_daily = self._base_spatial_enabled() and bool(get_config(self.config, "weather.include_daily_summary", True))
         if include_daily:
             weather = self._add_daily_weather_context(weather)
 
@@ -204,7 +210,8 @@ class WeatherFeatureBuilder:
 
         arr = self._select_first_forecast_time(arr, hour_dim=hour_dim)
         regional_arr = arr
-        base_arr = self._select_region(arr)
+        base_spatial_enabled = self._base_spatial_enabled()
+        base_arr = self._select_region(arr) if base_spatial_enabled else arr
         channel_names = self._channel_names(base_arr, channel_dim)
         variables = list(get_config(self.config, "weather.variables", channel_names))
         stats = list(get_config(self.config, "weather.spatial_stats", ["mean", "std"]))
@@ -214,13 +221,15 @@ class WeatherFeatureBuilder:
         records: list[dict[str, float | pd.Timestamp]] = []
         for hour_pos, valid_hour in enumerate(valid_hours):
             record: dict[str, float | pd.Timestamp] = {"weather_hour_tmp": valid_hour}
-            for channel_idx, channel_name in enumerate(channel_names):
-                if channel_name not in variables:
-                    continue
-                values = self._values_for_channel_hour(base_arr, channel_dim, channel_idx, hour_dim, hour_pos)
-                self._add_spatial_stats(record, channel_name, values, stats)
+            if base_spatial_enabled:
+                for channel_idx, channel_name in enumerate(channel_names):
+                    if channel_name not in variables:
+                        continue
+                    values = self._values_for_channel_hour(base_arr, channel_dim, channel_idx, hour_dim, hour_pos)
+                    self._add_spatial_stats(record, channel_name, values, stats)
             self._add_regional_weather_features(record, regional_arr, channel_dim, channel_names, hour_dim, hour_pos)
-            self._add_derived_weather_features(record)
+            if base_spatial_enabled:
+                self._add_derived_weather_features(record)
             records.append(record)
         return pd.DataFrame(records)
 
@@ -236,6 +245,7 @@ class WeatherFeatureBuilder:
             "weather.variables",
             ["u100", "v100", "t2m", "tp", "tcc", "sp", "ghi"],
         ))
+        base_spatial_enabled = self._base_spatial_enabled()
         stats = list(get_config(self.config, "weather.spatial_stats", ["mean", "std"]))
         available = [var for var in variables if var in ds.data_vars]
         if not available:
@@ -265,12 +275,13 @@ class WeatherFeatureBuilder:
         records: list[dict[str, float | pd.Timestamp]] = []
         for hour_pos, valid_hour in enumerate(valid_hours):
             record: dict[str, float | pd.Timestamp] = {"weather_hour_tmp": valid_hour}
-            for var in available:
-                arr = self._select_first_forecast_time(ds[var], hour_dim=hour_dim)
-                arr = self._select_region(arr)
-                values = self._values_for_variable_hour(arr, hour_dim, hour_pos)
-                self._add_spatial_stats(record, var, values, stats)
-            self._add_derived_weather_features(record)
+            if base_spatial_enabled:
+                for var in available:
+                    arr = self._select_first_forecast_time(ds[var], hour_dim=hour_dim)
+                    arr = self._select_region(arr)
+                    values = self._values_for_variable_hour(arr, hour_dim, hour_pos)
+                    self._add_spatial_stats(record, var, values, stats)
+                self._add_derived_weather_features(record)
             records.append(record)
         return pd.DataFrame(records)
 
@@ -325,6 +336,16 @@ class WeatherFeatureBuilder:
 
     def _regional_enabled(self) -> bool:
         return bool(get_config(self.config, "weather.regional.enabled", False))
+
+    def _base_spatial_enabled(self) -> bool:
+        """是否生成普通粗区域天气统计特征。
+
+        该开关只控制 `weather_{var}_{stat}`、基于这些统计量的风速/风向/温度
+        代表值，以及基于代表值的 daily summary。区域加权天气特征
+        `weather_load_*` / `weather_renewable_*` 独立受 `weather.regional.*`
+        控制，便于消融实验只保留新能源数据驱动天气。
+        """
+        return bool(get_config(self.config, "weather.base_spatial.enabled", True))
 
     def _add_regional_weather_features(
         self,
@@ -505,9 +526,24 @@ class WeatherFeatureBuilder:
             return None
 
         corr = self._corr_from_accumulator(accum)
-        min_samples = int(get_config(self.config, "weather.regional.renewable_data_driven.min_samples", 240))
-        min_abs_corr = float(get_config(self.config, "weather.regional.renewable_data_driven.min_abs_corr", 0.05))
-        top_k = int(get_config(self.config, "weather.regional.renewable_data_driven.top_k", 120))
+        min_samples = int(self._target_or_global(
+            target_cfg,
+            "min_samples",
+            "weather.regional.renewable_data_driven.min_samples",
+            240,
+        ))
+        min_abs_corr = float(self._target_or_global(
+            target_cfg,
+            "min_abs_corr",
+            "weather.regional.renewable_data_driven.min_abs_corr",
+            0.05,
+        ))
+        top_k = int(self._target_or_global(
+            target_cfg,
+            "top_k",
+            "weather.regional.renewable_data_driven.top_k",
+            120,
+        ))
         direction = str(target_cfg.get("corr_direction", "positive"))
         count = accum["count"]
 
@@ -534,6 +570,9 @@ class WeatherFeatureBuilder:
             "target_col": target_col,
             "lat_bounds": lat_bounds,
             "lon_bounds": lon_bounds,
+            "top_k": top_k,
+            "min_samples": min_samples,
+            "min_abs_corr": min_abs_corr,
             "weights": weights,
             "mean_abs_corr": float(np.nanmean(np.abs(corr[np.isfinite(weights) & (weights > 0)]))),
         }
@@ -689,6 +728,18 @@ class WeatherFeatureBuilder:
     def _renewable_target_configs(self) -> list[dict[str, Any]]:
         raw_targets = get_config(self.config, "weather.regional.renewable_data_driven.targets", [])
         return [self._as_dict(item) for item in raw_targets]
+
+    def _target_or_global(self, target_cfg: dict[str, Any], key: str, global_path: str, default: Any) -> Any:
+        """读取新能源 target 级参数，缺省时回退到全局配置。
+
+        `weather.regional.renewable_data_driven.targets[*]` 用来描述 wind/pv 等
+        不同新能源 proxy。5.3 消融需要只改变 pv 的 `top_k`，如果这里仍固定读取
+        全局 `top_k`，配置文件看似生效但实际所有 target 仍共享同一组网格数量，
+        会破坏实验可复现性。
+        """
+        if key in target_cfg and target_cfg[key] is not None:
+            return target_cfg[key]
+        return get_config(self.config, global_path, default)
 
     @staticmethod
     def _as_dict(obj: Any) -> dict[str, Any]:

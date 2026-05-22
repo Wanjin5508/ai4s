@@ -4,7 +4,8 @@
 `src/energy_pipeline/data/feature_engineering.py::FeatureEngineer.get_model_features()`，
 列出当前进入价格模型训练矩阵的特征，并说明每个主要配置开关会影响哪些特征。
 
-当前配置下，模型特征总数为 **191**。
+024 锚点配置下，模型特征总数为 **191**。消融实验分支会临时调整
+`configs/config.yaml`，具体实验特征数以第 5 节对应实验记录为准。
 
 ## 1. 特征入口
 
@@ -853,6 +854,17 @@ weather:
     enabled: true
 ```
 
+实现状态：
+
+```text
+已在 feature/feature-ablation-study 分支实现。
+代码位置：
+- src/energy_pipeline/data/weather.py
+- src/energy_pipeline/data/feature_engineering.py
+配置位置：
+- configs/config.yaml
+```
+
 预期行为：
 
 - `true`：保持当前行为，继续生成普通粗区域天气特征；
@@ -870,6 +882,17 @@ weather:
 #### 5.1.2 实验 W-B0：关闭粗区域天气和饱和特征
 
 目的：只保留新能源侧数据驱动天气，验证最纯净的 `weather_3` 是否更稳。
+
+当前分支已切换到该实验配置：
+
+```text
+base_spatial.enabled = false
+saturation.enabled = false
+candidate_lon_bounds = [97.0, 112.0]
+strategy_experiments.enabled = false
+当前模型特征数 = 170
+当前 weather_* 模型特征数 = 4
+```
 
 配置差异：
 
@@ -930,6 +953,32 @@ weather_renewable_pv_ghi_weighted_hourly_diff
 - 如果线上高于 5275，后续默认关闭粗区域天气；
 - 如果线上明显低于 5275，说明粗区域天气仍提供背景信号，恢复 `base_spatial.enabled: true`。
 
+实验记录：
+
+```text
+实验编号：030 / experiment_030_20260522_033154
+配置摘要：W-B0，base_spatial=false，saturation=false，
+  load_city_weighted=false，renewable_data_driven=true，
+  candidate_lon_bounds=[97.0,112.0]，top_k=120，min_abs_corr=0.05。
+验证 best candidate：blend_top2_equal = gbr_fast_current + extra_trees，权重 [0.5,0.5]。
+验证 val_profit / trade_days / negative_profit_days：
+  14393.761905 / 56 / 0。
+验证 regret：2261.292394。
+与 024 锚点对比：
+  024 best val_profit = 14454.100693，030 低 60.338788；
+  030 vs 024 output.csv: price_mae=0.048152，power_diff_rows=378，
+  same_power_ratio=0.933263。
+输出重复检查：不是 exact duplicate，也不是 power duplicate。
+线上得分：未记录。
+结论：
+  只保留 weather_renewable_* 不会导致验证收益崩溃，说明新能源数据驱动天气是
+  weather_3 的主信号；但相对 024 略降，且 CatBoost/ExtraTrees 单模型收益下降，
+  说明粗区域 max/min 与 saturation 仍可能提供背景天气信息。
+下一步：
+  不应直接默认关闭 base_spatial。优先做 W-B1，恢复 base_spatial 但把
+  spatial_stats 从 [max,min] 改为 [mean]，判断粗区域极值是否可替换为更稳的均值。
+```
+
 #### 5.1.3 实验 W-B1：只保留粗区域均值，不用极值
 
 目的：判断 `max/min` 是否过于极端，是否换成 `mean` 更稳。
@@ -963,6 +1012,39 @@ weather:
 
 - 只有当验证不低于 024 太多，且输出与 024 有足够差异时再提交；
 - 如果 W-B0 已经明显优于 024，可以跳过 W-B1。
+
+实验记录：
+
+```text
+实验编号：031 / experiment_031_20260522_041617
+配置摘要：W-B1，base_spatial=true，spatial_stats=[mean]，
+  saturation=true，load_city_weighted=false，renewable_data_driven=true，
+  candidate_lon_bounds=[97.0,112.0]，top_k=120，min_abs_corr=0.05。
+当前模型特征数：187。
+当前 weather_* 模型特征数：21。
+验证 best candidate：blend_top2_equal = gbr_fast_current + extra_trees，权重 [0.5,0.5]。
+验证 val_profit / trade_days / negative_profit_days：
+  14468.892946 / 56 / 0。
+验证 regret：2186.161353。
+与 024 锚点对比：
+  024 best val_profit = 14454.100693，031 高 14.792253；
+  031 vs 024 output.csv: price_mae=0.050128，power_diff_rows=316，
+  same_power_ratio=0.944209。
+与 030 对比：
+  030 best val_profit = 14393.761905，031 高 75.131041；
+  031 vs 030 output.csv: price_mae=0.031829，power_diff_rows=204，
+  same_power_ratio=0.963983。
+输出重复检查：不是 exact duplicate，也不是 power duplicate。
+线上得分：未记录。
+结论：
+  W-B1 是目前 5.1 中最好的消融结果。粗区域天气不应完全删除；
+  但把 [max,min] 极值替换为 [mean] 后，验证收益超过 024，且 regret 更低。
+  这支持“粗区域极值有噪声，均值作为背景天气更稳”的判断。
+下一步：
+  建议优先提交 031/output.csv 验证线上。若线上高于 5275，可把
+  spatial_stats=[mean] 升级为新的天气基线，再继续做 saturation 消融 W-S0。
+  若线上低于 024，则仍以 024 的 [max,min] 为线上锚点，只把 W-B1 作为离线参考。
+```
 
 ### 5.2 天气饱和特征消融
 
@@ -1013,6 +1095,32 @@ weather_t2m_extreme_flag
 - 如果线上提升或持平，默认关闭 saturation；
 - 如果下降，说明物理边界对树模型有帮助，保留。
 
+实验记录：
+
+```text
+实验编号：032 / experiment_032_20260522_045632
+配置摘要：W-S0，base_spatial=true，spatial_stats=[max,min]，saturation=false，
+          load_city_weighted=false，renewable_data_driven=true，
+          candidate_lon_bounds=[97.0,112.0]，top_k=120，min_abs_corr=0.05。
+当前模型特征数：182。
+当前 weather_* 模型特征数：16。
+验证 best candidate：blend_top2_70_30 = 0.7*gbr_fast_current + 0.3*extra_trees。
+验证 val_profit / trade_days / negative_profit_days：14444.619041 / 56 / 0。
+验证 regret：2210.435258。
+与 024 对比：024 val=14454.100693，032 低 9.481651；
+             032 vs 024 output.csv price_mae=0.058730，power_diff_rows=342，
+             same_power_ratio=0.939619。
+与 030 对比：032 高 50.857136。
+与 031 对比：032 低 24.273904。
+输出重复检查：不是 exact duplicate，也不是 power duplicate。
+线上得分：未记录。
+结论：关闭 saturation 后验证略低于 024，但差距很小；saturation 有轻微正贡献，
+      不是主信号。结合 031 online=5199，当前线上锚点仍应保持
+      024 的 [max,min]+saturation=true。
+下一步：不建议提交 032。恢复 024 为稳定基线；5.2 saturation 消融可结束。
+        后续进入 5.3 新能源数据驱动天气细化，优先 target 级 wind/pv 拆分 top_k。
+```
+
 ### 5.3 新能源数据驱动天气细化
 
 目标：继续围绕当前最有效的 `weather_renewable_*` 做小步实验。
@@ -1034,7 +1142,8 @@ lon_bounds=[97.0,114.5] -> 验证略弱，模型一致性变差
 
 目的：风电和光伏的空间分布不同，不一定适合同一个 `top_k`。
 
-需要先支持 target 级别覆盖：
+代码已支持 target 级别覆盖。`targets[*].top_k/min_abs_corr/min_samples/lat_bounds/lon_bounds`
+缺省时回退到 `weather.regional.renewable_data_driven.*` 全局配置，因此历史配置仍可复现。
 
 ```yaml
 weather:
@@ -1058,8 +1167,17 @@ weather:
 第一轮建议：
 
 ```text
+W-R0:
+base_spatial.enabled = true
+spatial_stats = [max, min]
+saturation.enabled = true
+load_city_weighted.enabled = false
+renewable_data_driven.enabled = true
+candidate_lon_bounds = [97.0, 112.0]
+global top_k = 120
 wind top_k = 120
 pv top_k = 80
+min_abs_corr = 0.05
 ```
 
 原因：光伏有效区域可能比风电更集中，过多 GHI 网格容易引入无关辐照差异。
@@ -1069,6 +1187,38 @@ pv top_k = 80
 - 如果验证接近 024，优先提交；
 - 如果线上提升，继续围绕 `pv top_k=60/100` 小步搜索；
 - 如果下降，恢复统一 `top_k=120`。
+
+实验记录：
+
+```text
+实验编号：033 / experiment_033_20260522_053924
+配置摘要：W-R0，base_spatial=true，spatial_stats=[max,min]，saturation=true，
+          load_city_weighted=false，renewable_data_driven=true，
+          candidate_lon_bounds=[97.0,112.0]，global top_k=120，
+          wind top_k=120，pv top_k=80，min_abs_corr=0.05。
+当前模型特征数：191。
+当前 weather_* 模型特征数：25。
+验证 best candidate：blend_top2_equal = 0.5*gbr_fast_current + 0.5*extra_trees。
+验证 val_profit / trade_days / negative_profit_days：14494.443997 / 55 / 0。
+验证 regret：2160.610303。
+与 024 对比：024 val=14454.100693，033 高 40.343304；
+             033 vs 024 output.csv price_mae=0.044408，
+             power_diff_rows=314，same_power_ratio=0.944562。
+与 031 对比：033 高 25.551051；
+             033 vs 031 output.csv price_mae=0.030491，
+             power_diff_rows=214，same_power_ratio=0.962218。
+与 032 对比：033 高 49.824955；
+             033 vs 032 output.csv price_mae=0.034560，
+             power_diff_rows=176，same_power_ratio=0.968927。
+输出重复检查：不是 exact duplicate，也不是 power duplicate。
+线上得分：5119。
+结论：pv top_k 从 120 收缩到 80 后，验证收益超过 024/031/032，
+      但线上明显低于 024 的 5275，也低于 031 的 5199。该结果否定
+      “只收缩 pv top_k=80 就能稳定提升”的假设。
+提交结论：033 不应作为新锚点。
+下一步：恢复统一 top_k=120，进入 W-R1 分目标 lon/lat bounds；不要继续围绕
+        pv top_k=60/100 做搜索，否则容易继续追逐验证集偶然收益。
+```
 
 #### 5.3.2 实验 W-R1：风电和光伏拆分候选区域
 
@@ -1100,6 +1250,38 @@ targets:
 
 - 只有当输出和 024 有明显差异且验证不差时提交；
 - 如果 wind 扩展导致模型一致性下降，恢复风电 `lon_bounds: [97.0,112.0]`。
+
+实验记录：
+
+```text
+实验编号：034 / experiment_034_20260522_062219
+配置摘要：W-R1，base_spatial=true，spatial_stats=[max,min]，saturation=true，
+          load_city_weighted=false，renewable_data_driven=true，
+          global candidate_lon_bounds=[97.0,112.0]，global top_k=120，
+          wind top_k=120，wind bounds=lat[37.0,43.5]/lon[97.0,113.0]，
+          pv top_k=120，pv bounds=lat[37.0,42.5]/lon[97.0,112.0]，
+          min_abs_corr=0.05。
+当前模型特征数：191。
+当前 weather_* 模型特征数：25。
+验证 best candidate：gbr_fast_current。
+验证 val_profit / trade_days / negative_profit_days：14434.136965 / 56 / 0。
+验证 regret：2220.917334。
+与 024 对比：024 val=14454.100693，034 低 19.963728；
+             034 vs 024 output.csv price_mae=0.104411，
+             power_diff_rows=516，same_power_ratio=0.908898。
+与 033 对比：033 val=14494.443997，034 低 60.307031；
+             034 vs 033 output.csv price_mae=0.090583，
+             power_diff_rows=436，same_power_ratio=0.923023。
+输出重复检查：duplicate report 显示与历史 gbr_fast_current 输出完全重复；
+              本地可见 034 与 027_20260521_230255 不是完全重复。
+线上得分：未记录。
+结论：W-R1 未带来收益，模型选择退化为单一 gbr_fast_current，说明当前
+      wind 东扩 / pv 北侧收缩的 bounds 假设不稳定。分目标 bounds 不应继续
+      作为优先搜索方向。
+提交结论：不建议提交 034。
+下一步：恢复 024 锚点配置；5.3 新能源空间微调暂时停止，转入 5.4 只验证
+        城市负荷温度天气，或进入非天气特征消融。
+```
 
 ### 5.4 城市负荷天气特征复核
 
@@ -1141,6 +1323,39 @@ weather_load_extreme_flag
 - 如果验证无明显优势，不提交；
 - 只有在验证和输出都显示明显新信息时才提交。
 
+实验记录：
+
+```text
+实验编号：035 / experiment_035_20260522_185919
+配置摘要：W-L0，base_spatial=true，spatial_stats=[max,min]，saturation=true，
+          load_city_weighted=true，load_city_weighted.features=[t2m]，
+          renewable_data_driven=true，candidate_lon_bounds=[97.0,112.0]，
+          top_k=120，min_abs_corr=0.05。
+当前模型特征数：196。
+当前 weather_* 模型特征数：30。
+新增 weather_load_* 特征数：5。
+验证 best candidate：blend_top2_70_30 = 0.7*extra_trees + 0.3*gbr_fast_current。
+验证 val_profit / trade_days / negative_profit_days：14439.744513 / 55 / 0。
+验证 regret：2215.309786。
+与 024 对比：024 val=14454.100693，035 低 14.356180；
+             035 vs 024 output.csv price_mae=0.054614，
+             power_diff_rows=330，same_power_ratio=0.941737。
+与 031 对比：031 val=14468.892946，035 低 29.148433；
+             035 vs 031 output.csv price_mae=0.042786，
+             power_diff_rows=302，same_power_ratio=0.946681。
+与 034 对比：034 val=14434.136965，035 高 5.607548；
+             035 vs 034 output.csv price_mae=0.120193，
+             power_diff_rows=642，same_power_ratio=0.886653。
+输出重复检查：不是 exact duplicate，也不是 power duplicate。
+线上得分：未记录。
+结论：只加入城市负荷温度天气后，验证仍低于 024，且输出相对 024 改动较大。
+      这说明 `weather_load_t2m_*` 没有提供稳定增益，至少不应在当前特征集下
+      默认开启。
+提交结论：不建议提交 035。
+下一步：关闭 `weather.regional.load_city_weighted.enabled`，恢复 024 锚点；
+        5.4 城市负荷天气复核可暂时结束，进入 5.5 物理清洗特征消融。
+```
+
 ### 5.5 物理清洗特征消融
 
 目标：判断 28 个物理清洗衍生特征是否整体有效。
@@ -1167,6 +1382,38 @@ data:
 
 - 如果验证接近 024 且输出不重复，值得提交一次；
 - 如果线上下降，保留物理清洗特征。
+
+实验记录：
+
+```text
+实验编号：036 / experiment_036_20260522_193700
+配置摘要：P-C0，base_spatial=true，spatial_stats=[max,min]，saturation=true，
+          load_city_weighted=false，renewable_data_driven=true，
+          candidate_lon_bounds=[97.0,112.0]，top_k=120，min_abs_corr=0.05，
+          data.physical_cleaning.enabled=false。
+当前模型特征数：163。
+当前 weather_* 模型特征数：25。
+当前物理清洗衍生特征数：0，较 024 少 28 个。
+验证 best candidate：blend_top2_equal = 0.5*extra_trees + 0.5*gbr_fast_current。
+验证 val_profit / trade_days / negative_profit_days：14431.231927 / 56 / 0。
+验证 regret：2223.822372。
+与 024 对比：024 val=14454.100693，036 低 22.868765；
+             036 vs 024 output.csv price_mae=0.043880，
+             power_diff_rows=348，same_power_ratio=0.938559。
+与 031 对比：031 val=14468.892946，036 低 37.661018；
+             036 vs 031 output.csv price_mae=0.033494，
+             power_diff_rows=234，same_power_ratio=0.958686。
+与 035 对比：035 val=14439.744513，036 低 8.512586；
+             036 vs 035 output.csv price_mae=0.045016，
+             power_diff_rows=310，same_power_ratio=0.945268。
+输出重复检查：不是 exact duplicate，也不是 power duplicate。
+线上得分：未记录。
+结论：关闭 28 个物理清洗衍生特征后，验证收益低于 024，且输出相对 024
+      改动较大。这说明这组特征整体并非纯噪声，至少不能整体删除。
+提交结论：不建议提交 036。
+下一步：恢复 `data.physical_cleaning.enabled=true`。若后续做特征精简，不应
+        以“整组删除物理清洗”为方向，而应在特征筛选机制中逐列判断冗余项。
+```
 
 #### 5.5.2 实验 P-C1：只保留风光一致性特征
 

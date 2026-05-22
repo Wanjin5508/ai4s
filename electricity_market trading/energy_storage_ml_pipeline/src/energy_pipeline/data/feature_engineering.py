@@ -646,6 +646,7 @@ class FeatureEngineer:
         if not bool(get_config(self.config, "weather.enabled", False)):
             return []
 
+        base_spatial_enabled = bool(get_config(self.config, "weather.base_spatial.enabled", True))
         variables = list(get_config(
             self.config,
             "weather.variables",
@@ -654,24 +655,25 @@ class FeatureEngineer:
         stats = list(get_config(self.config, "weather.spatial_stats", ["mean", "std"]))
 
         base_features: list[str] = []
-        for var in variables:
-            for stat in stats:
-                base_features.append(f"weather_{var}_{stat}")
+        if base_spatial_enabled:
+            for var in variables:
+                for stat in stats:
+                    base_features.append(f"weather_{var}_{stat}")
 
-        if "u100" in variables and "v100" in variables:
-            base_features.extend(
-                [
-                    "weather_wind100_speed_mean",
-                    "weather_wind100_dir_sin",
-                    "weather_wind100_dir_cos",
-                ]
-            )
-        if "t2m" in variables:
-            base_features.append("weather_t2m_c_mean")
+            if "u100" in variables and "v100" in variables:
+                base_features.extend(
+                    [
+                        "weather_wind100_speed_mean",
+                        "weather_wind100_dir_sin",
+                        "weather_wind100_dir_cos",
+                    ]
+                )
+            if "t2m" in variables:
+                base_features.append("weather_t2m_c_mean")
 
         daily_context_base_features = list(base_features)
 
-        if bool(get_config(self.config, "weather.saturation.enabled", True)):
+        if base_spatial_enabled and bool(get_config(self.config, "weather.saturation.enabled", True)):
             if "u100" in variables and "v100" in variables:
                 base_features.extend(
                     [
@@ -697,7 +699,7 @@ class FeatureEngineer:
                     ]
                 )
 
-        if bool(get_config(self.config, "weather.include_daily_summary", True)):
+        if base_spatial_enabled and bool(get_config(self.config, "weather.include_daily_summary", True)):
             daily_features = []
             for col in daily_context_base_features:
                 daily_features.extend(

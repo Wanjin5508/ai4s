@@ -30,8 +30,11 @@ data:
     train_policy: drop
     test_policy: error
   physical_cleaning:
-    enabled: true
-    # 不修改原始预测列，只新增 *_nonneg / *_flag / *_magnitude 等可解释特征。
+    # 5.5 P-C0 / experiment_036: 关闭物理清洗衍生特征消融。
+    # 注意：不删除原始官方列，只是不再新增 *_nonneg / *_flag / *_magnitude
+    # 等异常标记和一致性特征，用于判断这组小样本物理特征是否冗余。
+    enabled: false
+    # enabled=true 时，不修改原始预测列，只新增可解释特征。
     preserve_raw_columns: true
     solar_daylight_hours: [6, 20]
     wind_solar_consistency_ratio_threshold: 0.20
@@ -66,8 +69,7 @@ weather:
   variables: [ghi, t2m, u100, v100]
 
   # 粗略蒙西范围，用于减少大范围天气噪声；后续可根据 nc 网格和业务区域继续收紧。
-  # 5.4 W-L0 消融：恢复 024 锚点的 base_spatial/saturation/renewable top_k，
-  # 只额外开启城市负荷温度天气，验证 weather_load_t2m_* 是否有稳定增益。
+  # 5.5 P-C0 消融：恢复 024 天气锚点，只关闭 data.physical_cleaning.enabled。
   base_spatial:
     enabled: true
   lat_bounds: [37.0, 43.5]
@@ -85,18 +87,18 @@ weather:
     temperature_hot_c: 35.0
 
   regional:
-    # 5.4 W-L0: 保留粗区域天气和新能源数据驱动天气；
-    # 本轮只新增城市负荷侧温度天气，避免风速/光照负荷天气同时进入造成归因混乱。
+    # 5.5 P-C0: 保留粗区域天气和新能源数据驱动天气；
+    # 关闭城市负荷天气，避免与物理清洗特征消融混杂。
     enabled: true
 
     load_city_weighted:
       # 负荷侧天气不能简单用全蒙西均值。蒙西人口/工业负荷高度集中，
       # 这里用代表城市坐标做高斯核加权，得到更接近负荷敏感区域的温度/风/光照。
       # 坐标均位于官方 nc 网格范围内，也位于当前粗蒙西 bounds 内。
-      enabled: true
+      enabled: false
       gaussian_sigma_deg: 0.45
       min_total_weight: 1.0e-12
-      features: [t2m]
+      features: [t2m, wind100_speed, ghi]
       cities:
         - {name: hohhot, lat: 40.82, lon: 111.67, weight: 1.0}
         - {name: baotou, lat: 40.66, lon: 109.84, weight: 1.0}

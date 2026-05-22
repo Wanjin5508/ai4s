@@ -1,26 +1,61 @@
-# Energy Storage Profit-Oriented ML Pipeline
+# Energy Storage ML Pipeline
 
-这是一个面向“储能电站收益优化竞赛”的可插拔机器学习项目骨架。重构目标是把前期临时实验脚本 `v2`、`v3`、`v3.1` 统一纳入现有数据管线，避免后续版本越多、脚本越多、算法难以管理的问题。
+这是一个面向电力市场储能竞赛的收益导向机器学习项目。项目目标不是单纯压低电价预测 RMSE，而是围绕最终提交文件 `times,实时价格,power`，稳定选择更有收益的价格预测模型和充放电窗口策略。
 
-## 1. 本次重构解决的问题
+当前主线是：
 
-前期脚本的实验逻辑大致如下：
-
-| 版本 | 核心能力 | 当前整合位置 |
-|---|---|---|
-| v2 | 不按 RMSE 选模型，而是按验证集套利收益选择价格模型/融合模型 | `training/profit_selection.py` |
-| v3 | 用价格模型生成每日 top-k 合法充放电窗口，再训练 `window_profit_model` 直接 rerank | `optimization/window_rerank.py` |
-| v3.1 | 在 v3 基础上增加 `residual hybrid rerank`，用残差模型保守校正 price-only 排序 | `optimization/window_rerank.py` |
-
-主入口仍然是：
-
-```bash
-python run_pipeline.py
+```text
+官方边界条件 + 可配置气象特征
+-> 完整日清洗和特征工程
+-> 多模型价格预测
+-> 按验证集日收益选择 price backbone / blend
+-> 固定 8 点充电 + 8 点放电窗口策略
+-> submission 实验归档和重复检查
 ```
 
-## 环境重建
+## 1. 当前状态
 
-建议本地电脑和云服务器都从同一份 `requirements.txt` 重建环境，保证传统机器学习模型和 PyTorch 时序模型的依赖一致。
+当前最稳定的线上锚点是 `experiment_024 / weather_3`：
+
+```text
+线上得分: 5275
+algorithm: v2_price_only
+weather.enabled: true
+weather.spatial_stats: [max, min]
+weather.saturation.enabled: true
+weather.regional.renewable_data_driven.enabled: true
+weather.regional.load_city_weighted.enabled: false
+renewable_data_driven.top_k: 120
+renewable_data_driven.min_abs_corr: 0.05
+```
+
+当前 `configs/config.yaml` 可能处在消融实验状态。例如现在是 5.4 W-L0，用于验证城市负荷温度天气，不代表已经确认的新最佳配置。复现实验时必须以对应 `outputs/submissions/experiment_*/config.yaml` 为准。
+
+已知实验结论：
+
+| 方向                   | 结论                                         |
+| -------------------- | ------------------------------------------ |
+| 无天气强基线               | `experiment_012` 线上 5059，是无天气参考线           |
+| weather_3            | `experiment_024` 线上 5275，是当前天气特征锚点         |
+| 粗区域 `[mean]`         | `experiment_031` 线上 5199，验证较高但线上不如 024     |
+| 关闭 saturation        | `experiment_032` 验证略低，不建议替代 024            |
+| pv `top_k=80`        | `experiment_033` 验证最高但线上 5119，说明验证集对空间微调敏感 |
+| wind/pv 分 bounds     | `experiment_034` 验证低于 024，不建议提交            |
+| 城市负荷温度天气            | `experiment_035` 验证低于 024，不建议提交            |
+| DLinear 小权重融合        | 已验证为负增益，不作为当前优先方向                          |
+| window/hybrid rerank | 有过拟合风险，当前主线优先保持 `v2_price_only`            |
+
+详细特征和消融记录见 [docs/feature_inventory.md](docs/feature_inventory.md)。
+
+## 2. 快速开始
+
+进入项目目录：
+
+```bash
+cd "electricity_market trading/energy_storage_ml_pipeline"
+```
+
+创建环境：
 
 ```bash
 conda create -n energy_storage python=3.11 -y
@@ -28,237 +63,270 @@ conda activate energy_storage
 pip install -r requirements.txt
 ```
 
-当前深度学习价格模型只依赖 PyTorch 本体，`requirements.txt` 固定为：
-
-```text
-torch==2.8.0
-```
-
-如果云服务器需要使用指定 CUDA wheel，先安装与 CUDA 匹配的 PyTorch wheel，再安装项目依赖：
+运行主流程：
 
 ```bash
-# macOS / CPU 环境
-pip install torch==2.8.0
-pip install -r requirements.txt
-
-# CUDA 12.8 服务器示例
-pip install torch==2.8.0 --index-url https://download.pytorch.org/whl/cu128
-pip install -r requirements.txt
-
-# CUDA 12.9 服务器示例
-pip install torch==2.8.0 --index-url https://download.pytorch.org/whl/cu129
-pip install -r requirements.txt
-
-# CUDA 12.6 服务器示例
-pip install torch==2.8.0 --index-url https://download.pytorch.org/whl/cu126
-pip install -r requirements.txt
+python run_pipeline.py
 ```
 
-说明：
+生成的主提交文件在：
 
-- macOS Apple Silicon 本地使用 `torch==2.8.0` 即可，MPS 是否可用由 `torch.backends.mps.is_available()` 判断；
-- CPU 环境同样使用 `torch==2.8.0`；
-- CUDA 服务器如果需要指定 CUDA wheel，优先按 PyTorch 官方安装页选择与驱动匹配的 index-url，再安装 `torch==2.8.0`；
-- 当前项目不需要 `torchvision` 和 `torchaudio`，除非后续新增视觉或音频相关模块；如果确实需要完整 PyTorch 套件，2.8.0 对应版本是 `torchvision==0.23.0`、`torchaudio==2.8.0`。
+```text
+outputs/submissions/output.csv
+```
 
-运行模式由 `configs/config.yaml` 控制：
+每次运行还会自动创建实验归档目录：
+
+```text
+outputs/submissions/experiment_XXX_YYYYmmdd_HHMMSS/
+├── config.yaml
+├── experiment_log.md
+├── output.csv
+├── predictions/
+└── reports/
+```
+
+提交前优先使用归档目录里的 `output.csv`，而不是只看根目录下会被覆盖的 `outputs/submissions/output.csv`。
+
+## 3. 数据路径
+
+默认路径由 `configs/config.yaml` 控制：
+
+```yaml
+paths:
+  train_features_path: data/raw/train/mengxi_boundary_anon_filtered.csv
+  train_labels_path: data/raw/train/mengxi_node_price_selected.csv
+  test_features_path: data/raw/test/test_in_feature_ori.csv
+  submission_dir: outputs/submissions
+```
+
+气象 nc 文件默认路径：
+
+```yaml
+weather:
+  nc_dir: data/external/all_nc
+```
+
+官方 nc 文件格式目前按以下结构读取：
+
+```text
+data(time, lead_time, channel, lat, lon)
+channel: ['ghi', 'sp', 't2m', 'tcc', 'tp', 'u100', 'v100']
+time: UTC 起报时间
+lead_time: 0-23 小时
+```
+
+代码会优先使用 nc 自带的 `channel` 坐标；`channel_names` 只在坐标缺失或不可解析时作为 fallback。
+
+## 4. 推荐运行配置
+
+当前主流程推荐使用 `v2_price_only`：
 
 ```yaml
 profit_pipeline:
-  algorithm: v3_1_hybrid_rerank
+  algorithm: v2_price_only
   final_mode: auto
 ```
 
 支持的 `algorithm`：
 
-```text
-legacy_rmse             # 保留原始管线行为：按 RMSE/MAE 选模型，再做 price-only 策略
-v2_price_only           # 收益导向选择价格模型/融合模型，只导出 price-only
-v3_window_rerank        # 在 v2 backbone 上增加 pure window rerank
-v3_1_hybrid_rerank      # 在 v3 基础上增加 residual hybrid rerank，并自动选择主提交
+| algorithm            | 说明                                |
+| -------------------- | --------------------------------- |
+| `legacy_rmse`        | baseline 旧管线，按 RMSE/MAE 选择价格模型    |
+| `v2_price_only`      | 当前主线，按*验证集策略收益*选择价格模型或 blend      |
+| `v3_window_rerank`   | 训练窗口收益模型做 rerank，容易过拟合            |
+| `v3_1_hybrid_rerank` | residual hybrid rerank，当前不是优先提交路线 |
+
+验证集当前采用 1-2 月目标月份验证，以贴近测试集月份：
+
+```yaml
+split:
+  validation_strategy: target_months
+  target_months: [1, 2]
+  target_month_train_policy: exclude_target_months
 ```
 
-## 2. 项目结构
+正式提交前可以临时开启 rolling validation 做稳定性观察，但当前不建议让 rolling 直接覆盖主选择指标：
+
+```yaml
+profit_pipeline:
+  validation:
+    rolling:
+      enabled: false
+      use_for_selection: false
+```
+
+## 5. 项目结构
 
 ```text
-energy_storage_ml_pipeline_refactor/
+energy_storage_ml_pipeline/
 ├── configs/
 │   └── config.yaml
+├── data/
+├── docs/
+│   ├── extension_guide.md
+│   └── feature_inventory.md
+├── outputs/
 ├── run_pipeline.py
 ├── requirements.txt
-├── docs/
-│   └── extension_guide.md
-└── src/
-    └── energy_pipeline/
-        ├── config.py
-        ├── data/
-        │   ├── loader.py
-        │   ├── cleaner.py
-        │   ├── feature_engineering.py
-        │   ├── splitter.py
-        │   └── pipeline.py
-        ├── models/
-        │   ├── base.py
-        │   ├── registry.py
-        │   └── sklearn_models.py
-        ├── training/
-        │   ├── trainer.py
-        │   ├── evaluator.py
-        │   └── profit_selection.py
-        ├── optimization/
-        │   ├── threshold_search.py
-        │   ├── strategy.py
-        │   ├── window_rerank.py
-        │   ├── battery.py
-        │   └── backtester.py
-        ├── reporting/
-        │   └── exporter.py
-        └── utils/
-            ├── config_utils.py
-            └── logging.py
+└── src/energy_pipeline/
+    ├── config.py
+    ├── data/
+    │   ├── loader.py
+    │   ├── cleaner.py
+    │   ├── feature_engineering.py
+    │   ├── splitter.py
+    │   ├── weather.py
+    │   └── pipeline.py
+    ├── models/
+    │   ├── base.py
+    │   ├── registry.py
+    │   ├── sklearn_models.py
+    │   └── torch_sequence_models.py
+    ├── optimization/
+    │   ├── strategy.py
+    │   ├── threshold_search.py
+    │   ├── window_rerank.py
+    │   └── battery.py
+    ├── reporting/
+    │   └── exporter.py
+    ├── training/
+    │   ├── evaluator.py
+    │   ├── profit_selection.py
+    │   └── trainer.py
+    └── utils/
+        ├── config_utils.py
+        └── logging.py
 ```
 
-## 3. 架构说明
+核心模块：
+
+| 模块 | 职责 |
+|---|---|
+| `data/loader.py` | 读取训练、测试、标签，合并 `times` |
+| `data/cleaner.py` | 排序、去重、缺失填充、完整日过滤 |
+| `data/weather.py` | 读取 nc 气象，生成粗区域、城市负荷、新能源区域天气 |
+| `data/feature_engineering.py` | 构造竞价空间、供需、日内、rank、profile、天气等模型特征 |
+| `training/profit_selection.py` | 按日收益而不是 RMSE 选择价格模型和 blend |
+| `optimization/strategy.py` | 根据预测电价生成每日充放电窗口 |
+| `reporting/exporter.py` | 导出 submission、实验日志、配置快照和重复检查报告 |
+
+## 6. 主流程
 
 ```mermaid
 flowchart TD
     A[configs/config.yaml] --> B[run_pipeline.py]
-
     B --> C[DataPipeline]
     C --> C1[DataLoader]
     C --> C2[DataCleaner]
-    C --> C3[FeatureEngineer]
-    C --> C4[TimeSeriesSplitter]
-
-    B --> D{algorithm}
-    D -->|legacy_rmse| E[Trainer + Evaluator]
-    D -->|v2/v3/v3.1| F[ProfitPriceSelector]
-
-    F --> F1[训练 enabled 价格模型]
-    F --> F2[验证集阈值搜索]
-    F --> F3[按 mean_daily_profit 选 backbone]
-    F --> F4[可选 top-k 模型融合]
-
-    F --> G{是否启用 window rerank}
-    G -->|v2_price_only| H[FixedWindowDailySpreadStrategy]
-    G -->|v3/v3.1| I[WindowRerankSelector]
-
-    I --> I1[生成每日 top-k 合法窗口候选]
-    I --> I2[pure window_profit_model]
-    I --> I3[hybrid residual model]
-    I --> I4[验证集选择 final_mode]
-
-    H --> J[output.csv]
-    I4 --> J[output.csv]
+    C --> C3[WeatherFeatureBuilder]
+    C --> C4[FeatureEngineer]
+    C --> C5[TimeSeriesSplitter]
+    B --> D[ProfitPriceSelector]
+    D --> D1[训练 enabled 价格模型]
+    D --> D2[验证集枚举充放电窗口]
+    D --> D3[按 mean_daily_profit 选择 single / blend]
+    D --> E[全量重训最佳 backbone]
+    E --> F[FixedWindowDailySpreadStrategy]
+    F --> G[output.csv]
+    G --> H[实验归档和 duplicate check]
 ```
 
-## 4. 输出文件
+重要原则：
 
-典型输出如下：
+- 模型选择以 `mean_daily_profit` 为主，不以单点 RMSE 为主。
+- 训练集中的非完整日期会被过滤，避免污染日内 profile 和 daily rank。
+- 气象区域权重只用训练折拟合，再复用到验证和测试，避免验证分布泄漏。
+- 每次运行都保存配置快照，后续复现实验必须读取当次 `experiment_*/config.yaml`。
+
+## 7. 特征工程
+
+### 7.1 竞价空间
+
+攻略公式对应：
 
 ```text
-outputs/
-├── predictions/
-│   └── sklearn_baseline_output.csv
-├── submissions/
-│   ├── output.csv                    # 主提交文件
-│   ├── output_price_only.csv          # price-only 对照
-│   ├── output_window_rerank.csv       # pure window rerank 对照
-│   └── output_hybrid_residual.csv     # hybrid residual 对照
-├── reports/
-│   ├── profit_price_model_selection.csv
-│   ├── best_price_candidate.json
-│   ├── profit_window_rerank_selection.csv
-│   ├── profit_hybrid_residual_selection.csv
-│   └── final_strategy_selection.json
-└── models/
-    └── *.joblib
+bidding_space_pred =
+系统负荷预测值
+- 风光总加预测值
+- 水电预测值
++ 联络线预测值
+- 非市场化机组预测值
 ```
 
-`output.csv` 始终保持竞赛提交格式：
+当前仍保留 `legacy_supply_demand_gap_mode`，因为线上历史高分与旧联络线符号假设有关：
+
+```yaml
+feature_engineering:
+  bidding_space_features:
+    legacy_supply_demand_gap_mode: old  # guide_alias / old
+```
+
+不要在不了解实验编号的情况下随意切换该字段。004 证明把历史特征强行改成攻略口径会显著掉分。
+
+### 7.2 物理清洗
+
+配置：
+
+```yaml
+data:
+  complete_day_filter:
+    enabled: true
+  physical_cleaning:
+    enabled: true
+```
+
+处理内容包括：
+
+- 完整日过滤，训练日必须为 96 个点；
+- 光伏夜间负值、日间负值标记；
+- 风光总加与风电、光伏分项一致性特征；
+- 非负边界条件派生特征；
+- 保留原始列，不直接覆盖官方输入。
+
+### 7.3 气象特征
+
+气象特征由几个层次组成：
+
+| 层次 | 配置 | 说明 |
+|---|---|---|
+| 粗区域天气 | `weather.base_spatial.enabled` | 在蒙西粗 bounds 上聚合 `ghi/t2m/u100/v100` |
+| 极端边界天气 | `weather.saturation.enabled` | 风速、GHI、温度饱和和极端标记 |
+| 新能源数据驱动天气 | `weather.regional.renewable_data_driven.enabled` | 用训练期官方风光预测与 nc 网格相关性选择区域权重 |
+| 城市负荷天气 | `weather.regional.load_city_weighted.enabled` | 用代表城市高斯核加权温度、风速或光照 |
+
+当前已验证最有效的是新能源数据驱动天气。城市负荷温度天气 W-L0 验证低于 024，暂不建议默认开启。
+
+### 7.4 特征清单
+
+完整配置到特征列的映射见：
 
 ```text
-times,实时价格,power
+docs/feature_inventory.md
 ```
 
-其中：
+当你新增或删除特征开关时，需要同步更新该文档，否则实验结果很难复盘。
 
-- `times` 来自测试集时间戳；
-- `实时价格` 是模型预测价格；
-- `power` 是策略生成的充放电功率，负数表示充电，正数表示放电。
+## 8. 模型
 
-## 5. 如何新增价格预测算法
+模型通过 `ModelRegistry` 注册，通过 `configs/config.yaml` 控制是否启用。
 
-新增价格模型只需要三步。
+已支持：
 
-### 5.1 新增模型类
+| class_key | 实现 | 说明 |
+|---|---|---|
+| `gradient_boosting` | sklearn GBR | 当前强基线之一 |
+| `hist_gradient_boosting` | sklearn HGB | 快速树模型 |
+| `extra_trees` | sklearn ExtraTrees | 当前强基线之一 |
+| `random_forest` | sklearn RF | 备选 |
+| `safe_sklearn_voting` | sklearn voting | 保守融合 |
+| `lightgbm` | LightGBM | 可选依赖 |
+| `catboost` | CatBoost | 天气锚点 024 的重要候选之一 |
+| `xgboost` | XGBoost | 可选依赖 |
+| `dlinear` | PyTorch | 已验证小权重融合不稳定 |
+| `nhits` | PyTorch | 轻量时序模型，仍可作为实验候选 |
 
-在 `src/energy_pipeline/models/` 下新增模型文件，继承 `BasePriceModel`：
-
-```python
-class MyDeepPriceModel(BasePriceModel):
-    def fit(self, X: pd.DataFrame, y: pd.Series) -> "MyDeepPriceModel":
-        ...
-        return self
-
-    def predict(self, X: pd.DataFrame) -> pd.Series:
-        ...
-        return pd.Series(pred, index=X.index, name="y_pred")
-
-    def save(self, path: str | Path) -> None:
-        ...
-
-    @classmethod
-    def load(cls, path: str | Path) -> "MyDeepPriceModel":
-        ...
-```
-
-### 5.2 注册模型
-
-在 `models/registry.py` 中注册：
-
-```python
-ModelRegistry.register("my_deep_model", MyDeepPriceModel)
-```
-
-### 5.3 修改配置
-
-在 `configs/config.yaml` 的 `models` 中新增：
-
-```yaml
-models:
-  - name: my_deep_price_v1
-    class_key: my_deep_model
-    enabled: true
-    params:
-      hidden_dim: 128
-      epochs: 50
-```
-
-此后 `ProfitPriceSelector` 会自动把它纳入 v2/v3/v3.1 的收益导向候选，不需要修改 `run_pipeline.py`。
-
-## 6. 如何新增 window rerank 算法
-
-如果你的新算法用于“候选窗口收益预测”而不是逐点价格预测，把它注册成普通 `BasePriceModel` 兼容模型即可，然后放入 `window_models`：
-
-```yaml
-window_models:
-  - name: my_window_model
-    class_key: my_deep_model
-    enabled: true
-    params:
-      hidden_dim: 64
-      epochs: 20
-```
-
-`WindowRerankSelector` 会自动用候选窗口特征训练它。训练目标可能是：
-
-- pure rerank：`target_profit`
-- hybrid residual：`target_profit - price_pred_profit`
-
-## 7. 预测层接口规范
-
-所有价格模型必须遵守：
+所有价格模型都必须遵守同一个接口：
 
 ```python
 fit(X: pd.DataFrame, y: pd.Series) -> BasePriceModel
@@ -267,79 +335,124 @@ save(path: str | Path) -> None
 load(path: str | Path) -> BasePriceModel
 ```
 
-重要约束：
+新增模型流程：
 
-1. `predict()` 必须返回与 `X.index` 对齐的 `pd.Series`。
-2. 模型内部可以是 sklearn、LightGBM、CatBoost、PyTorch、TensorFlow 或其他算法，但外部接口不能变。
-3. 模型不能读取目标列或任何包含 `forbidden_keywords` 的泄漏特征。
-4. 深度学习模型建议在 `params` 中显式声明随机种子、epoch、batch size、early stopping 等参数，确保实验可复现。
+1. 在 `src/energy_pipeline/models/` 下实现 `BasePriceModel`。
+2. 在 `src/energy_pipeline/models/registry.py` 注册 `class_key`。
+3. 在 `configs/config.yaml` 的 `models` 中新增配置。
+4. 保持 `predict()` 返回与 `X.index` 对齐的 `pd.Series`。
 
-## 8. 策略层接口规范
+更详细的扩展说明见 [docs/extension_guide.md](docs/extension_guide.md)。
 
-当前主要策略是 `FixedWindowDailySpreadStrategy`：
+## 9. 输出和提交选择
 
-```python
-generate_actions(prediction_frame: pd.DataFrame) -> pd.DataFrame
-```
-
-输入至少包含：
+主提交格式：
 
 ```text
-times, pred_price
+times,实时价格,power
 ```
 
-输出至少包含：
+含义：
+
+- `times`: 测试集时间戳；
+- `实时价格`: 模型预测电价；
+- `power`: 策略功率，负数为充电，正数为放电。
+
+重点报告：
 
 ```text
-times, 实时价格, power
+outputs/submissions/experiment_*/reports/profit_price_model_selection.csv
+outputs/submissions/experiment_*/reports/best_price_candidate.json
+outputs/submissions/experiment_*/reports/submission_duplicate_check_output.csv
+outputs/submissions/experiment_*/experiment_log.md
 ```
 
-后续如果要加入更复杂的运筹优化策略，例如 MIP/DP/强化学习调度器，建议新增策略类而不是修改价格模型。
+提交判断建议：
 
-## 9. 推荐实验流程
+1. 先看 `best_price_candidate.json`，确认 best candidate、验证收益、trade days、negative days。
+2. 再看 `submission_duplicate_check_output.csv`，避免重复提交 exact duplicate 或 power duplicate。
+3. 如果验证收益只小幅高于 024，但输出和历史高分差异很大，要谨慎提交。
+4. 如果验证收益明显低于 024，通常不提交。
+5. 当前线上经验显示，验证收益高不一定泛化，尤其是天气空间权重和策略过滤类实验。
 
-1. 先运行 `v2_price_only`，确认收益导向选模是否优于 RMSE 选模。
-2. 再运行 `v3_window_rerank`，检查 pure rerank 是否稳定提升。
-3. 最后运行 `v3_1_hybrid_rerank`，重点观察：
-   - `profit_price_model_selection.csv`
-   - `profit_window_rerank_selection.csv`
-   - `profit_hybrid_residual_selection.csv`
-   - `final_strategy_selection.json`
-4. 如果验证收益提升但线上下降，优先降低 `topk_candidates` 或缩小 `residual_alpha_grid`，避免 window 模型过拟合。
+## 10. 策略实验开关
 
-## 10. 维护原则
+`strategy_experiments` 默认关闭，避免一次运行导出过多候选：
 
-- 不再新增 `run_profit_v4_xxx.py` 这类平行脚本。
-- 新价格模型进入 `models/`，新窗口模型进入 `window_models` 配置。
-- 新策略进入 `optimization/`，不要写在主入口里。
-- `run_pipeline.py` 只负责流程编排，不承载算法细节。
-- 每次提交前保留 reports 文件，便于复盘为什么某个 output.csv 被选为主提交。
+```yaml
+strategy_experiments:
+  enabled: false
+```
 
-## 不引入天气数据的收益优化增强版
+它可以额外导出：
 
-当前版本新增了 A-E 五类收益导向增强模块，全部由 `configs/config.yaml` 控制：
+- 多 backbone price-only 策略；
+- top-percent 高置信交易日过滤；
+- day-level ensemble。
 
-1. **Rolling / Walk-forward Validation**：跨多个历史验证窗口选择更稳定的价格 backbone。
-2. **保守 Final Mode 选择**：避免 rerank/hybrid 小幅领先就替代 price-only。
-3. **多路候选窗口召回**：除预测价差 top-k 外，增加低充电价、高放电价、rank 组合、spread z-score 等候选来源。
-4. **Trade / No-trade Gate**：训练候选盈利概率分类器，过滤高风险候选窗口。
-5. **Residual Hybrid 细化**：更细 alpha 搜索，并支持残差预测分位数裁剪。
+这部分适合做提交候选扩展，不建议在天气特征消融时同时开启，否则很难判断分数变化来自特征还是策略。
 
-推荐使用顺序：
+## 11. Regret 分析
+
+项目包含 regret 归因脚本，用于分析验证集上策略相对 oracle 的损失来源。它的用途是辅助决定后续 trade filter 或排序指标，而不是每次训练都必须自动运行。
+
+推荐使用场景：
+
+- 某次实验验证收益高但线上低，需要判断是价格排序错、候选 margin 小，还是低置信交易日过多；
+- 比较 `predicted_day_profit`、`top2_margin`、`margin_ratio`、`confidence_score` 哪个更适合作为日级过滤指标；
+- 分析某个 backbone 的亏损日是否集中在特定天气、负荷或新能源区间。
+
+## 12. 环境说明
+
+`requirements.txt` 包含传统机器学习、气象和 PyTorch 依赖：
 
 ```text
-先保持 trade_gate.enabled=false，运行多路候选召回 + conservative final selection；
-如果线下 negative_profit_days 偏高，再打开 trade_gate；
-正式提交前可打开 rolling.enabled=true 做稳定性重排。
+numpy
+pandas
+scikit-learn
+pyyaml
+joblib
+torch==2.8.0
+lightgbm
+catboost
+xgboost
+xarray
+netCDF4
 ```
 
-核心报告文件：
+macOS Apple Silicon：
 
-```text
-outputs/reports/profit_price_model_selection.csv
-outputs/reports/profit_price_model_selection_cv_detail.csv
-outputs/reports/profit_window_rerank_selection.csv
-outputs/reports/profit_hybrid_residual_selection.csv
-outputs/reports/final_strategy_selection.json
-outputs/reports/window_test_gate_probabilities.csv
+```bash
+pip install torch==2.8.0
 ```
+
+CPU 环境：
+
+```bash
+pip install torch==2.8.0
+```
+
+CUDA 服务器如果要指定 wheel，应按服务器 CUDA/驱动版本选择 PyTorch 官方 index-url。例如：
+
+```bash
+pip install torch==2.8.0 --index-url https://download.pytorch.org/whl/cu128
+```
+
+本项目不需要 `torchvision` 和 `torchaudio`，除非后续新增相关模块。
+
+macOS 上如果 LightGBM 报 `libomp.dylib` 缺失，需要安装 OpenMP 运行库，例如：
+
+```bash
+brew install libomp
+```
+
+或使用 conda-forge 安装包含运行库的 LightGBM。
+
+## 13. 维护原则
+
+- 不新增平行的 `run_xxx.py` 实验脚本，优先通过 `configs/config.yaml` 控制实验。
+- 新模型进入 `src/energy_pipeline/models/`，新策略进入 `src/energy_pipeline/optimization/`。
+- `run_pipeline.py` 只做流程编排，不承载算法细节。
+- 每个新特征必须有配置开关，保证旧实验配置可复现。
+- 每轮重要实验要记录到 `docs/feature_inventory.md` 或外部实验台账。
+- 不要只按验证收益做决策，必须结合线上历史、输出重复检查和策略差异。

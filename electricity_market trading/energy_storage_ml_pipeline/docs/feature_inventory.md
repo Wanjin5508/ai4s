@@ -1323,6 +1323,39 @@ weather_load_extreme_flag
 - 如果验证无明显优势，不提交；
 - 只有在验证和输出都显示明显新信息时才提交。
 
+实验记录：
+
+```text
+实验编号：035 / experiment_035_20260522_185919
+配置摘要：W-L0，base_spatial=true，spatial_stats=[max,min]，saturation=true，
+          load_city_weighted=true，load_city_weighted.features=[t2m]，
+          renewable_data_driven=true，candidate_lon_bounds=[97.0,112.0]，
+          top_k=120，min_abs_corr=0.05。
+当前模型特征数：196。
+当前 weather_* 模型特征数：30。
+新增 weather_load_* 特征数：5。
+验证 best candidate：blend_top2_70_30 = 0.7*extra_trees + 0.3*gbr_fast_current。
+验证 val_profit / trade_days / negative_profit_days：14439.744513 / 55 / 0。
+验证 regret：2215.309786。
+与 024 对比：024 val=14454.100693，035 低 14.356180；
+             035 vs 024 output.csv price_mae=0.054614，
+             power_diff_rows=330，same_power_ratio=0.941737。
+与 031 对比：031 val=14468.892946，035 低 29.148433；
+             035 vs 031 output.csv price_mae=0.042786，
+             power_diff_rows=302，same_power_ratio=0.946681。
+与 034 对比：034 val=14434.136965，035 高 5.607548；
+             035 vs 034 output.csv price_mae=0.120193，
+             power_diff_rows=642，same_power_ratio=0.886653。
+输出重复检查：不是 exact duplicate，也不是 power duplicate。
+线上得分：未记录。
+结论：只加入城市负荷温度天气后，验证仍低于 024，且输出相对 024 改动较大。
+      这说明 `weather_load_t2m_*` 没有提供稳定增益，至少不应在当前特征集下
+      默认开启。
+提交结论：不建议提交 035。
+下一步：关闭 `weather.regional.load_city_weighted.enabled`，恢复 024 锚点；
+        5.4 城市负荷天气复核可暂时结束，进入 5.5 物理清洗特征消融。
+```
+
 ### 5.5 物理清洗特征消融
 
 目标：判断 28 个物理清洗衍生特征是否整体有效。

@@ -1,0 +1,36 @@
+name: blocklist_constant_both_splits_038
+description: >
+  F-S1a 保守精简实验。来源于 experiment_038 的 feature_quality_report.csv。
+  只删除在 target_months 验证切分中 train 和 valid 两侧都恒定的特征。
+  不删除 train 恒定但 valid 有波动的冬季天气特征，例如
+  weather_t2m_cold_degree / weather_t2m_extreme_flag；也不删除近零方差但非恒定、
+  完全相关别名、physical cleaning alias 或 wind/pv ratio。039 证明一次性删除
+  55 个静态/重复特征会损伤泛化，因此本实验用于验证“只删绝对无信息列”的影响。
+features:
+  # power_system: 恒为 0 的 physical/raw 差值。
+  - bidding_physical_minus_raw
+
+  # weather_base: 在训练和验证两侧都恒为 0 的饱和/极端天气特征。
+  - weather_ghi_cap_excess
+  - weather_ghi_over_cap_flag
+  - weather_t2m_hot_degree
+  - weather_wind100_speed_cap_excess
+  - weather_wind100_speed_over_cap_flag
+
+  # physical_cleaning: 当前数据中两侧都没有出现的负值/不一致 flag。
+  - 光伏预测值_daylight_negative_flag
+  - 光伏预测值_negative_flag
+  - 光伏预测值_negative_magnitude
+  - 光伏预测值_night_negative_flag
+  - 光伏预测值_night_negative_magnitude
+  - 水电预测值_negative_flag
+  - 水电预测值_negative_magnitude
+  - 系统负荷预测值_negative_flag
+  - 系统负荷预测值_negative_magnitude
+  - 非市场化机组预测值_negative_flag
+  - 非市场化机组预测值_negative_magnitude
+  - 风光总加_分项不一致_flag
+  - 风光总加预测值_negative_flag
+  - 风光总加预测值_negative_magnitude
+  - 风电预测值_negative_flag
+  - 风电预测值_negative_magnitude

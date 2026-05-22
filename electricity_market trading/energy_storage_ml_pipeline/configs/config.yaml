@@ -164,13 +164,13 @@ feature_engineering:
 # 特征精简 / 筛选
 # ============================================================
 feature_selection:
-  # F-S1：基于 038 诊断报告删除常量/近零方差/完全重复特征。
+  # F-S1a：基于 038 诊断报告，只删除 train/valid 两侧都恒定的特征。
   # 若需要复现 024/038 的完整 191 特征锚点，将 enabled 改回 false 即可。
   # 打开后，FeatureEngineer 会在生成完整特征名之后应用 allowlist/blocklist/topK。
   enabled: true
   mode: blocklist  # none / allowlist / blocklist / topk
   allowlist_path: configs/feature_sets/core_market_weather.yaml
-  blocklist_path: configs/feature_sets/blocklist_static_redundant_038.yaml
+  blocklist_path: configs/feature_sets/blocklist_constant_both_splits_038.yaml
   selected_features_path: configs/feature_sets/selected_stable_top60.yaml
   top_k: 60
 

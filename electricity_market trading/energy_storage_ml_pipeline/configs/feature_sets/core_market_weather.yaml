@@ -1,0 +1,36 @@
+name: core_market_weather
+description: >
+  F-S2 初始特征集。在 core_market 基础上只加入已验证最有效的新能源数据驱动天气。
+  粗区域 weather_base / saturation 是否加入，先由 feature_quality 和 correlation
+  report 决定，不在第一版 core_market_weather 中默认加入。
+features:
+  # core_market
+  - 系统负荷预测值
+  - 风光总加预测值
+  - 联络线预测值
+  - 风电预测值
+  - 光伏预测值
+  - 水电预测值
+  - 非市场化机组预测值
+  - net_load_pred
+  - bidding_space_pred
+  - supply_demand_gap
+  - renewable_ratio
+  - wind_ratio_in_renewable
+  - pv_ratio_in_renewable
+  - tie_load_ratio
+  - slot_sin
+  - slot_cos
+  - dow_sin
+  - dow_cos
+  - month_sin
+  - month_cos
+  - is_morning_peak
+  - is_evening_peak
+  - is_peak_hour
+
+  # 已验证更有价值的新能源区域天气
+  - weather_renewable_wind_speed_weighted
+  - weather_renewable_wind_speed_weighted_hourly_diff
+  - weather_renewable_pv_ghi_weighted
+  - weather_renewable_pv_ghi_weighted_hourly_diff

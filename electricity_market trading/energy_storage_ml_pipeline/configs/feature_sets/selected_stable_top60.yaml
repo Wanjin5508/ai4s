@@ -1,0 +1,5 @@
+name: selected_stable_top60
+description: >
+  占位文件。后续根据 feature_importance_stability.csv 生成稳定 top60 特征后，
+  将按稳定性排序写入 features。当前为空，避免误以为已有稳定筛选结果。
+features: []

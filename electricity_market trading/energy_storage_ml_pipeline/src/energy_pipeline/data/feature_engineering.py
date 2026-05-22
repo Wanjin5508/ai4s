@@ -21,6 +21,7 @@ import numpy as np
 import pandas as pd
 
 from ..utils.config_utils import get_config
+from .feature_catalog import apply_feature_selection
 
 
 class FeatureEngineer:
@@ -558,7 +559,7 @@ class FeatureEngineer:
         if bad_features:
             raise ValueError(f"模型特征中不允许包含这些列: {bad_features}")
 
-        return features
+        return apply_feature_selection(features, self.config)
 
     def _tie_direction_features_enabled(self) -> bool:
         """是否启用新增联络线方向特征。

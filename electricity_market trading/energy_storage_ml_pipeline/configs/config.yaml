@@ -159,6 +159,33 @@ feature_engineering:
     # 联络线相对攻略竞价空间的有符号比例，避免只看绝对加减量。
     include_tie_bidding_ratio: true
 
+# ============================================================
+# 特征精简 / 筛选
+# ============================================================
+feature_selection:
+  # 默认关闭，保持 024 锚点的完整 191 特征可复现。
+  # 打开后，FeatureEngineer 会在生成完整特征名之后应用 allowlist/blocklist/topK。
+  enabled: false
+  mode: none  # none / allowlist / blocklist / topk
+  allowlist_path: configs/feature_sets/core_market_weather.yaml
+  blocklist_path: null
+  selected_features_path: configs/feature_sets/selected_stable_top60.yaml
+  top_k: 60
+
+  report:
+    # 第一阶段只生成静态诊断报告，不改变训练矩阵。
+    enabled: true
+    correlation_threshold: 0.98
+    near_zero_variance_threshold: 1.0e-8
+    max_missing_ratio: 0.2
+    psi_bins: 10
+
+  stability:
+    # 后续阶段使用，用于多模型重要性稳定性分析；当前先只保留配置入口。
+    enabled: false
+    models: [gbr_fast_current, extra_trees, catboost_price]
+    metrics: [val_profit, regret, rmse]
+
 split:
   validation_ratio: 0.2
   # 测试集是 2026-01-01 至 2026-02-28。主验证集用 2025 年 1-2 月，

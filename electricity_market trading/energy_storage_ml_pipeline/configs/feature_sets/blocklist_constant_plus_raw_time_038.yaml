@@ -1,0 +1,40 @@
+name: blocklist_constant_plus_raw_time_038
+description: >
+  G1 分组级消融实验。以 040/F-S1a 的
+  blocklist_constant_both_splits_038 为基线，只额外删除原始整数时间编码。
+  该实验验证 year/month/day/hour 等粗粒度日历位置是否引入过拟合。
+  注意：当前特征列表没有 year；本配置只删除当前实际生成的 6 个原始时间列。
+  保留 slot、周期编码、峰时段 flag、price_profile、intraday_context 和
+  intraday_rank，避免把“日内结构信息”一并删掉。
+features:
+  # 040 / F-S1a: train 和 valid 两侧都恒定的 22 个特征。
+  - bidding_physical_minus_raw
+  - weather_ghi_cap_excess
+  - weather_ghi_over_cap_flag
+  - weather_t2m_hot_degree
+  - weather_wind100_speed_cap_excess
+  - weather_wind100_speed_over_cap_flag
+  - 光伏预测值_daylight_negative_flag
+  - 光伏预测值_negative_flag
+  - 光伏预测值_negative_magnitude
+  - 光伏预测值_night_negative_flag
+  - 光伏预测值_night_negative_magnitude
+  - 水电预测值_negative_flag
+  - 水电预测值_negative_magnitude
+  - 系统负荷预测值_negative_flag
+  - 系统负荷预测值_negative_magnitude
+  - 非市场化机组预测值_negative_flag
+  - 非市场化机组预测值_negative_magnitude
+  - 风光总加_分项不一致_flag
+  - 风光总加预测值_negative_flag
+  - 风光总加预测值_negative_magnitude
+  - 风电预测值_negative_flag
+  - 风电预测值_negative_magnitude
+
+  # G1: 原始整数时间编码。保留 slot/cyclical/peak flag/profile/rank。
+  - hour
+  - minute
+  - dayofweek
+  - month
+  - day
+  - is_weekend

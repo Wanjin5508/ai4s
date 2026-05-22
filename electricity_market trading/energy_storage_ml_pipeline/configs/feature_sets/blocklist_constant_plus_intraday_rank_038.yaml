@@ -1,0 +1,53 @@
+name: blocklist_constant_plus_intraday_rank_038
+description: >
+  G3 分组级消融实验。以 040/F-S1a 的
+  blocklist_constant_both_splits_038 为基线，额外删除日内 rank/top-bottom 特征。
+  该实验验证基于当天预测曲线内部排序的特征是否过度贴合训练期价格分布。
+  该组直接影响充放电窗口排序，风险高于 G1/G2，因此应在 G1/G2 之后执行。
+features:
+  # 040 / F-S1a: train 和 valid 两侧都恒定的 22 个特征。
+  - bidding_physical_minus_raw
+  - weather_ghi_cap_excess
+  - weather_ghi_over_cap_flag
+  - weather_t2m_hot_degree
+  - weather_wind100_speed_cap_excess
+  - weather_wind100_speed_over_cap_flag
+  - 光伏预测值_daylight_negative_flag
+  - 光伏预测值_negative_flag
+  - 光伏预测值_negative_magnitude
+  - 光伏预测值_night_negative_flag
+  - 光伏预测值_night_negative_magnitude
+  - 水电预测值_negative_flag
+  - 水电预测值_negative_magnitude
+  - 系统负荷预测值_negative_flag
+  - 系统负荷预测值_negative_magnitude
+  - 非市场化机组预测值_negative_flag
+  - 非市场化机组预测值_negative_magnitude
+  - 风光总加_分项不一致_flag
+  - 风光总加预测值_negative_flag
+  - 风光总加预测值_negative_magnitude
+  - 风电预测值_negative_flag
+  - 风电预测值_negative_magnitude
+
+  # G3: intraday_rank 组。
+  - 系统负荷预测值_daily_rank_pct
+  - 系统负荷预测值_is_daily_top8
+  - 系统负荷预测值_is_daily_bottom8
+  - 风光总加预测值_daily_rank_pct
+  - 风光总加预测值_is_daily_top8
+  - 风光总加预测值_is_daily_bottom8
+  - net_load_pred_daily_rank_pct
+  - net_load_pred_is_daily_top8
+  - net_load_pred_is_daily_bottom8
+  - bidding_space_pred_daily_rank_pct
+  - bidding_space_pred_is_daily_top8
+  - bidding_space_pred_is_daily_bottom8
+  - bidding_space_physical_pred_daily_rank_pct
+  - bidding_space_physical_pred_is_daily_top8
+  - bidding_space_physical_pred_is_daily_bottom8
+  - supply_demand_gap_daily_rank_pct
+  - supply_demand_gap_is_daily_top8
+  - supply_demand_gap_is_daily_bottom8
+  - renewable_ratio_daily_rank_pct
+  - renewable_ratio_is_daily_top8
+  - renewable_ratio_is_daily_bottom8

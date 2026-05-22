@@ -218,31 +218,67 @@ class FeatureEngineer:
         output = df.copy()
 
         wind_cap = float(get_config(self.config, "weather.saturation.wind_speed_cap", 25.0))
-        wind_col = "weather_wind100_speed_mean"
-        if wind_col in output.columns:
-            wind = pd.to_numeric(output[wind_col], errors="coerce")
+        wind = self._representative_weather_series(output, "weather_wind100_speed")
+        if wind is None:
+            u = self._representative_weather_series(output, "weather_u100")
+            v = self._representative_weather_series(output, "weather_v100")
+            if u is not None and v is not None:
+                wind = np.sqrt(u.astype(float) ** 2 + v.astype(float) ** 2)
+                output["weather_wind100_speed_mean"] = wind
+                output["weather_wind100_dir_sin"] = v.astype(float) / (wind + 1e-6)
+                output["weather_wind100_dir_cos"] = u.astype(float) / (wind + 1e-6)
+        if wind is not None:
             output["weather_wind100_speed_capped"] = wind.clip(lower=0, upper=wind_cap)
             output["weather_wind100_speed_over_cap_flag"] = (wind > wind_cap).astype(int)
             output["weather_wind100_speed_cap_excess"] = (wind - wind_cap).clip(lower=0)
 
         ghi_cap = float(get_config(self.config, "weather.saturation.ghi_cap", 1000.0))
-        ghi_col = "weather_ghi_mean"
-        if ghi_col in output.columns:
-            ghi = pd.to_numeric(output[ghi_col], errors="coerce")
+        ghi = self._representative_weather_series(output, "weather_ghi")
+        if ghi is not None:
             output["weather_ghi_capped"] = ghi.clip(lower=0, upper=ghi_cap)
             output["weather_ghi_over_cap_flag"] = (ghi > ghi_cap).astype(int)
             output["weather_ghi_cap_excess"] = (ghi - ghi_cap).clip(lower=0)
 
         cold = float(get_config(self.config, "weather.saturation.temperature_cold_c", -20.0))
         hot = float(get_config(self.config, "weather.saturation.temperature_hot_c", 35.0))
-        temp_col = "weather_t2m_c_mean"
-        if temp_col in output.columns:
-            temp = pd.to_numeric(output[temp_col], errors="coerce")
+        temp = self._representative_weather_series(output, "weather_t2m_c")
+        if temp is None:
+            t2m = self._representative_weather_series(output, "weather_t2m")
+            if t2m is not None:
+                temp = t2m - 273.15
+                output["weather_t2m_c_mean"] = temp
+        if temp is not None:
             output["weather_t2m_cold_degree"] = (cold - temp).clip(lower=0)
             output["weather_t2m_hot_degree"] = (temp - hot).clip(lower=0)
             output["weather_t2m_extreme_flag"] = ((temp < cold) | (temp > hot)).astype(int)
 
         return output
+
+    @staticmethod
+    def _representative_weather_series(df: pd.DataFrame, prefix: str) -> pd.Series | None:
+        """返回天气变量代表序列，兼容 mean 或仅 max/min 的低维配置。
+
+        当 `weather.spatial_stats=[max, min]` 时，原始 `weather_xxx_mean` 不存在；
+        但 capped/flag/degree 等饱和特征仍应可生成。这里优先使用 mean，没有
+        mean 时使用 (min + max) / 2，再退化到 max 或 min。
+        """
+        mean_col = f"{prefix}_mean"
+        if mean_col in df.columns:
+            return pd.to_numeric(df[mean_col], errors="coerce")
+
+        min_col = f"{prefix}_min"
+        max_col = f"{prefix}_max"
+        has_min = min_col in df.columns
+        has_max = max_col in df.columns
+        if has_min and has_max:
+            min_value = pd.to_numeric(df[min_col], errors="coerce")
+            max_value = pd.to_numeric(df[max_col], errors="coerce")
+            return 0.5 * (min_value + max_value)
+        if has_max:
+            return pd.to_numeric(df[max_col], errors="coerce")
+        if has_min:
+            return pd.to_numeric(df[min_col], errors="coerce")
+        return None
 
     # =========================
     # 日内上下文特征
@@ -609,6 +645,7 @@ class FeatureEngineer:
         if not bool(get_config(self.config, "weather.enabled", False)):
             return []
 
+        base_spatial_enabled = bool(get_config(self.config, "weather.base_spatial.enabled", True))
         variables = list(get_config(
             self.config,
             "weather.variables",
@@ -617,24 +654,25 @@ class FeatureEngineer:
         stats = list(get_config(self.config, "weather.spatial_stats", ["mean", "std"]))
 
         base_features: list[str] = []
-        for var in variables:
-            for stat in stats:
-                base_features.append(f"weather_{var}_{stat}")
+        if base_spatial_enabled:
+            for var in variables:
+                for stat in stats:
+                    base_features.append(f"weather_{var}_{stat}")
 
-        if "u100" in variables and "v100" in variables:
-            base_features.extend(
-                [
-                    "weather_wind100_speed_mean",
-                    "weather_wind100_dir_sin",
-                    "weather_wind100_dir_cos",
-                ]
-            )
-        if "t2m" in variables:
-            base_features.append("weather_t2m_c_mean")
+            if "u100" in variables and "v100" in variables:
+                base_features.extend(
+                    [
+                        "weather_wind100_speed_mean",
+                        "weather_wind100_dir_sin",
+                        "weather_wind100_dir_cos",
+                    ]
+                )
+            if "t2m" in variables:
+                base_features.append("weather_t2m_c_mean")
 
         daily_context_base_features = list(base_features)
 
-        if bool(get_config(self.config, "weather.saturation.enabled", True)):
+        if base_spatial_enabled and bool(get_config(self.config, "weather.saturation.enabled", True)):
             if "u100" in variables and "v100" in variables:
                 base_features.extend(
                     [
@@ -660,7 +698,7 @@ class FeatureEngineer:
                     ]
                 )
 
-        if bool(get_config(self.config, "weather.include_daily_summary", True)):
+        if base_spatial_enabled and bool(get_config(self.config, "weather.include_daily_summary", True)):
             daily_features = []
             for col in daily_context_base_features:
                 daily_features.extend(
@@ -672,7 +710,56 @@ class FeatureEngineer:
                 )
             base_features.extend(daily_features)
 
+        base_features.extend(self._get_regional_weather_feature_names())
         return base_features
+
+    def _get_regional_weather_feature_names(self) -> list[str]:
+        """返回区域加权天气特征列名。
+
+        这些特征与普通 `weather_xxx_mean/max/min` 的含义不同：
+        - `weather_load_*` 是负荷侧城市高斯核加权天气，强调人口/工业负荷集中地；
+        - `weather_renewable_*` 是新能源侧数据驱动权重天气，权重只应由训练折的
+          官方风/光预测与 nc 网格天气相关性拟合，避免验证/测试分布参与权重选择。
+        """
+        if not bool(get_config(self.config, "weather.regional.enabled", False)):
+            return []
+
+        features: list[str] = []
+        if bool(get_config(self.config, "weather.regional.load_city_weighted.enabled", False)):
+            load_features = set(get_config(
+                self.config,
+                "weather.regional.load_city_weighted.features",
+                ["t2m", "wind100_speed", "ghi"],
+            ))
+            if "t2m" in load_features:
+                features.extend(
+                    [
+                        "weather_load_t2m_weighted",
+                        "weather_load_t2m_c_weighted",
+                        "weather_load_cold_degree",
+                        "weather_load_hot_degree",
+                        "weather_load_extreme_flag",
+                    ]
+                )
+            if "wind100_speed" in load_features:
+                features.append("weather_load_wind100_speed_weighted")
+            if "ghi" in load_features:
+                features.append("weather_load_ghi_weighted")
+
+        if bool(get_config(self.config, "weather.regional.renewable_data_driven.enabled", False)):
+            add_ramp = bool(get_config(self.config, "weather.regional.renewable_data_driven.add_ramp_features", True))
+            targets = list(get_config(self.config, "weather.regional.renewable_data_driven.targets", []))
+            for target in targets:
+                if isinstance(target, dict):
+                    output_col = target.get("output_col")
+                else:
+                    output_col = getattr(target, "output_col", None)
+                if output_col:
+                    features.append(str(output_col))
+                    if add_ramp:
+                        features.append(f"{output_col}_hourly_diff")
+
+        return features
 
     # =========================
     # 模型矩阵准备

@@ -31,7 +31,7 @@ data:
     test_policy: error
   physical_cleaning:
     enabled: true
-    # 不修改原始预测列，只新增 *_nonneg / *_flag / *_magnitude 等可解释特征。
+    # 024 天气锚点配置：不修改原始预测列，只新增 *_nonneg / *_flag / *_magnitude 等可解释特征。
     preserve_raw_columns: true
     solar_daylight_hours: [6, 20]
     wind_solar_consistency_ratio_threshold: 0.20
@@ -45,7 +45,7 @@ data:
 
 weather:
   # 气象特征实验开关。false 时完全保持原管线；true 时需要安装 xarray/netCDF4。
-  enabled: false
+  enabled: true
   nc_dir: data/external/all_nc
   # 20250101.nc 表示 2025-01-01 发布、预测 2025-01-02。
   forecast_date_offset_days: 1
@@ -66,6 +66,9 @@ weather:
   variables: [ghi, t2m, u100, v100]
 
   # 粗略蒙西范围，用于减少大范围天气噪声；后续可根据 nc 网格和业务区域继续收紧。
+  # 024 天气锚点：base_spatial + [max, min] + saturation + 新能源数据驱动权重。
+  base_spatial:
+    enabled: true
   lat_bounds: [37.0, 43.5]
   lon_bounds: [97.0, 112.0]
   spatial_stats: [max, min] # [mean, median, max, min]
@@ -79,6 +82,50 @@ weather:
     ghi_cap: 1000.0
     temperature_cold_c: -20.0
     temperature_hot_c: 35.0
+
+  regional:
+    # 024 天气锚点：保留粗区域天气和新能源数据驱动天气；关闭城市负荷天气。
+    enabled: true
+
+    load_city_weighted:
+      # 负荷侧天气不能简单用全蒙西均值。蒙西人口/工业负荷高度集中，
+      # 这里用代表城市坐标做高斯核加权，得到更接近负荷敏感区域的温度/风/光照。
+      # 坐标均位于官方 nc 网格范围内，也位于当前粗蒙西 bounds 内。
+      enabled: false
+      gaussian_sigma_deg: 0.45
+      min_total_weight: 1.0e-12
+      features: [t2m, wind100_speed, ghi]
+      cities:
+        - {name: hohhot, lat: 40.82, lon: 111.67, weight: 1.0}
+        - {name: baotou, lat: 40.66, lon: 109.84, weight: 1.0}
+        - {name: ordos, lat: 39.61, lon: 109.78, weight: 1.0}
+        - {name: wuhai, lat: 39.66, lon: 106.79, weight: 1.0}
+        - {name: bayannur, lat: 40.74, lon: 107.39, weight: 1.0}
+        - {name: alxa_left_banner, lat: 38.84, lon: 105.67, weight: 1.0}
+
+    renewable_data_driven:
+      # 新能源侧不使用外部电厂坐标，而是用训练期官方风/光预测与 nc 网格天气
+      # 做相关性筛选，半监督学习“哪些格点的天气更像系统级新能源出力 proxy”。
+      # 注意：DataPipeline 会按训练折拟合权重，再复用到验证/测试，避免验证集分布
+      # 参与空间权重选择。
+      enabled: true
+      candidate_lat_bounds: [37.0, 43.5]
+      candidate_lon_bounds: [97.0, 112.0]
+      top_k: 120
+      min_samples: 240
+      min_abs_corr: 0.05
+      add_ramp_features: true
+      targets:
+        - name: wind
+          target_col: 风电预测值
+          source: wind100_speed
+          output_col: weather_renewable_wind_speed_weighted
+          corr_direction: positive
+        - name: pv
+          target_col: 光伏预测值
+          source: ghi
+          output_col: weather_renewable_pv_ghi_weighted
+          corr_direction: positive
 
 competition_features:
   raw_feature_cols:
@@ -203,7 +250,7 @@ profit_pipeline:
       # 多个候选在验证集收益非常接近时，不直接相信最高的几个收益点。
       # 容忍区间采用 OR 逻辑：max(abs, ratio * best_profit)。
       # 当前设置约等于“100 元/天或 0.5% 以内视为近似打平”。
-      enabled: true
+      enabled: false
       profit_tie_tolerance_abs: 100.0
       profit_tie_tolerance_ratio: 0.005
       # 历史线上表现/人工经验优先级。越靠前越优先；为空则主要按
@@ -252,14 +299,14 @@ profit_pipeline:
         model_names: [gbr_fast_current, dlinear_price]
         weights: [0.85, 0.15]
 
-      # B 实验：N-HiTS 无天气预测层融合。DLinear 已在线上验证为负增益，
+      # C 实验：N-HiTS + 低维天气预测层融合。DLinear 已在线上验证为负增益，
       # 这里仅测试 N-HiTS 单模型及 5%/10% 小权重融合。
       - name: blend_gbr_nhits_95_05
-        enabled: true
+        enabled: false
         model_names: [gbr_fast_current, nhits_price]
         weights: [0.95, 0.05]
       - name: blend_gbr_nhits_90_10
-        enabled: true
+        enabled: false
         model_names: [gbr_fast_current, nhits_price]
         weights: [0.90, 0.10]
       - name: blend_gbr_nhits_80_20
@@ -320,19 +367,24 @@ risk_control:
 # 策略层 A/B/C 实验。默认关闭，不影响 v2_price_only 主流程复现。
 # ============================================================
 strategy_experiments:
-  enabled: true
+  enabled: false
 
   # A. 多 backbone price-only 导出。用于恢复强基线并生成 B/C 的输入候选。
   multi_backbone:
-    include_best: true
-    include_profit_tie_candidates: true
+    include_best: false
+    include_profit_tie_candidates: false
     top_k: 0
     names:
+      - gbr_fast_current
+      - extra_trees
+      - lightgbm_price
+      - catboost_price
+      - xgboost_price
       - blend_top2_equal
       - blend_top2_70_30
-      - nhits_price
-      - blend_gbr_nhits_95_05
-      - blend_gbr_nhits_90_10
+      # - nhits_price
+      # - blend_gbr_nhits_95_05
+      # - blend_gbr_nhits_90_10
 
     export_submissions: true
 
@@ -452,7 +504,7 @@ models:
   # 可选依赖模型。未安装对应库时请保持 enabled=false。
   - name: lightgbm_price
     class_key: lightgbm
-    enabled: false
+    enabled: true
     params:
       objective: regression
       n_estimators: 1200
@@ -471,7 +523,7 @@ models:
 
   - name: catboost_price
     class_key: catboost
-    enabled: false
+    enabled: true
     params:
       loss_function: RMSE
       iterations: 700
@@ -481,6 +533,25 @@ models:
       random_seed: 42
       verbose: false
       allow_writing_files: false
+
+  - name: xgboost_price
+    class_key: xgboost
+    enabled: true
+    params:
+      objective: reg:squarederror
+      n_estimators: 900
+      learning_rate: 0.025
+      max_depth: 4
+      min_child_weight: 8
+      subsample: 0.85
+      colsample_bytree: 0.85
+      reg_alpha: 0.05
+      reg_lambda: 1.0
+      random_state: 42
+      n_jobs: -1
+      tree_method: hist
+      eval_metric: rmse
+      verbosity: 0
 
   # 轻量深度时序模型。默认关闭；启用时需要安装 torch。
   # 它们不改变 pipeline 接口，内部按一天 96 点重组成日级序列，并默认学习
@@ -508,7 +579,7 @@ models:
 
   - name: nhits_price
     class_key: nhits
-    enabled: true
+    enabled: false
     params:
       points_per_day: 96
       target_mode: residual_profile_blend  # absolute / residual_profile_blend

@@ -37,6 +37,64 @@ class WeatherFeatureBuilder:
         self.logger = get_logger(self.__class__.__name__)
         self.enabled = bool(get_config(config, "weather.enabled", False))
         self.datetime_col = config.data.datetime_col
+        self._regional_weight_specs: dict[str, dict[str, Any]] = {}
+        self._regional_weights_fit_done = False
+        self._city_weight_cache: dict[tuple[Any, ...], np.ndarray] = {}
+
+    def reset_region_state(self) -> None:
+        """清空区域权重缓存，用于不同验证折之间重新拟合。
+
+        数据驱动新能源权重只能由当前训练折的官方风/光预测拟合。若 rolling
+        validation 复用上一折权重，会把未来验证折的空间相关结构带入当前折，
+        导致验证收益偏乐观。
+        """
+        self._regional_weight_specs = {}
+        self._regional_weights_fit_done = False
+
+    def fit_region_weights(self, df: pd.DataFrame) -> None:
+        """基于训练期官方预测列拟合区域天气权重。
+
+        负荷侧城市加权不需要拟合，只使用配置中的代表城市坐标和高斯核。
+
+        新能源侧使用半监督的数据驱动方法：用训练期 `风电预测值` / `光伏预测值`
+        作为系统级出力 proxy，与每个 nc 网格点的天气序列计算相关性，然后选出
+        相关性最高的网格形成空间权重。这里没有使用真实出力、真实价格或测试标签，
+        但仍必须只在训练折上拟合，否则验证集会间接受到自身分布影响。
+
+        target 配置允许覆盖全局 `top_k/min_abs_corr/min_samples/lat_bounds/lon_bounds`。
+        这用于 5.3 消融：风电和光伏的有效空间范围不同，统一 top_k 可能让
+        光伏引入过多无关 GHI 网格，或让风电漏掉更分散的风资源区域。
+        """
+        self._regional_weight_specs = {}
+        self._regional_weights_fit_done = True
+
+        if not self.enabled or not self._regional_enabled():
+            return
+        if not bool(get_config(self.config, "weather.regional.renewable_data_driven.enabled", False)):
+            return
+
+        targets = self._renewable_target_configs()
+        if not targets:
+            return
+
+        for target_cfg in targets:
+            spec = self._fit_one_renewable_weight(df, target_cfg)
+            if spec is not None:
+                self._regional_weight_specs[str(spec["output_col"])] = spec
+
+        if self._regional_weight_specs:
+            summary = {
+                name: {
+                    "source": spec.get("source"),
+                    "target_col": spec.get("target_col"),
+                    "selected_grids": int(np.sum(np.asarray(spec["weights"]) > 0)),
+                    "mean_abs_corr": round(float(spec.get("mean_abs_corr", 0.0)), 4),
+                    "top_k": spec.get("top_k"),
+                    "min_abs_corr": spec.get("min_abs_corr"),
+                }
+                for name, spec in self._regional_weight_specs.items()
+            }
+            self.logger.info("已拟合新能源数据驱动天气权重: %s", summary)
 
     def add_weather_features(self, df: pd.DataFrame) -> pd.DataFrame:
         """按 times 左连接气象特征。
@@ -49,6 +107,13 @@ class WeatherFeatureBuilder:
 
         output = df.copy()
         output[self.datetime_col] = pd.to_datetime(output[self.datetime_col])
+        if self._regional_enabled() and not self._regional_weights_fit_done:
+            # 兼容直接调用 WeatherFeatureBuilder 的场景。主 DataPipeline 会显式用训练折
+            # fit_region_weights；这里仅在包含真实价格列的训练表上兜底拟合，避免在测试集
+            # 上重估空间权重造成实验定义漂移。
+            target_col = str(get_config(self.config, "data.target_col", "A"))
+            if target_col in output.columns:
+                self.fit_region_weights(output)
         weather_df = self._build_weather_frame_for_times(output[self.datetime_col])
         if len(weather_df) == 0:
             self.logger.warning("未生成任何气象特征，将返回原始数据。")
@@ -92,8 +157,9 @@ class WeatherFeatureBuilder:
         weather = pd.concat(rows, axis=0, ignore_index=True)
         weather = weather.drop_duplicates(subset=["weather_hour_tmp"], keep="last")
         weather = weather.sort_values("weather_hour_tmp").reset_index(drop=True)
+        weather = self._add_regional_ramp_features(weather)
 
-        include_daily = bool(get_config(self.config, "weather.include_daily_summary", True))
+        include_daily = self._base_spatial_enabled() and bool(get_config(self.config, "weather.include_daily_summary", True))
         if include_daily:
             weather = self._add_daily_weather_context(weather)
 
@@ -143,22 +209,27 @@ class WeatherFeatureBuilder:
             )
 
         arr = self._select_first_forecast_time(arr, hour_dim=hour_dim)
-        arr = self._select_region(arr)
-        channel_names = self._channel_names(arr, channel_dim)
+        regional_arr = arr
+        base_spatial_enabled = self._base_spatial_enabled()
+        base_arr = self._select_region(arr) if base_spatial_enabled else arr
+        channel_names = self._channel_names(base_arr, channel_dim)
         variables = list(get_config(self.config, "weather.variables", channel_names))
         stats = list(get_config(self.config, "weather.spatial_stats", ["mean", "std"]))
-        hour_values = self._forecast_hour_values(arr, hour_dim)
-        valid_hours = self._valid_beijing_hours(path, arr, hour_dim, hour_values)
+        hour_values = self._forecast_hour_values(base_arr, hour_dim)
+        valid_hours = self._valid_beijing_hours(path, base_arr, hour_dim, hour_values)
 
         records: list[dict[str, float | pd.Timestamp]] = []
         for hour_pos, valid_hour in enumerate(valid_hours):
             record: dict[str, float | pd.Timestamp] = {"weather_hour_tmp": valid_hour}
-            for channel_idx, channel_name in enumerate(channel_names):
-                if channel_name not in variables:
-                    continue
-                values = self._values_for_channel_hour(arr, channel_dim, channel_idx, hour_dim, hour_pos)
-                self._add_spatial_stats(record, channel_name, values, stats)
-            self._add_derived_weather_features(record)
+            if base_spatial_enabled:
+                for channel_idx, channel_name in enumerate(channel_names):
+                    if channel_name not in variables:
+                        continue
+                    values = self._values_for_channel_hour(base_arr, channel_dim, channel_idx, hour_dim, hour_pos)
+                    self._add_spatial_stats(record, channel_name, values, stats)
+            self._add_regional_weather_features(record, regional_arr, channel_dim, channel_names, hour_dim, hour_pos)
+            if base_spatial_enabled:
+                self._add_derived_weather_features(record)
             records.append(record)
         return pd.DataFrame(records)
 
@@ -174,6 +245,7 @@ class WeatherFeatureBuilder:
             "weather.variables",
             ["u100", "v100", "t2m", "tp", "tcc", "sp", "ghi"],
         ))
+        base_spatial_enabled = self._base_spatial_enabled()
         stats = list(get_config(self.config, "weather.spatial_stats", ["mean", "std"]))
         available = [var for var in variables if var in ds.data_vars]
         if not available:
@@ -203,12 +275,13 @@ class WeatherFeatureBuilder:
         records: list[dict[str, float | pd.Timestamp]] = []
         for hour_pos, valid_hour in enumerate(valid_hours):
             record: dict[str, float | pd.Timestamp] = {"weather_hour_tmp": valid_hour}
-            for var in available:
-                arr = self._select_first_forecast_time(ds[var], hour_dim=hour_dim)
-                arr = self._select_region(arr)
-                values = self._values_for_variable_hour(arr, hour_dim, hour_pos)
-                self._add_spatial_stats(record, var, values, stats)
-            self._add_derived_weather_features(record)
+            if base_spatial_enabled:
+                for var in available:
+                    arr = self._select_first_forecast_time(ds[var], hour_dim=hour_dim)
+                    arr = self._select_region(arr)
+                    values = self._values_for_variable_hour(arr, hour_dim, hour_pos)
+                    self._add_spatial_stats(record, var, values, stats)
+                self._add_derived_weather_features(record)
             records.append(record)
         return pd.DataFrame(records)
 
@@ -234,6 +307,15 @@ class WeatherFeatureBuilder:
     def _select_region(self, arr):
         lat_bounds = get_config(self.config, "weather.lat_bounds", None)
         lon_bounds = get_config(self.config, "weather.lon_bounds", None)
+        return self._select_region_with_bounds(arr, lat_bounds, lon_bounds)
+
+    def _select_region_with_bounds(self, arr, lat_bounds, lon_bounds):
+        """按经纬度边界裁剪 nc 网格。
+
+        普通 `weather.lat_bounds/lon_bounds` 是粗区域聚合边界；区域加权特征会按
+        自己的 candidate bounds 或城市点位从原始网格取值，避免粗边界误删关键城市
+        或新能源相关网格。
+        """
 
         lat_name = self._find_coord_or_dim(arr, ["lat", "latitude"])
         lon_name = self._find_coord_or_dim(arr, ["lon", "longitude"])
@@ -251,6 +333,423 @@ class WeatherFeatureBuilder:
             arr = arr.sel({lon_name: lon[mask]})
 
         return arr
+
+    def _regional_enabled(self) -> bool:
+        return bool(get_config(self.config, "weather.regional.enabled", False))
+
+    def _base_spatial_enabled(self) -> bool:
+        """是否生成普通粗区域天气统计特征。
+
+        该开关只控制 `weather_{var}_{stat}`、基于这些统计量的风速/风向/温度
+        代表值，以及基于代表值的 daily summary。区域加权天气特征
+        `weather_load_*` / `weather_renewable_*` 独立受 `weather.regional.*`
+        控制，便于消融实验只保留新能源数据驱动天气。
+        """
+        return bool(get_config(self.config, "weather.base_spatial.enabled", True))
+
+    def _add_regional_weather_features(
+        self,
+        record: dict[str, float | pd.Timestamp],
+        arr,
+        channel_dim: str,
+        channel_names: list[str],
+        hour_dim: str,
+        hour_pos: int,
+    ) -> None:
+        """新增物理分区天气特征。
+
+        - 负荷侧：城市坐标 + 高斯核，模拟人口/工业负荷集中区域对天气的敏感性；
+        - 新能源侧：训练期官方风/光预测与网格天气相关性学习出来的权重，避免用
+          大范围均值稀释真正影响新能源出力的局地天气。
+        """
+        if not self._regional_enabled():
+            return
+
+        if bool(get_config(self.config, "weather.regional.load_city_weighted.enabled", False)):
+            self._add_load_city_features(record, arr, channel_dim, channel_names, hour_dim, hour_pos)
+
+        if bool(get_config(self.config, "weather.regional.renewable_data_driven.enabled", False)):
+            self._add_renewable_weighted_features(record, arr, channel_dim, channel_names, hour_dim, hour_pos)
+
+    def _add_load_city_features(
+        self,
+        record: dict[str, float | pd.Timestamp],
+        arr,
+        channel_dim: str,
+        channel_names: list[str],
+        hour_dim: str,
+        hour_pos: int,
+    ) -> None:
+        city_cfg = get_config(self.config, "weather.regional.load_city_weighted.cities", [])
+        cities = [self._as_dict(item) for item in city_cfg]
+        if not cities:
+            return
+
+        sigma = float(get_config(self.config, "weather.regional.load_city_weighted.gaussian_sigma_deg", 0.45))
+        min_weight = float(get_config(self.config, "weather.regional.load_city_weighted.min_total_weight", 1e-12))
+        weights = self._gaussian_city_weights(arr, cities, sigma)
+        if weights is None or float(np.nansum(weights)) <= min_weight:
+            return
+
+        features = set(get_config(
+            self.config,
+            "weather.regional.load_city_weighted.features",
+            ["t2m", "wind100_speed", "ghi"],
+        ))
+
+        if "t2m" in features:
+            values = self._source_grid_for_hour(arr, channel_dim, channel_names, "t2m", hour_dim, hour_pos)
+            weighted = self._weighted_grid_mean(values, weights)
+            if weighted is not None:
+                record["weather_load_t2m_weighted"] = weighted
+                temp_c = weighted - 273.15
+                record["weather_load_t2m_c_weighted"] = temp_c
+                cold = float(get_config(self.config, "weather.saturation.temperature_cold_c", -20.0))
+                hot = float(get_config(self.config, "weather.saturation.temperature_hot_c", 35.0))
+                record["weather_load_cold_degree"] = max(0.0, cold - temp_c)
+                record["weather_load_hot_degree"] = max(0.0, temp_c - hot)
+                record["weather_load_extreme_flag"] = int(temp_c < cold or temp_c > hot)
+
+        if "wind100_speed" in features:
+            values = self._source_grid_for_hour(arr, channel_dim, channel_names, "wind100_speed", hour_dim, hour_pos)
+            weighted = self._weighted_grid_mean(values, weights)
+            if weighted is not None:
+                record["weather_load_wind100_speed_weighted"] = weighted
+
+        if "ghi" in features:
+            values = self._source_grid_for_hour(arr, channel_dim, channel_names, "ghi", hour_dim, hour_pos)
+            weighted = self._weighted_grid_mean(values, weights)
+            if weighted is not None:
+                record["weather_load_ghi_weighted"] = weighted
+
+    def _add_renewable_weighted_features(
+        self,
+        record: dict[str, float | pd.Timestamp],
+        arr,
+        channel_dim: str,
+        channel_names: list[str],
+        hour_dim: str,
+        hour_pos: int,
+    ) -> None:
+        for output_col, spec in self._regional_weight_specs.items():
+            source = str(spec["source"])
+            region_arr = self._select_region_with_bounds(arr, spec.get("lat_bounds"), spec.get("lon_bounds"))
+            values = self._source_grid_for_hour(region_arr, channel_dim, channel_names, source, hour_dim, hour_pos)
+            weighted = self._weighted_grid_mean(values, spec["weights"])
+            if weighted is not None:
+                record[str(output_col)] = weighted
+
+    def _add_regional_ramp_features(self, weather: pd.DataFrame) -> pd.DataFrame:
+        if not self._regional_enabled() or len(weather) == 0:
+            return weather
+        if not bool(get_config(self.config, "weather.regional.renewable_data_driven.add_ramp_features", True)):
+            return weather
+
+        output = weather.copy()
+        for target_cfg in self._renewable_target_configs():
+            output_col = str(target_cfg.get("output_col", ""))
+            if output_col and output_col in output.columns:
+                output[f"{output_col}_hourly_diff"] = output[output_col].diff().fillna(0.0)
+        return output
+
+    def _fit_one_renewable_weight(self, df: pd.DataFrame, target_cfg: dict[str, Any]) -> dict[str, Any] | None:
+        target_col = str(target_cfg.get("target_col", ""))
+        source = str(target_cfg.get("source", ""))
+        output_col = str(target_cfg.get("output_col", ""))
+        if not target_col or not source or not output_col:
+            return None
+        if target_col not in df.columns:
+            self.logger.warning("跳过新能源天气权重拟合，训练表缺少列: %s", target_col)
+            return None
+
+        frame = df[[self.datetime_col, target_col]].copy()
+        frame[self.datetime_col] = pd.to_datetime(frame[self.datetime_col])
+        frame["weather_hour_tmp"] = frame[self.datetime_col].dt.floor("h")
+        target_by_hour = frame.groupby("weather_hour_tmp")[target_col].mean().dropna()
+        if len(target_by_hour) < 24:
+            self.logger.warning("跳过新能源天气权重拟合，%s 可用小时过少: %s", output_col, len(target_by_hour))
+            return None
+
+        forecast_offset = int(get_config(self.config, "weather.forecast_date_offset_days", 1))
+        file_dates = pd.date_range(
+            target_by_hour.index.min() - pd.Timedelta(days=forecast_offset),
+            target_by_hour.index.max() - pd.Timedelta(days=forecast_offset),
+            freq="D",
+        )
+
+        accum: dict[str, np.ndarray] | None = None
+        selected_shape: tuple[int, ...] | None = None
+        lat_bounds = target_cfg.get("lat_bounds", get_config(
+            self.config,
+            "weather.regional.renewable_data_driven.candidate_lat_bounds",
+            get_config(self.config, "weather.lat_bounds", None),
+        ))
+        lon_bounds = target_cfg.get("lon_bounds", get_config(
+            self.config,
+            "weather.regional.renewable_data_driven.candidate_lon_bounds",
+            get_config(self.config, "weather.lon_bounds", None),
+        ))
+
+        for file_date in file_dates:
+            path = self._path_for_file_date(pd.Timestamp(file_date))
+            if not path.exists():
+                continue
+            try:
+                arr_info = self._open_channel_array_for_region_weight(path)
+            except Exception as exc:
+                self.logger.warning("跳过气象权重文件 %s: %s", path.name, exc)
+                continue
+            if arr_info is None:
+                continue
+            arr, channel_dim, hour_dim, channel_names = arr_info
+            arr = self._select_region_with_bounds(arr, lat_bounds, lon_bounds)
+            hour_values = self._forecast_hour_values(arr, hour_dim)
+            valid_hours = self._valid_beijing_hours(path, arr, hour_dim, hour_values)
+
+            for hour_pos, valid_hour in enumerate(valid_hours):
+                if valid_hour not in target_by_hour.index:
+                    continue
+                values = self._source_grid_for_hour(arr, channel_dim, channel_names, source, hour_dim, hour_pos)
+                if values is None:
+                    continue
+                values = np.asarray(values, dtype=float)
+                if selected_shape is None:
+                    selected_shape = values.shape
+                    accum = self._new_corr_accumulator(selected_shape)
+                if accum is None or values.shape != selected_shape:
+                    continue
+                y = float(target_by_hour.loc[valid_hour])
+                self._update_corr_accumulator(accum, values, y)
+
+        if accum is None:
+            self.logger.warning("未能拟合新能源天气权重: output_col=%s, source=%s", output_col, source)
+            return None
+
+        corr = self._corr_from_accumulator(accum)
+        min_samples = int(self._target_or_global(
+            target_cfg,
+            "min_samples",
+            "weather.regional.renewable_data_driven.min_samples",
+            240,
+        ))
+        min_abs_corr = float(self._target_or_global(
+            target_cfg,
+            "min_abs_corr",
+            "weather.regional.renewable_data_driven.min_abs_corr",
+            0.05,
+        ))
+        top_k = int(self._target_or_global(
+            target_cfg,
+            "top_k",
+            "weather.regional.renewable_data_driven.top_k",
+            120,
+        ))
+        direction = str(target_cfg.get("corr_direction", "positive"))
+        count = accum["count"]
+
+        score = np.abs(corr)
+        if direction == "positive":
+            score = np.where(corr > 0, corr, 0.0)
+        elif direction == "negative":
+            score = np.where(corr < 0, -corr, 0.0)
+
+        score = np.where((count >= min_samples) & np.isfinite(score) & (score >= min_abs_corr), score, 0.0)
+        weights = self._topk_normalized_weights(score, top_k=top_k)
+        if weights is None:
+            self.logger.warning(
+                "新能源天气权重无有效网格，回退为候选区域均匀权重: output_col=%s, source=%s",
+                output_col,
+                source,
+            )
+            weights = np.ones_like(score, dtype=float)
+            weights = weights / float(np.nansum(weights))
+
+        return {
+            "output_col": output_col,
+            "source": source,
+            "target_col": target_col,
+            "lat_bounds": lat_bounds,
+            "lon_bounds": lon_bounds,
+            "top_k": top_k,
+            "min_samples": min_samples,
+            "min_abs_corr": min_abs_corr,
+            "weights": weights,
+            "mean_abs_corr": float(np.nanmean(np.abs(corr[np.isfinite(weights) & (weights > 0)]))),
+        }
+
+    def _open_channel_array_for_region_weight(self, path: Path):
+        try:
+            import xarray as xr
+        except Exception as exc:  # pragma: no cover - optional dependency
+            raise ImportError("weather.enabled=true 需要安装可选依赖: xarray 和 netCDF4。") from exc
+
+        with xr.open_dataset(path) as ds:
+            arr = self._select_weather_array(ds, raise_on_missing=False)
+            if arr is None:
+                return None
+            channel_dim = self._find_dim(arr, ["channel", "channels", "variable", "variables", "var"])
+            hour_dim = self._find_dim(arr, ["hour", "step", "lead_time", "forecast_hour"])
+            if channel_dim is None or hour_dim is None:
+                return None
+            arr = self._select_first_forecast_time(arr, hour_dim=hour_dim).load()
+            channel_names = self._channel_names(arr, channel_dim)
+            return arr, channel_dim, hour_dim, channel_names
+
+    def _source_grid_for_hour(
+        self,
+        arr,
+        channel_dim: str,
+        channel_names: list[str],
+        source: str,
+        hour_dim: str,
+        hour_pos: int,
+    ) -> np.ndarray | None:
+        if source == "wind100_speed":
+            u = self._channel_grid_for_hour(arr, channel_dim, channel_names, "u100", hour_dim, hour_pos)
+            v = self._channel_grid_for_hour(arr, channel_dim, channel_names, "v100", hour_dim, hour_pos)
+            if u is None or v is None:
+                return None
+            return np.sqrt(u.astype(float) ** 2 + v.astype(float) ** 2)
+        return self._channel_grid_for_hour(arr, channel_dim, channel_names, source, hour_dim, hour_pos)
+
+    def _channel_grid_for_hour(
+        self,
+        arr,
+        channel_dim: str,
+        channel_names: list[str],
+        channel_name: str,
+        hour_dim: str,
+        hour_pos: int,
+    ) -> np.ndarray | None:
+        if channel_name not in channel_names:
+            return None
+        channel_idx = channel_names.index(channel_name)
+        selected = arr.isel({channel_dim: channel_idx, hour_dim: hour_pos})
+        return np.asarray(selected.values, dtype=float)
+
+    def _gaussian_city_weights(self, arr, cities: list[dict[str, Any]], sigma_deg: float) -> np.ndarray | None:
+        lat_name = self._find_coord_or_dim(arr, ["lat", "latitude"])
+        lon_name = self._find_coord_or_dim(arr, ["lon", "longitude"])
+        if lat_name is None or lon_name is None:
+            return None
+        lats = np.asarray(arr[lat_name].values, dtype=float)
+        lons = np.asarray(arr[lon_name].values, dtype=float)
+        if lats.ndim != 1 or lons.ndim != 1:
+            return None
+
+        lat_grid = lats[:, None]
+        lon_grid = lons[None, :]
+        weights = np.zeros((len(lats), len(lons)), dtype=float)
+
+        for city in cities:
+            lat = float(city["lat"])
+            lon = float(city["lon"])
+            city_weight = float(city.get("weight", 1.0))
+            if lat < float(np.nanmin(lats)) or lat > float(np.nanmax(lats)) or lon < float(np.nanmin(lons)) or lon > float(np.nanmax(lons)):
+                self.logger.warning("城市点位超出 nc 网格范围，将跳过: %s", city)
+                continue
+            lon_scale = np.cos(np.deg2rad(lat))
+            dist2 = (lat_grid - lat) ** 2 + ((lon_grid - lon) * lon_scale) ** 2
+            weights += city_weight * np.exp(-dist2 / (2.0 * sigma_deg ** 2))
+
+        total = float(np.nansum(weights))
+        if total <= 0:
+            return None
+        return weights / total
+
+    @staticmethod
+    def _weighted_grid_mean(values: np.ndarray | None, weights: np.ndarray) -> float | None:
+        if values is None:
+            return None
+        values = np.asarray(values, dtype=float)
+        if values.shape != weights.shape:
+            return None
+        valid = np.isfinite(values) & np.isfinite(weights) & (weights > 0)
+        if not np.any(valid):
+            return None
+        denom = float(np.nansum(weights[valid]))
+        if denom <= 0:
+            return None
+        return float(np.nansum(values[valid] * weights[valid]) / denom)
+
+    @staticmethod
+    def _new_corr_accumulator(shape: tuple[int, ...]) -> dict[str, np.ndarray]:
+        return {
+            "count": np.zeros(shape, dtype=float),
+            "sum_x": np.zeros(shape, dtype=float),
+            "sum_y": np.zeros(shape, dtype=float),
+            "sum_x2": np.zeros(shape, dtype=float),
+            "sum_y2": np.zeros(shape, dtype=float),
+            "sum_xy": np.zeros(shape, dtype=float),
+        }
+
+    @staticmethod
+    def _update_corr_accumulator(accum: dict[str, np.ndarray], values: np.ndarray, y: float) -> None:
+        if not np.isfinite(y):
+            return
+        valid = np.isfinite(values)
+        x = values[valid].astype(float)
+        accum["count"][valid] += 1.0
+        accum["sum_x"][valid] += x
+        accum["sum_y"][valid] += y
+        accum["sum_x2"][valid] += x * x
+        accum["sum_y2"][valid] += y * y
+        accum["sum_xy"][valid] += x * y
+
+    @staticmethod
+    def _corr_from_accumulator(accum: dict[str, np.ndarray]) -> np.ndarray:
+        n = accum["count"]
+        numerator = n * accum["sum_xy"] - accum["sum_x"] * accum["sum_y"]
+        denom_x = n * accum["sum_x2"] - accum["sum_x"] ** 2
+        denom_y = n * accum["sum_y2"] - accum["sum_y"] ** 2
+        denominator = np.sqrt(np.maximum(denom_x, 0.0) * np.maximum(denom_y, 0.0))
+        corr = np.full_like(n, np.nan, dtype=float)
+        valid = denominator > 1e-12
+        corr[valid] = numerator[valid] / denominator[valid]
+        return corr
+
+    @staticmethod
+    def _topk_normalized_weights(score: np.ndarray, top_k: int) -> np.ndarray | None:
+        flat = np.asarray(score, dtype=float).reshape(-1)
+        valid = np.isfinite(flat) & (flat > 0)
+        if not np.any(valid):
+            return None
+        valid_idx = np.flatnonzero(valid)
+        k = min(max(1, int(top_k)), len(valid_idx))
+        selected_local = np.argpartition(flat[valid_idx], -k)[-k:]
+        selected_idx = valid_idx[selected_local]
+        weights = np.zeros_like(flat, dtype=float)
+        weights[selected_idx] = flat[selected_idx]
+        total = float(np.nansum(weights))
+        if total <= 0:
+            return None
+        return (weights / total).reshape(score.shape)
+
+    def _renewable_target_configs(self) -> list[dict[str, Any]]:
+        raw_targets = get_config(self.config, "weather.regional.renewable_data_driven.targets", [])
+        return [self._as_dict(item) for item in raw_targets]
+
+    def _target_or_global(self, target_cfg: dict[str, Any], key: str, global_path: str, default: Any) -> Any:
+        """读取新能源 target 级参数，缺省时回退到全局配置。
+
+        `weather.regional.renewable_data_driven.targets[*]` 用来描述 wind/pv 等
+        不同新能源 proxy。5.3 消融需要只改变 pv 的 `top_k`，如果这里仍固定读取
+        全局 `top_k`，配置文件看似生效但实际所有 target 仍共享同一组网格数量，
+        会破坏实验可复现性。
+        """
+        if key in target_cfg and target_cfg[key] is not None:
+            return target_cfg[key]
+        return get_config(self.config, global_path, default)
+
+    @staticmethod
+    def _as_dict(obj: Any) -> dict[str, Any]:
+        if obj is None:
+            return {}
+        if isinstance(obj, dict):
+            return obj
+        if hasattr(obj, "__dict__"):
+            return dict(vars(obj))
+        return {}
 
     def _channel_names(self, arr, channel_dim: str) -> list[str]:
         configured = list(get_config(
@@ -393,16 +892,40 @@ class WeatherFeatureBuilder:
 
     @staticmethod
     def _add_derived_weather_features(record: dict[str, float | pd.Timestamp]) -> None:
-        u = record.get("weather_u100_mean")
-        v = record.get("weather_v100_mean")
+        u = WeatherFeatureBuilder._representative_record_value(record, "weather_u100")
+        v = WeatherFeatureBuilder._representative_record_value(record, "weather_v100")
         if u is not None and v is not None and np.isfinite(u) and np.isfinite(v):
             record["weather_wind100_speed_mean"] = float(np.sqrt(float(u) ** 2 + float(v) ** 2))
             record["weather_wind100_dir_sin"] = float(float(v) / (record["weather_wind100_speed_mean"] + 1e-6))
             record["weather_wind100_dir_cos"] = float(float(u) / (record["weather_wind100_speed_mean"] + 1e-6))
 
-        t2m = record.get("weather_t2m_mean")
+        t2m = WeatherFeatureBuilder._representative_record_value(record, "weather_t2m")
         if t2m is not None and np.isfinite(t2m):
             record["weather_t2m_c_mean"] = float(t2m) - 273.15
+
+    @staticmethod
+    def _representative_record_value(record: dict[str, float | pd.Timestamp], prefix: str) -> float | None:
+        """返回天气变量的代表值，兼容 mean 或仅 max/min 的低维天气配置。
+
+        C 实验为控制特征数使用 `spatial_stats: [max, min]`，此时不会生成
+        `weather_xxx_mean`。但风速、风向、摄氏温度等派生特征仍需要一个代表值。
+        这里优先使用 mean；没有 mean 时使用 (min + max) / 2；再退化到 max/min。
+        """
+        mean = record.get(f"{prefix}_mean")
+        if mean is not None and np.isfinite(mean):
+            return float(mean)
+
+        min_value = record.get(f"{prefix}_min")
+        max_value = record.get(f"{prefix}_max")
+        min_ok = min_value is not None and np.isfinite(min_value)
+        max_ok = max_value is not None and np.isfinite(max_value)
+        if min_ok and max_ok:
+            return 0.5 * (float(min_value) + float(max_value))
+        if max_ok:
+            return float(max_value)
+        if min_ok:
+            return float(min_value)
+        return None
 
     @staticmethod
     def _add_daily_weather_context(weather: pd.DataFrame) -> pd.DataFrame:

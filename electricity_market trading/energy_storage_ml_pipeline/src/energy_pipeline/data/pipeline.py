@@ -50,9 +50,8 @@ class DataPipeline:
         raw_train = self.loader.load_training_data()
         clean_train = self.cleaner.clean(raw_train, require_target=True)
         clean_train = self.filter_complete_days(clean_train, dataset_name="train", policy="drop")
-        clean_train = self.weather.add_weather_features(clean_train)
-        base_train = self.feature_engineer.build_basic_features(clean_train)
-        train_part, valid_part = self.splitter.split_frames_by_complete_days(base_train)
+        train_raw, valid_raw = self.splitter.split_frames_by_complete_days(clean_train)
+        train_part, valid_part = self._add_weather_and_basic_features(train_raw, valid_raw)
         return self._make_dataset_bundle(train_part, valid_part, fold_name="single_holdout")
 
     def build_rolling_validation_datasets(self) -> list[DatasetBundle]:
@@ -69,10 +68,12 @@ class DataPipeline:
         raw_train = self.loader.load_training_data()
         clean_train = self.cleaner.clean(raw_train, require_target=True)
         clean_train = self.filter_complete_days(clean_train, dataset_name="train", policy="drop")
-        clean_train = self.weather.add_weather_features(clean_train)
-        base_train = self.feature_engineer.build_basic_features(clean_train)
-        folds = self.splitter.split_frames_by_rolling_windows(base_train)
-        return [self._make_dataset_bundle(train_part, valid_part, fold_name=fold_name) for fold_name, train_part, valid_part in folds]
+        folds = self.splitter.split_frames_by_rolling_windows(clean_train)
+        bundles: list[DatasetBundle] = []
+        for fold_name, train_raw, valid_raw in folds:
+            train_part, valid_part = self._add_weather_and_basic_features(train_raw, valid_raw)
+            bundles.append(self._make_dataset_bundle(train_part, valid_part, fold_name=fold_name))
+        return bundles
 
     def filter_complete_days(
         self,
@@ -172,10 +173,31 @@ class DataPipeline:
             fold_name=fold_name,
         )
 
+    def _add_weather_and_basic_features(
+        self,
+        train_part: pd.DataFrame,
+        valid_part: pd.DataFrame,
+    ) -> tuple[pd.DataFrame, pd.DataFrame]:
+        """先用训练折拟合天气区域权重，再分别生成训练/验证特征。
+
+        区域加权天气中的新能源权重由官方风/光预测与 nc 网格天气的相关性得到。
+        这一步虽然不使用价格标签，但如果在完整训练表上先拟合再切验证集，
+        验证月份自身的风光分布会参与空间权重选择，收益评估会偏乐观。
+        """
+        self.weather.reset_region_state()
+        self.weather.fit_region_weights(train_part)
+        train_weather = self.weather.add_weather_features(train_part)
+        valid_weather = self.weather.add_weather_features(valid_part)
+        train_features = self.feature_engineer.build_basic_features(train_weather)
+        valid_features = self.feature_engineer.build_basic_features(valid_weather)
+        return train_features, valid_features
+
     def build_full_train_and_test(self) -> FullTrainTestBundle:
         raw_train = self.loader.load_training_data()
         clean_train = self.cleaner.clean(raw_train, require_target=True)
         clean_train = self.filter_complete_days(clean_train, dataset_name="train", policy="drop")
+        self.weather.reset_region_state()
+        self.weather.fit_region_weights(clean_train)
         clean_train = self.weather.add_weather_features(clean_train)
         train_full = self.feature_engineer.build_basic_features(clean_train)
 

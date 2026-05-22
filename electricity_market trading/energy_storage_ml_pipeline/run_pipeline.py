@@ -150,6 +150,7 @@ def run_profit_pipeline(config, algorithm: str) -> None:
 
     logger.info("构建训练/验证数据集...")
     dataset = data_pipeline.build_validation_dataset()
+    export_feature_selection_reports_if_enabled(config, exporter, dataset)
 
     cv_datasets = None
     if bool(get_config(config, "profit_pipeline.validation.rolling.enabled", False)):

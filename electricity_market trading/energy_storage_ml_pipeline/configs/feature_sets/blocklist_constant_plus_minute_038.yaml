@@ -1,0 +1,36 @@
+name: blocklist_constant_plus_minute_038
+description: >
+  G1.1 单点验证实验。以 040/F-S1a 的
+  blocklist_constant_both_splits_038 为基线，只额外删除原始 minute 特征。
+  G1 同时删除 hour/minute/dayofweek/month/day/is_weekend 后线上下降到 5058，
+  但该结果不能说明其中每个时间字段都有效。本实验专门验证 minute 是否只是
+  被 slot、slot_sin、slot_cos 和 hour 吸收的冗余 15 分钟余数信息。
+  注意：slot 虽由 hour/minute 计算得到，但它是模型的核心日内位置特征，
+  本实验保留 slot 及所有周期编码，以避免重复 G1 的大范围时间信息删除。
+features:
+  # 040 / F-S1a: train 和 valid 两侧都恒定的 22 个特征。
+  - bidding_physical_minus_raw
+  - weather_ghi_cap_excess
+  - weather_ghi_over_cap_flag
+  - weather_t2m_hot_degree
+  - weather_wind100_speed_cap_excess
+  - weather_wind100_speed_over_cap_flag
+  - 光伏预测值_daylight_negative_flag
+  - 光伏预测值_negative_flag
+  - 光伏预测值_negative_magnitude
+  - 光伏预测值_night_negative_flag
+  - 光伏预测值_night_negative_magnitude
+  - 水电预测值_negative_flag
+  - 水电预测值_negative_magnitude
+  - 系统负荷预测值_negative_flag
+  - 系统负荷预测值_negative_magnitude
+  - 非市场化机组预测值_negative_flag
+  - 非市场化机组预测值_negative_magnitude
+  - 风光总加_分项不一致_flag
+  - 风光总加预测值_negative_flag
+  - 风光总加预测值_negative_magnitude
+  - 风电预测值_negative_flag
+  - 风电预测值_negative_magnitude
+
+  # G1.1: 只删除 minute，保留其他时间/日内结构特征。
+  - minute

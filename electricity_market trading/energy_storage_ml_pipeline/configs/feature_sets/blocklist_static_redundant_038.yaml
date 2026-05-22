@@ -1,0 +1,78 @@
+name: blocklist_static_redundant_038
+description: >
+  F-S1 精细化特征工程第一轮 blocklist，来源于 experiment_038 的
+  feature_quality_report.csv 和 feature_correlation_report.csv。
+  目标是只删除两类低风险特征：
+  1. 常量/近零方差特征；
+  2. 与主特征完全重复或业务含义等价的派生别名。
+  该文件通过 feature_selection.mode=blocklist 生效，不修改特征生成逻辑，
+  因此 024/038 锚点仍可通过关闭 feature_selection 完整复现。
+features:
+  # 1. experiment_038 中 static_drop_candidate=True 的常量或近零方差特征。
+  - wind_pv_consistency_gap
+  - bidding_physical_minus_raw
+  - weather_ghi_cap_excess
+  - weather_ghi_over_cap_flag
+  - weather_t2m_cold_degree
+  - weather_t2m_extreme_flag
+  - weather_t2m_hot_degree
+  - weather_wind100_speed_cap_excess
+  - weather_wind100_speed_over_cap_flag
+  - 风光总加_分项合计_gap_abs
+  - 风光总加_分项合计_gap_ratio
+  - 风光总加_分项合计_gap
+  - 光伏预测值_daylight_negative_flag
+  - 光伏预测值_negative_flag
+  - 光伏预测值_negative_magnitude
+  - 光伏预测值_night_negative_flag
+  - 光伏预测值_night_negative_magnitude
+  - 水电预测值_negative_flag
+  - 水电预测值_negative_magnitude
+  - 系统负荷预测值_negative_flag
+  - 系统负荷预测值_negative_magnitude
+  - 非市场化机组预测值_negative_flag
+  - 非市场化机组预测值_negative_magnitude
+  - 风光总加_分项不一致_flag
+  - 风光总加预测值_negative_flag
+  - 风光总加预测值_negative_magnitude
+  - 风电预测值_negative_flag
+  - 风电预测值_negative_magnitude
+
+  # 2. 与攻略竞价空间主特征完全重复的 physical alias。
+  # 当前 024/038 配置 preserve_raw_columns=true，且物理清洗没有改变这些主公式值；
+  # 因此保留历史表现更稳定的 bidding_space_*，删除 bidding_space_physical_*。
+  - bidding_space_physical_pred
+  - bidding_space_physical_load_ratio
+  - bidding_space_physical_pred_daily_mean
+  - bidding_space_physical_pred_daily_z
+  - bidding_space_physical_pred_daily_range_pos
+  - bidding_space_physical_pred_diff1
+  - bidding_space_physical_pred_diff4
+  - bidding_space_physical_pred_diff8
+  - bidding_space_physical_pred_diff16
+  - bidding_space_physical_pred_daily_rank_pct
+  - bidding_space_physical_pred_is_daily_top8
+  - bidding_space_physical_pred_is_daily_bottom8
+  - bidding_physical_x_slot_sin
+  - bidding_physical_x_slot_cos
+  - bidding_physical_x_is_peak_hour
+
+  # 3. 历史兼容名和主特征完全等价时，保留语义更清晰的 supply_demand_gap。
+  - legacy_supply_demand_gap
+
+  # 4. 原始边界条件与 *_nonneg 在当前数据下完全等价；保留原始官方列。
+  - 系统负荷预测值_nonneg
+  - 风光总加预测值_nonneg
+  - 风电预测值_nonneg
+  - 光伏预测值_nonneg
+  - 水电预测值_nonneg
+  - 非市场化机组预测值_nonneg
+  - 风光分项合计预测值_nonneg
+  - 风光总加_reconciled_pred
+
+  # 5. 天气饱和和 profile 中的完全重复列；保留更原始、更直观的版本。
+  - weather_wind100_speed_capped
+  - price_profile_slot_minus_global
+
+  # 6. 风/光占比在当前定义下互为线性补集；保留风电占比，光伏占比可由其恢复。
+  - pv_ratio_in_renewable

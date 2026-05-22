@@ -1,0 +1,33 @@
+name: core_market
+description: >
+  最小市场物理特征集。用于 F-S2：不含 weather、price_profile、daily context/rank。
+  目标是验证原始边界条件 + 核心供需结构 + 日内周期是否足够支撑价格排序。
+features:
+  # 原始边界条件
+  - 系统负荷预测值
+  - 风光总加预测值
+  - 联络线预测值
+  - 风电预测值
+  - 光伏预测值
+  - 水电预测值
+  - 非市场化机组预测值
+
+  # 核心供需结构
+  - net_load_pred
+  - bidding_space_pred
+  - supply_demand_gap
+  - renewable_ratio
+  - wind_ratio_in_renewable
+  - pv_ratio_in_renewable
+  - tie_load_ratio
+
+  # 日内/周/月周期
+  - slot_sin
+  - slot_cos
+  - dow_sin
+  - dow_cos
+  - month_sin
+  - month_cos
+  - is_morning_peak
+  - is_evening_peak
+  - is_peak_hour

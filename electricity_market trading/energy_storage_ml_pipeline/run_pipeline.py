@@ -25,6 +25,7 @@ import numpy as np
 import pandas as pd
 
 from src.energy_pipeline.config import load_config
+from src.energy_pipeline.analysis.feature_selection_report import build_feature_selection_reports
 from src.energy_pipeline.data.pipeline import DataPipeline
 from src.energy_pipeline.models.registry import register_builtin_models
 from src.energy_pipeline.optimization.strategy import FixedWindowDailySpreadStrategy
@@ -72,6 +73,7 @@ def run_legacy_rmse_pipeline(config) -> None:
 
     logger.info("构建训练/验证数据集...")
     dataset = data_pipeline.build_validation_dataset()
+    export_feature_selection_reports_if_enabled(config, exporter, dataset)
 
     logger.info("训练所有 enabled 模型...")
     trained_models = trainer.fit_all(dataset)
@@ -148,6 +150,7 @@ def run_profit_pipeline(config, algorithm: str) -> None:
 
     logger.info("构建训练/验证数据集...")
     dataset = data_pipeline.build_validation_dataset()
+    export_feature_selection_reports_if_enabled(config, exporter, dataset)
 
     cv_datasets = None
     if bool(get_config(config, "profit_pipeline.validation.rolling.enabled", False)):
@@ -400,6 +403,29 @@ def run_profit_pipeline(config, algorithm: str) -> None:
 
     exporter.export_power_submission(main_submission, "output.csv")
     logger.info("收益导向管线运行完成。最终提交: outputs/submissions/output.csv")
+
+
+def export_feature_selection_reports_if_enabled(config, exporter: ExperimentExporter, dataset) -> None:
+    """导出静态特征筛选报告，不改变训练矩阵。
+
+    这是特征精简阶段的第一步：先观察缺失率、近零方差、训练/验证漂移、目标相关性
+    和高相关冗余对，再用 YAML allowlist/blocklist/topK 做可复现实验。报告本身不
+    训练模型，也不决定删哪些特征。
+    """
+    if not bool(get_config(config, "feature_selection.report.enabled", False)):
+        return
+    X_train_raw = dataset.train_frame[dataset.feature_cols].replace([np.inf, -np.inf], np.nan)
+    X_valid_raw = dataset.valid_frame[dataset.feature_cols].replace([np.inf, -np.inf], np.nan)
+    reports = build_feature_selection_reports(
+        X_train=X_train_raw,
+        y_train=dataset.y_train,
+        X_valid=X_valid_raw,
+        y_valid=dataset.y_valid,
+        config=config,
+    )
+    exporter.export_dataframe(reports.quality, "reports", "feature_quality_report.csv")
+    exporter.export_dataframe(reports.correlations, "reports", "feature_correlation_report.csv")
+    exporter.export_dataframe(reports.group_summary, "reports", "feature_group_summary.csv")
 
 
 def run_strategy_experiment_exports(

@@ -41,7 +41,7 @@ renewable_data_driven.min_abs_corr: 0.05
 | 关闭 saturation        | `experiment_032` 验证略低，不建议替代 024            |
 | pv `top_k=80`        | `experiment_033` 验证最高但线上 5119，说明验证集对空间微调敏感 |
 | wind/pv 分 bounds     | `experiment_034` 验证低于 024，不建议提交            |
-| 城市负荷温度天气            | `experiment_035` 验证低于 024，不建议提交            |
+| 城市负荷温度天气             | `experiment_035` 验证低于 024，不建议提交            |
 | DLinear 小权重融合        | 已验证为负增益，不作为当前优先方向                          |
 | window/hybrid rerank | 有过拟合风险，当前主线优先保持 `v2_price_only`            |
 

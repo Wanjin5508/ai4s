@@ -1383,6 +1383,38 @@ data:
 - 如果验证接近 024 且输出不重复，值得提交一次；
 - 如果线上下降，保留物理清洗特征。
 
+实验记录：
+
+```text
+实验编号：036 / experiment_036_20260522_193700
+配置摘要：P-C0，base_spatial=true，spatial_stats=[max,min]，saturation=true，
+          load_city_weighted=false，renewable_data_driven=true，
+          candidate_lon_bounds=[97.0,112.0]，top_k=120，min_abs_corr=0.05，
+          data.physical_cleaning.enabled=false。
+当前模型特征数：163。
+当前 weather_* 模型特征数：25。
+当前物理清洗衍生特征数：0，较 024 少 28 个。
+验证 best candidate：blend_top2_equal = 0.5*extra_trees + 0.5*gbr_fast_current。
+验证 val_profit / trade_days / negative_profit_days：14431.231927 / 56 / 0。
+验证 regret：2223.822372。
+与 024 对比：024 val=14454.100693，036 低 22.868765；
+             036 vs 024 output.csv price_mae=0.043880，
+             power_diff_rows=348，same_power_ratio=0.938559。
+与 031 对比：031 val=14468.892946，036 低 37.661018；
+             036 vs 031 output.csv price_mae=0.033494，
+             power_diff_rows=234，same_power_ratio=0.958686。
+与 035 对比：035 val=14439.744513，036 低 8.512586；
+             036 vs 035 output.csv price_mae=0.045016，
+             power_diff_rows=310，same_power_ratio=0.945268。
+输出重复检查：不是 exact duplicate，也不是 power duplicate。
+线上得分：未记录。
+结论：关闭 28 个物理清洗衍生特征后，验证收益低于 024，且输出相对 024
+      改动较大。这说明这组特征整体并非纯噪声，至少不能整体删除。
+提交结论：不建议提交 036。
+下一步：恢复 `data.physical_cleaning.enabled=true`。若后续做特征精简，不应
+        以“整组删除物理清洗”为方向，而应在特征筛选机制中逐列判断冗余项。
+```
+
 #### 5.5.2 实验 P-C1：只保留风光一致性特征
 
 目的：如果 P-C0 表明 28 个特征过重，再拆分出最可能有效的风光一致性组。

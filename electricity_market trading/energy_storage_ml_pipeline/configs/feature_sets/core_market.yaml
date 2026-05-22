@@ -1,6 +1,6 @@
 name: core_market
 description: >
-  最小市场物理特征集。用于 F-S1：不含 weather、price_profile、daily context/rank。
+  最小市场物理特征集。用于 F-S2：不含 weather、price_profile、daily context/rank。
   目标是验证原始边界条件 + 核心供需结构 + 日内周期是否足够支撑价格排序。
 features:
   # 原始边界条件

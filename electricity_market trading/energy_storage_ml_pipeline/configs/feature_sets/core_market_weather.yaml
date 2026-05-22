@@ -1,6 +1,6 @@
 name: core_market_weather
 description: >
-  F-S2 初始特征集。在 core_market 基础上只加入已验证最有效的新能源数据驱动天气。
+  F-S3 初始特征集。在 core_market 基础上只加入已验证最有效的新能源数据驱动天气。
   粗区域 weather_base / saturation 是否加入，先由 feature_quality 和 correlation
   report 决定，不在第一版 core_market_weather 中默认加入。
 features:

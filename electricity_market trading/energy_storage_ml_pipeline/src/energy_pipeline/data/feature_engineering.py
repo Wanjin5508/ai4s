@@ -378,6 +378,10 @@ class FeatureEngineer:
         空间”的阈值。阈值如果在验证集或测试集上重新计算，会把目标月份自身的供需
         分布泄漏进特征，导致验证收益偏乐观，且线上不可复现。
 
+        M3 的天气-官方预测偏差特征需要把天气代理量缩放到风电/光伏预测的量级。
+        缩放系数只能在训练折上拟合，再应用到验证/测试。否则验证月份自身的风光
+        预测分布会参与特征定义，形成隐蔽的数据泄漏。
+
         返回的 profile 只包含从当前训练折可安全得到的统计量，不包含价格标签。
         """
         if not self._market_derived_features_enabled():
@@ -419,12 +423,17 @@ class FeatureEngineer:
                 }
             profile["supply_regime"] = thresholds
 
+        if self._weather_forecast_deviation_enabled():
+            profile["weather_forecast_deviation"] = self._fit_weather_forecast_deviation_profile(df)
+
         return profile
 
     def apply_market_derived_features(self, df: pd.DataFrame, profile: dict | None) -> pd.DataFrame:
         """Apply market-derived features using train-fitted parameters.
 
-        当前 M1 只生成供需紧张 regime 特征：
+        当前支持三类由 YAML 显式控制的电力市场派生特征。
+
+        M1 供需紧张 regime 特征：
         - net_load_pred_quantile: 训练分布下净负荷所处区间；
         - bidding_space_pred_quantile: 训练分布下竞价空间所处区间；
         - renewable_ratio_quantile: 训练分布下新能源占负荷比例所处区间；
@@ -437,6 +446,13 @@ class FeatureEngineer:
         这些特征表达电力市场中“供需紧张区间”的非线性状态。电价常常不是随
         净负荷线性变化，而是在高净负荷、低新能源、峰时段等状态叠加时出现边际
         机组成本跳变。树模型可以直接利用这些 flag 做稳定切分。
+
+        M2 ramp_pressure 刻画供需压力的日内变化速度。
+
+        M3 weather_forecast_deviation 刻画“天气代理量支持的新能源出力”与官方
+        风/光预测之间的差异。它的目的不是重新预测新能源，而是告诉价格模型：
+        当前官方风光预测是否相对天气条件偏乐观或偏保守。该特征只使用天气特征和
+        官方预测边界条件，不使用电价标签。
         """
         if not self._market_derived_features_enabled():
             return df
@@ -449,6 +465,14 @@ class FeatureEngineer:
             output = self._apply_supply_regime_features(output, supply_profile)
         if self._ramp_pressure_enabled():
             output = self._apply_ramp_pressure_features(output)
+        if self._weather_forecast_deviation_enabled():
+            weather_profile = (profile or {}).get("weather_forecast_deviation")
+            if not weather_profile:
+                raise ValueError(
+                    "天气-官方预测偏差特征已启用，但缺少训练集拟合得到的 "
+                    "weather_forecast_deviation profile。"
+                )
+            output = self._apply_weather_forecast_deviation_features(output, weather_profile)
 
         return output
 
@@ -595,6 +619,193 @@ class FeatureEngineer:
     def _daily_diff(df: pd.DataFrame, date_key: pd.Series, col: str, periods: int) -> pd.Series:
         values = pd.to_numeric(df[col], errors="coerce")
         return values.groupby(date_key).diff(periods).fillna(0)
+
+    def _fit_weather_forecast_deviation_profile(self, df: pd.DataFrame) -> dict:
+        """Fit train-only weather proxy scaling for M3.
+
+        区域天气特征和官方风光预测不在同一量纲：风速是 m/s，GHI 是 W/m2，
+        而风电/光伏预测是系统级功率。这里在训练折上拟合一个简单的无截距缩放：
+
+        - wind_scaled = scale_wind * wind_weather_proxy ** wind_power_exponent
+        - pv_scaled = scale_pv * pv_weather_proxy
+
+        这个缩放不使用电价标签，只用于构造“天气支持的出力 proxy”和官方预测之间
+        的偏差。若不缩放就直接相减，特征会被量纲差异主导；若在验证/测试上重新
+        缩放，则会把目标月份的预测分布泄漏进特征。
+        """
+        cfg_path = "feature_engineering.market_derived_features.weather_forecast_deviation"
+        wind_weather_col = str(get_config(
+            self.config,
+            f"{cfg_path}.wind_weather_col",
+            "weather_renewable_wind_speed_weighted",
+        ))
+        pv_weather_col = str(get_config(
+            self.config,
+            f"{cfg_path}.pv_weather_col",
+            "weather_renewable_pv_ghi_weighted",
+        ))
+        wind_forecast_col = str(get_config(
+            self.config,
+            f"{cfg_path}.wind_forecast_col",
+            "风电预测值_nonneg",
+        ))
+        pv_forecast_col = str(get_config(
+            self.config,
+            f"{cfg_path}.pv_forecast_col",
+            "光伏预测值_nonneg",
+        ))
+        renewable_forecast_col = str(get_config(
+            self.config,
+            f"{cfg_path}.renewable_forecast_col",
+            "风光总加_reconciled_pred",
+        ))
+        wind_power_exponent = float(get_config(self.config, f"{cfg_path}.wind_power_exponent", 3.0))
+        min_proxy = float(get_config(self.config, f"{cfg_path}.min_proxy_for_scale", 1.0e-6))
+
+        required = [
+            wind_weather_col,
+            pv_weather_col,
+            wind_forecast_col,
+            pv_forecast_col,
+            renewable_forecast_col,
+        ]
+        missing = [col for col in required if col not in df.columns]
+        if missing:
+            raise KeyError(f"天气-官方预测偏差特征拟合缺少基础列: {missing}")
+
+        wind_proxy = self._weather_power_proxy(df[wind_weather_col], exponent=wind_power_exponent)
+        pv_proxy = self._weather_power_proxy(df[pv_weather_col], exponent=1.0)
+
+        return {
+            "wind_weather_col": wind_weather_col,
+            "pv_weather_col": pv_weather_col,
+            "wind_forecast_col": wind_forecast_col,
+            "pv_forecast_col": pv_forecast_col,
+            "renewable_forecast_col": renewable_forecast_col,
+            "wind_power_exponent": wind_power_exponent,
+            "wind_scale": self._fit_no_intercept_scale(wind_proxy, df[wind_forecast_col], min_proxy=min_proxy),
+            "pv_scale": self._fit_no_intercept_scale(pv_proxy, df[pv_forecast_col], min_proxy=min_proxy),
+        }
+
+    @staticmethod
+    def _weather_power_proxy(series: pd.Series, exponent: float) -> pd.Series:
+        values = pd.to_numeric(series, errors="coerce").replace([np.inf, -np.inf], np.nan).fillna(0.0)
+        values = values.clip(lower=0.0)
+        return values.pow(exponent)
+
+    @staticmethod
+    def _fit_no_intercept_scale(proxy: pd.Series, forecast: pd.Series, min_proxy: float) -> float:
+        proxy_values = pd.to_numeric(proxy, errors="coerce").replace([np.inf, -np.inf], np.nan)
+        forecast_values = pd.to_numeric(forecast, errors="coerce").replace([np.inf, -np.inf], np.nan)
+        mask = proxy_values.gt(min_proxy) & forecast_values.notna()
+        if not mask.any():
+            return 1.0
+
+        ratio = (forecast_values[mask].clip(lower=0.0) / proxy_values[mask]).replace([np.inf, -np.inf], np.nan).dropna()
+        if not ratio.empty:
+            scale = float(ratio.median())
+            if np.isfinite(scale) and scale > 0:
+                return scale
+
+        numerator = float((proxy_values[mask] * forecast_values[mask].clip(lower=0.0)).sum())
+        denominator = float((proxy_values[mask] * proxy_values[mask]).sum())
+        if denominator <= 0:
+            return 1.0
+        scale = numerator / denominator
+        return float(scale) if np.isfinite(scale) and scale > 0 else 1.0
+
+    def _apply_weather_forecast_deviation_features(self, df: pd.DataFrame, profile: dict) -> pd.DataFrame:
+        """Apply M3 weather-vs-forecast deviation features.
+
+        新增列含义：
+        - wind_weather_proxy_minus_wind_forecast:
+          训练折缩放后的风速三次方 proxy 减官方风电预测；
+        - wind_weather_proxy_ratio_to_wind_forecast:
+          风天气 proxy / 官方风电预测，用于表达官方预测是否相对天气偏高/偏低；
+        - pv_ghi_proxy_minus_pv_forecast:
+          训练折缩放后的 GHI proxy 减官方光伏预测；
+        - pv_ghi_proxy_ratio_to_pv_forecast:
+          GHI proxy / 官方光伏预测，低出力时用最小分母和 clip 控制爆炸；
+        - renewable_weather_proxy_minus_forecast:
+          风、光天气 proxy 合计减官方风光预测；
+        - renewable_weather_proxy_ratio_to_forecast:
+          风、光天气 proxy 合计 / 官方风光预测；
+        - renewable_weather_proxy_daily_z:
+          合计天气 proxy 在当日 96 点中的 z-score，表达日内相对异常。
+        """
+        output = df.copy()
+        datetime_col = self.config.data.datetime_col
+        cfg_path = "feature_engineering.market_derived_features.weather_forecast_deviation"
+        ratio_denominator_floor = float(get_config(self.config, f"{cfg_path}.ratio_denominator_floor", 1.0))
+        ratio_clip = float(get_config(self.config, f"{cfg_path}.ratio_clip", 5.0))
+        include_daily_z = bool(get_config(self.config, f"{cfg_path}.include_daily_z", True))
+
+        required = [
+            datetime_col,
+            profile["wind_weather_col"],
+            profile["pv_weather_col"],
+            profile["wind_forecast_col"],
+            profile["pv_forecast_col"],
+            profile["renewable_forecast_col"],
+        ]
+        missing = [col for col in required if col not in output.columns]
+        if missing:
+            raise KeyError(f"天气-官方预测偏差特征应用缺少基础列: {missing}")
+
+        wind_proxy = self._weather_power_proxy(output[profile["wind_weather_col"]], profile["wind_power_exponent"])
+        pv_proxy = self._weather_power_proxy(output[profile["pv_weather_col"]], 1.0)
+        wind_scaled = wind_proxy * float(profile["wind_scale"])
+        pv_scaled = pv_proxy * float(profile["pv_scale"])
+
+        wind_forecast = pd.to_numeric(output[profile["wind_forecast_col"]], errors="coerce").fillna(0.0).clip(lower=0.0)
+        pv_forecast = pd.to_numeric(output[profile["pv_forecast_col"]], errors="coerce").fillna(0.0).clip(lower=0.0)
+        renewable_forecast = (
+            pd.to_numeric(output[profile["renewable_forecast_col"]], errors="coerce").fillna(0.0).clip(lower=0.0)
+        )
+        renewable_proxy = wind_scaled + pv_scaled
+
+        output["wind_weather_proxy_minus_wind_forecast"] = wind_scaled - wind_forecast
+        output["wind_weather_proxy_ratio_to_wind_forecast"] = self._safe_ratio(
+            wind_scaled,
+            wind_forecast,
+            denominator_floor=ratio_denominator_floor,
+            clip=ratio_clip,
+        )
+        output["pv_ghi_proxy_minus_pv_forecast"] = pv_scaled - pv_forecast
+        output["pv_ghi_proxy_ratio_to_pv_forecast"] = self._safe_ratio(
+            pv_scaled,
+            pv_forecast,
+            denominator_floor=ratio_denominator_floor,
+            clip=ratio_clip,
+        )
+        output["renewable_weather_proxy_minus_forecast"] = renewable_proxy - renewable_forecast
+        output["renewable_weather_proxy_ratio_to_forecast"] = self._safe_ratio(
+            renewable_proxy,
+            renewable_forecast,
+            denominator_floor=ratio_denominator_floor,
+            clip=ratio_clip,
+        )
+
+        if include_daily_z:
+            output[datetime_col] = pd.to_datetime(output[datetime_col])
+            date_key = output[datetime_col].dt.date
+            daily_mean = renewable_proxy.groupby(date_key).transform("mean")
+            daily_std = renewable_proxy.groupby(date_key).transform("std").replace(0, np.nan)
+            output["renewable_weather_proxy_daily_z"] = ((renewable_proxy - daily_mean) / daily_std).fillna(0.0)
+
+        return output
+
+    @staticmethod
+    def _safe_ratio(
+        numerator: pd.Series,
+        denominator: pd.Series,
+        *,
+        denominator_floor: float,
+        clip: float,
+    ) -> pd.Series:
+        den = pd.to_numeric(denominator, errors="coerce").fillna(0.0).clip(lower=denominator_floor)
+        ratio = pd.to_numeric(numerator, errors="coerce").fillna(0.0) / den
+        return ratio.replace([np.inf, -np.inf], np.nan).fillna(0.0).clip(lower=0.0, upper=clip)
 
     # =========================
     # 历史价格画像
@@ -811,6 +1022,13 @@ class FeatureEngineer:
             False,
         ))
 
+    def _weather_forecast_deviation_enabled(self) -> bool:
+        return self._market_derived_features_enabled() and bool(get_config(
+            self.config,
+            "feature_engineering.market_derived_features.weather_forecast_deviation.enabled",
+            False,
+        ))
+
     def _get_market_derived_feature_names(self) -> list[str]:
         """返回由 YAML 显式控制的电力市场派生特征名。"""
         if not self._market_derived_features_enabled():
@@ -882,6 +1100,24 @@ class FeatureEngineer:
                         "bidding_space_ramp_x_peak_hour",
                     ]
                 )
+
+        if self._weather_forecast_deviation_enabled():
+            names.extend(
+                [
+                    "wind_weather_proxy_minus_wind_forecast",
+                    "wind_weather_proxy_ratio_to_wind_forecast",
+                    "pv_ghi_proxy_minus_pv_forecast",
+                    "pv_ghi_proxy_ratio_to_pv_forecast",
+                    "renewable_weather_proxy_minus_forecast",
+                    "renewable_weather_proxy_ratio_to_forecast",
+                ]
+            )
+            if bool(get_config(
+                self.config,
+                "feature_engineering.market_derived_features.weather_forecast_deviation.include_daily_z",
+                True,
+            )):
+                names.append("renewable_weather_proxy_daily_z")
 
         return names
 

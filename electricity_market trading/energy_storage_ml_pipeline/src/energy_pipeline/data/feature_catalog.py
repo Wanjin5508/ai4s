@@ -129,6 +129,16 @@ def feature_group(feature: str) -> str:
         "bidding_space_ramp_x_peak_hour",
     }:
         return "market_ramp"
+    if feature in {
+        "wind_weather_proxy_minus_wind_forecast",
+        "wind_weather_proxy_ratio_to_wind_forecast",
+        "pv_ghi_proxy_minus_pv_forecast",
+        "pv_ghi_proxy_ratio_to_pv_forecast",
+        "renewable_weather_proxy_minus_forecast",
+        "renewable_weather_proxy_ratio_to_forecast",
+        "renewable_weather_proxy_daily_z",
+    }:
+        return "weather_forecast_deviation"
     if feature.startswith("weather_renewable_"):
         return "weather_renewable"
     if feature.startswith("weather_load_"):
@@ -193,6 +203,7 @@ def feature_priority(feature: str) -> int:
         "time": 10,
         "market_regime": 11,
         "market_ramp": 12,
+        "weather_forecast_deviation": 13,
     }
     return order.get(feature_group(feature), 99)
 

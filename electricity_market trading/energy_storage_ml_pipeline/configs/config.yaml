@@ -160,6 +160,30 @@ feature_engineering:
     # 联络线相对攻略竞价空间的有符号比例，避免只看绝对加减量。
     include_tie_bidding_ratio: true
 
+  market_derived_features:
+    # M1 / 050：电力市场派生特征总开关。默认关闭；本实验显式打开供需紧张 regime。
+    enabled: true
+
+    supply_regime:
+      # 供需紧张 regime 特征：用训练集分位数定义高净负荷、低新能源、高竞价空间。
+      enabled: true
+      high_quantile: 0.80
+      low_quantile: 0.20
+      extreme_high_quantile: 0.90
+      # 阈值必须只从 train_part / train_full 拟合，再应用到 valid/test，避免验证分布泄漏。
+      fit_on_train_only: true
+      include_quantile_features: true
+      include_flag_features: true
+      include_peak_interactions: true
+
+    ramp_pressure:
+      # M2 使用；M1 必须关闭，保证实验只验证 supply_regime。
+      enabled: false
+
+    weather_forecast_deviation:
+      # M3 使用；M1 必须关闭，保证实验只验证 supply_regime。
+      enabled: false
+
 # ============================================================
 # 特征精简 / 筛选
 # ============================================================

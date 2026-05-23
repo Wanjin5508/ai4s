@@ -369,6 +369,156 @@ class FeatureEngineer:
         return df
 
     # =========================
+    # 电力市场派生特征
+    # =========================
+    def fit_market_derived_features(self, df: pd.DataFrame) -> dict:
+        """Fit train-only parameters for market-derived features.
+
+        M1 的 supply regime 特征需要用训练集分布定义“高净负荷/低新能源/高竞价
+        空间”的阈值。阈值如果在验证集或测试集上重新计算，会把目标月份自身的供需
+        分布泄漏进特征，导致验证收益偏乐观，且线上不可复现。
+
+        返回的 profile 只包含从当前训练折可安全得到的统计量，不包含价格标签。
+        """
+        if not self._market_derived_features_enabled():
+            return {}
+
+        profile: dict = {}
+        if self._supply_regime_enabled():
+            required = ["net_load_pred", "bidding_space_pred", "renewable_ratio"]
+            missing = [col for col in required if col not in df.columns]
+            if missing:
+                raise KeyError(f"供需 regime 特征拟合缺少基础列: {missing}")
+
+            low_q = float(get_config(
+                self.config,
+                "feature_engineering.market_derived_features.supply_regime.low_quantile",
+                0.20,
+            ))
+            high_q = float(get_config(
+                self.config,
+                "feature_engineering.market_derived_features.supply_regime.high_quantile",
+                0.80,
+            ))
+            extreme_high_q = float(get_config(
+                self.config,
+                "feature_engineering.market_derived_features.supply_regime.extreme_high_quantile",
+                0.90,
+            ))
+
+            thresholds = {}
+            for col in required:
+                values = pd.to_numeric(df[col], errors="coerce").replace([np.inf, -np.inf], np.nan).dropna()
+                if values.empty:
+                    thresholds[col] = {"low": 0.0, "high": 0.0, "extreme_high": 0.0}
+                    continue
+                thresholds[col] = {
+                    "low": float(values.quantile(low_q)),
+                    "high": float(values.quantile(high_q)),
+                    "extreme_high": float(values.quantile(extreme_high_q)),
+                }
+            profile["supply_regime"] = thresholds
+
+        return profile
+
+    def apply_market_derived_features(self, df: pd.DataFrame, profile: dict | None) -> pd.DataFrame:
+        """Apply market-derived features using train-fitted parameters.
+
+        当前 M1 只生成供需紧张 regime 特征：
+        - net_load_pred_quantile: 训练分布下净负荷所处区间；
+        - bidding_space_pred_quantile: 训练分布下竞价空间所处区间；
+        - renewable_ratio_quantile: 训练分布下新能源占负荷比例所处区间；
+        - is_high_net_load: 净负荷处于训练分布高位；
+        - is_low_renewable: 新能源比例处于训练分布低位；
+        - is_high_net_load_low_renewable: 高净负荷与低新能源叠加；
+        - is_high_bidding_space: 竞价空间处于训练分布高位；
+        - is_high_bidding_space_peak_hour: 高竞价空间与峰时段叠加。
+
+        这些特征表达电力市场中“供需紧张区间”的非线性状态。电价常常不是随
+        净负荷线性变化，而是在高净负荷、低新能源、峰时段等状态叠加时出现边际
+        机组成本跳变。树模型可以直接利用这些 flag 做稳定切分。
+        """
+        if not self._market_derived_features_enabled():
+            return df
+
+        output = df.copy()
+        if self._supply_regime_enabled():
+            supply_profile = (profile or {}).get("supply_regime")
+            if not supply_profile:
+                raise ValueError("供需 regime 特征已启用，但缺少训练集拟合得到的 supply_regime profile。")
+            output = self._apply_supply_regime_features(output, supply_profile)
+
+        return output
+
+    def _apply_supply_regime_features(self, df: pd.DataFrame, thresholds: dict) -> pd.DataFrame:
+        output = df.copy()
+        include_quantile = bool(get_config(
+            self.config,
+            "feature_engineering.market_derived_features.supply_regime.include_quantile_features",
+            True,
+        ))
+        include_flags = bool(get_config(
+            self.config,
+            "feature_engineering.market_derived_features.supply_regime.include_flag_features",
+            True,
+        ))
+        include_peak_interactions = bool(get_config(
+            self.config,
+            "feature_engineering.market_derived_features.supply_regime.include_peak_interactions",
+            True,
+        ))
+
+        required = ["net_load_pred", "bidding_space_pred", "renewable_ratio"]
+        missing = [col for col in required if col not in output.columns]
+        if missing:
+            raise KeyError(f"供需 regime 特征应用缺少基础列: {missing}")
+
+        if include_quantile:
+            output["net_load_pred_quantile"] = self._quantile_bucket(output["net_load_pred"], thresholds["net_load_pred"])
+            output["bidding_space_pred_quantile"] = self._quantile_bucket(
+                output["bidding_space_pred"],
+                thresholds["bidding_space_pred"],
+            )
+            output["renewable_ratio_quantile"] = self._quantile_bucket(
+                output["renewable_ratio"],
+                thresholds["renewable_ratio"],
+            )
+
+        if include_flags:
+            output["is_high_net_load"] = (
+                pd.to_numeric(output["net_load_pred"], errors="coerce") >= thresholds["net_load_pred"]["high"]
+            ).astype(int)
+            output["is_low_renewable"] = (
+                pd.to_numeric(output["renewable_ratio"], errors="coerce") <= thresholds["renewable_ratio"]["low"]
+            ).astype(int)
+            output["is_high_net_load_low_renewable"] = (
+                (output["is_high_net_load"] == 1) & (output["is_low_renewable"] == 1)
+            ).astype(int)
+            output["is_high_bidding_space"] = (
+                pd.to_numeric(output["bidding_space_pred"], errors="coerce")
+                >= thresholds["bidding_space_pred"]["high"]
+            ).astype(int)
+
+            if include_peak_interactions:
+                if "is_peak_hour" not in output.columns:
+                    raise KeyError("供需 regime 峰时段交互缺少基础列: is_peak_hour")
+                output["is_high_bidding_space_peak_hour"] = (
+                    (output["is_high_bidding_space"] == 1) & (output["is_peak_hour"] == 1)
+                ).astype(int)
+
+        return output
+
+    @staticmethod
+    def _quantile_bucket(series: pd.Series, thresholds: dict) -> pd.Series:
+        """Map values to train-fitted low/mid/high/extreme buckets."""
+        values = pd.to_numeric(series, errors="coerce")
+        bucket = pd.Series(np.ones(len(values), dtype=int), index=series.index)
+        bucket[values <= float(thresholds["low"])] = 0
+        bucket[values >= float(thresholds["high"])] = 2
+        bucket[values >= float(thresholds["extreme_high"])] = 3
+        return bucket
+
+    # =========================
     # 历史价格画像
     # =========================
     def fit_price_profile(self, df: pd.DataFrame) -> dict:
@@ -542,6 +692,7 @@ class FeatureEngineer:
             + context_features
             + rank_features
             + interaction_features
+            + self._get_market_derived_feature_names()
             + profile_features
             + self._get_weather_feature_names()
         )
@@ -560,6 +711,64 @@ class FeatureEngineer:
             raise ValueError(f"模型特征中不允许包含这些列: {bad_features}")
 
         return apply_feature_selection(features, self.config)
+
+    def _market_derived_features_enabled(self) -> bool:
+        """是否启用电力市场派生特征。
+
+        默认关闭，确保旧实验归档配置在新代码下重跑时不会自动改变特征空间。
+        """
+        return bool(get_config(self.config, "feature_engineering.market_derived_features.enabled", False))
+
+    def _supply_regime_enabled(self) -> bool:
+        return self._market_derived_features_enabled() and bool(get_config(
+            self.config,
+            "feature_engineering.market_derived_features.supply_regime.enabled",
+            False,
+        ))
+
+    def _get_market_derived_feature_names(self) -> list[str]:
+        """返回由 YAML 显式控制的电力市场派生特征名。"""
+        if not self._market_derived_features_enabled():
+            return []
+
+        names: list[str] = []
+        if self._supply_regime_enabled():
+            include_quantile = bool(get_config(
+                self.config,
+                "feature_engineering.market_derived_features.supply_regime.include_quantile_features",
+                True,
+            ))
+            include_flags = bool(get_config(
+                self.config,
+                "feature_engineering.market_derived_features.supply_regime.include_flag_features",
+                True,
+            ))
+            include_peak_interactions = bool(get_config(
+                self.config,
+                "feature_engineering.market_derived_features.supply_regime.include_peak_interactions",
+                True,
+            ))
+            if include_quantile:
+                names.extend(
+                    [
+                        "net_load_pred_quantile",
+                        "bidding_space_pred_quantile",
+                        "renewable_ratio_quantile",
+                    ]
+                )
+            if include_flags:
+                names.extend(
+                    [
+                        "is_high_net_load",
+                        "is_low_renewable",
+                        "is_high_net_load_low_renewable",
+                        "is_high_bidding_space",
+                    ]
+                )
+                if include_peak_interactions:
+                    names.append("is_high_bidding_space_peak_hour")
+
+        return names
 
     def _tie_direction_features_enabled(self) -> bool:
         """是否启用新增联络线方向特征。

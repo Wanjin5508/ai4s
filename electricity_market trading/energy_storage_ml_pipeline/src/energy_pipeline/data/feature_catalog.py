@@ -104,6 +104,17 @@ def apply_feature_selection(features: list[str], config: Any) -> list[str]:
 
 def feature_group(feature: str) -> str:
     """Coarse feature group used in reports and tie-breaking."""
+    if feature in {
+        "net_load_pred_quantile",
+        "bidding_space_pred_quantile",
+        "renewable_ratio_quantile",
+        "is_high_net_load",
+        "is_low_renewable",
+        "is_high_net_load_low_renewable",
+        "is_high_bidding_space",
+        "is_high_bidding_space_peak_hour",
+    }:
+        return "market_regime"
     if feature.startswith("weather_renewable_"):
         return "weather_renewable"
     if feature.startswith("weather_load_"):
@@ -166,6 +177,7 @@ def feature_priority(feature: str) -> int:
         "physical_cleaning": 8,
         "weather_load": 9,
         "time": 10,
+        "market_regime": 11,
     }
     return order.get(feature_group(feature), 99)
 

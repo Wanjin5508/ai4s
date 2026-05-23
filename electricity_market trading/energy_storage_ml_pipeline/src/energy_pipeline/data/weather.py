@@ -502,6 +502,16 @@ class WeatherFeatureBuilder:
                     hour_pos=hour_pos,
                     weights=spec["weights"],
                 )
+            if self._pv_effective_irradiance_enabled() and self._is_pv_region_spec(spec):
+                self._add_pv_effective_irradiance_features(
+                    record=record,
+                    arr=region_arr,
+                    channel_dim=channel_dim,
+                    channel_names=channel_names,
+                    hour_dim=hour_dim,
+                    hour_pos=hour_pos,
+                    weights=spec["weights"],
+                )
 
     def _add_regional_ramp_features(self, weather: pd.DataFrame) -> pd.DataFrame:
         if not self._regional_enabled() or len(weather) == 0:
@@ -534,6 +544,14 @@ class WeatherFeatureBuilder:
                 delta = np.arctan2(np.sin(angle - prev_angle), np.cos(angle - prev_angle))
                 output["weather_wind_dir_change_1h"] = delta.fillna(0.0)
                 output["weather_wind_dir_change_abs_1h"] = np.abs(delta).fillna(0.0)
+        if self._pv_effective_irradiance_enabled() and bool(get_config(
+            self.config,
+            "weather.full_channel_physics.pv_effective_irradiance.include_hourly_diff",
+            True,
+        )):
+            col = "weather_pv_effective_ghi"
+            if col in output.columns:
+                output["weather_pv_effective_ghi_hourly_diff"] = output[col].diff().fillna(0.0)
         return output
 
     def _wind_power_density_enabled(self) -> bool:
@@ -550,12 +568,26 @@ class WeatherFeatureBuilder:
             False,
         ))
 
+    def _pv_effective_irradiance_enabled(self) -> bool:
+        return bool(get_config(
+            self.config,
+            "weather.full_channel_physics.pv_effective_irradiance.enabled",
+            False,
+        ))
+
     @staticmethod
     def _is_wind_region_spec(spec: dict[str, Any]) -> bool:
         source = str(spec.get("source", "")).lower()
         output_col = str(spec.get("output_col", "")).lower()
         target_col = str(spec.get("target_col", ""))
         return source == "wind100_speed" or "wind" in output_col or "风电" in target_col
+
+    @staticmethod
+    def _is_pv_region_spec(spec: dict[str, Any]) -> bool:
+        source = str(spec.get("source", "")).lower()
+        output_col = str(spec.get("output_col", "")).lower()
+        target_col = str(spec.get("target_col", ""))
+        return source == "ghi" or "pv" in output_col or "光伏" in target_col
 
     def _add_wind_power_density_features(
         self,
@@ -701,6 +733,144 @@ class WeatherFeatureBuilder:
             True,
         )) and weighted_speed is not None:
             record["weather_wind_vector_consistency"] = vector_speed / (weighted_speed + 1e-6)
+
+    def _add_pv_effective_irradiance_features(
+        self,
+        *,
+        record: dict[str, float | pd.Timestamp],
+        arr,
+        channel_dim: str,
+        channel_names: list[str],
+        hour_dim: str,
+        hour_pos: int,
+        weights: np.ndarray,
+    ) -> None:
+        """Add PV-region effective irradiance features from full NWP channels.
+
+        W3 在光伏数据驱动 selected grids 上提取 `ghi/tcc/t2m/tp`，用少量物理
+        proxy 表达“可用光照”而不是粗暴加入 `weather_tcc_max/min` 或
+        `weather_tp_max/min`：
+
+        - effective GHI: GHI 乘以云量衰减和高温降额；
+        - capped effective GHI / plateau flag: 光伏接近额定功率后的平台效应；
+        - cloud attenuation: 云量对辐照的衰减强度；
+        - rain cloud flag: 降水叠加高云量时的光伏不利天气 regime。
+
+        这些特征只使用训练折拟合出的 PV 空间权重和测试可得 NWP，不使用价格标签。
+        """
+        ghi = self._source_grid_for_hour(arr, channel_dim, channel_names, "ghi", hour_dim, hour_pos)
+        tcc = self._source_grid_for_hour(arr, channel_dim, channel_names, "tcc", hour_dim, hour_pos)
+        t2m = self._source_grid_for_hour(arr, channel_dim, channel_names, "t2m", hour_dim, hour_pos)
+        tp = self._source_grid_for_hour(arr, channel_dim, channel_names, "tp", hour_dim, hour_pos)
+        if ghi is None or tcc is None or t2m is None:
+            return
+
+        ghi = np.asarray(ghi, dtype=float)
+        tcc = np.asarray(tcc, dtype=float)
+        t2m = np.asarray(t2m, dtype=float)
+        if ghi.shape != weights.shape or tcc.shape != weights.shape or t2m.shape != weights.shape:
+            return
+        if tp is not None:
+            tp = np.asarray(tp, dtype=float)
+            if tp.shape != weights.shape:
+                tp = None
+
+        cloud_attenuation = float(get_config(
+            self.config,
+            "weather.full_channel_physics.pv_effective_irradiance.cloud_attenuation",
+            0.75,
+        ))
+        rated_ghi = float(get_config(
+            self.config,
+            "weather.full_channel_physics.pv_effective_irradiance.rated_ghi",
+            850.0,
+        ))
+        panel_temp_ref_c = float(get_config(
+            self.config,
+            "weather.full_channel_physics.pv_effective_irradiance.panel_temp_ref_c",
+            25.0,
+        ))
+        temp_derate_per_c = float(get_config(
+            self.config,
+            "weather.full_channel_physics.pv_effective_irradiance.temp_derate_per_c",
+            0.004,
+        ))
+        rain_threshold = float(get_config(
+            self.config,
+            "weather.full_channel_physics.pv_effective_irradiance.rain_threshold",
+            0.1,
+        ))
+        rain_cloud_tcc_threshold = float(get_config(
+            self.config,
+            "weather.full_channel_physics.pv_effective_irradiance.rain_cloud_tcc_threshold",
+            0.6,
+        ))
+
+        safe_ghi = np.where(np.isfinite(ghi), np.clip(ghi, 0.0, None), np.nan)
+        safe_t2m = np.where(np.isfinite(t2m) & (t2m > 150.0), t2m, np.nan)
+        tcc_norm = self._normalize_cloud_cover(tcc)
+        cloud_loss = np.clip(cloud_attenuation * tcc_norm, 0.0, 1.0)
+        cloud_factor = np.clip(1.0 - cloud_loss, 0.0, 1.0)
+        temp_c = safe_t2m - 273.15
+        temp_derate = 1.0 - temp_derate_per_c * np.clip(temp_c - panel_temp_ref_c, 0.0, None)
+        temp_derate = np.clip(temp_derate, 0.70, 1.05)
+        effective_ghi_grid = safe_ghi * cloud_factor * temp_derate
+
+        effective_ghi = self._weighted_grid_mean(effective_ghi_grid, weights)
+        if effective_ghi is not None:
+            record["weather_pv_effective_ghi"] = effective_ghi
+            record["weather_pv_effective_ghi_capped"] = min(effective_ghi, rated_ghi)
+            record["weather_pv_plateau_flag"] = int(effective_ghi >= rated_ghi)
+
+        cloud_loss_weighted = self._weighted_grid_mean(cloud_loss, weights)
+        if cloud_loss_weighted is not None:
+            record["weather_pv_cloud_attenuation"] = cloud_loss_weighted
+
+        temp_derate_weighted = self._weighted_grid_mean(temp_derate, weights)
+        if temp_derate_weighted is not None:
+            record["weather_pv_temp_derate_proxy"] = temp_derate_weighted
+
+        if tp is not None:
+            safe_tp = self._precip_to_mm(tp)
+            tp_weighted = self._weighted_grid_mean(safe_tp, weights)
+            tcc_weighted = self._weighted_grid_mean(tcc_norm, weights)
+            if tp_weighted is not None and tcc_weighted is not None:
+                record["weather_pv_rain_cloud_flag"] = int(
+                    tp_weighted >= rain_threshold and tcc_weighted >= rain_cloud_tcc_threshold
+                )
+
+    @staticmethod
+    def _normalize_cloud_cover(values: np.ndarray) -> np.ndarray:
+        """Normalize total cloud cover to [0, 1].
+
+        Official NWP products may encode total cloud cover either as 0-1 or
+        0-100.  The current competition files are expected to carry named
+        channels, but the unit is not guaranteed by the loader, so this helper
+        detects the scale from finite values before clipping.
+        """
+        arr = np.asarray(values, dtype=float)
+        finite = arr[np.isfinite(arr)]
+        if finite.size == 0:
+            return np.full_like(arr, np.nan, dtype=float)
+        scale = 100.0 if float(np.nanpercentile(finite, 95)) > 1.5 else 1.0
+        return np.clip(arr / scale, 0.0, 1.0)
+
+    @staticmethod
+    def _precip_to_mm(values: np.ndarray) -> np.ndarray:
+        """Convert precipitation-like values to an approximate millimeter scale.
+
+        `tp` is often encoded as meters in NWP products, but some processed
+        files may already store millimeters.  W3 uses precipitation only as a
+        coarse rain/cloud regime flag, so a scale heuristic is safer than
+        treating the raw channel as a model feature.
+        """
+        arr = np.asarray(values, dtype=float)
+        finite = arr[np.isfinite(arr)]
+        if finite.size == 0:
+            return np.full_like(arr, np.nan, dtype=float)
+        clipped = np.where(np.isfinite(arr), np.clip(arr, 0.0, None), np.nan)
+        scale = 1000.0 if float(np.nanpercentile(finite, 99)) <= 0.2 else 1.0
+        return clipped * scale
 
     def _fit_one_renewable_weight(self, df: pd.DataFrame, target_cfg: dict[str, Any]) -> dict[str, Any] | None:
         target_col = str(target_cfg.get("target_col", ""))

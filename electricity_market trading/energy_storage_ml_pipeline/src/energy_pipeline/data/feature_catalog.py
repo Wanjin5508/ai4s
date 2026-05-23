@@ -165,6 +165,16 @@ def feature_group(feature: str) -> str:
         "weather_wind_dir_change_abs_1h",
     }:
         return "weather_wind_direction"
+    if feature in {
+        "weather_pv_effective_ghi",
+        "weather_pv_effective_ghi_capped",
+        "weather_pv_plateau_flag",
+        "weather_pv_cloud_attenuation",
+        "weather_pv_effective_ghi_hourly_diff",
+        "weather_pv_temp_derate_proxy",
+        "weather_pv_rain_cloud_flag",
+    }:
+        return "weather_pv_effective"
     if feature.startswith("weather_renewable_"):
         return "weather_renewable"
     if feature.startswith("weather_load_"):
@@ -232,6 +242,7 @@ def feature_priority(feature: str) -> int:
         "weather_forecast_deviation": 13,
         "weather_wind_physics": 14,
         "weather_wind_direction": 15,
+        "weather_pv_effective": 16,
     }
     return order.get(feature_group(feature), 99)
 

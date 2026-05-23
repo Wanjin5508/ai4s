@@ -1397,6 +1397,23 @@ class FeatureEngineer:
                         "weather_wind_dir_change_abs_1h",
                     ]
                 )
+        if bool(get_config(self.config, "weather.full_channel_physics.pv_effective_irradiance.enabled", False)):
+            features.extend(
+                [
+                    "weather_pv_effective_ghi",
+                    "weather_pv_effective_ghi_capped",
+                    "weather_pv_plateau_flag",
+                    "weather_pv_cloud_attenuation",
+                    "weather_pv_temp_derate_proxy",
+                    "weather_pv_rain_cloud_flag",
+                ]
+            )
+            if bool(get_config(
+                self.config,
+                "weather.full_channel_physics.pv_effective_irradiance.include_hourly_diff",
+                True,
+            )):
+                features.append("weather_pv_effective_ghi_hourly_diff")
         return features
 
     def _get_regional_weather_feature_names(self) -> list[str]:

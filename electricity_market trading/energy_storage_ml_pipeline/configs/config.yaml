@@ -58,7 +58,7 @@ weather:
   data_var: data
   channel_names: [ghi, sp, t2m, tcc, tp, u100, v100]
 
-  # 059/W2：读取完整官方 nc 通道，但只把已验证过的变量暴露为原始 weather_{var}_{stat}。
+  # 060/W3：读取完整官方 nc 通道，但只把已验证过的变量暴露为原始 weather_{var}_{stat}。
   # load_variables: 允许派生特征读取完整 nc 通道；
   # model_variables: 控制普通粗区域 weather_{var}_{max/min} 进入模型，避免重复早期全量天气噪声。
   load_variables: [ghi, sp, t2m, tcc, tp, u100, v100]
@@ -78,13 +78,20 @@ weather:
       include_turbine_regime_flags: true
       include_hourly_diff: true
     wind_direction_regime:
-      # 059 / W2：风电区域加权风向 regime。仅测试 u/v 向量方向信息，
-      # 不引入 W1 的 sp/t2m 空气密度漂移。
-      enabled: true
+      # 059 / W2：风电区域加权风向 regime。线上 5227，先关闭。
+      enabled: false
       include_vector_consistency: true
       include_hourly_change: true
     pv_effective_irradiance:
-      enabled: false
+      # 060 / W3：PV 区域有效辐照 + 云量/降水/温度降额。
+      enabled: true
+      cloud_attenuation: 0.75
+      rated_ghi: 850.0
+      panel_temp_ref_c: 25.0
+      temp_derate_per_c: 0.004
+      rain_threshold: 0.1
+      rain_cloud_tcc_threshold: 0.6
+      include_hourly_diff: true
 
   # 粗略蒙西范围，用于减少大范围天气噪声；后续可根据 nc 网格和业务区域继续收紧。
   # 024 天气锚点：base_spatial + [max, min] + saturation + 新能源数据驱动权重。
@@ -182,7 +189,7 @@ feature_engineering:
     include_tie_bidding_ratio: true
 
   market_derived_features:
-    # 059 / W2：回到 052 完整 M2 ramp 锚点，测试风电区域风向 regime 特征。
+    # 060 / W3：回到 052 完整 M2 ramp 锚点，测试 PV 区域有效辐照特征。
     enabled: true
 
     supply_regime:
@@ -226,7 +233,7 @@ feature_engineering:
 # 特征精简 / 筛选
 # ============================================================
 feature_selection:
-  # 059/W2：恢复 052 的完整 M2 ramp 输入，只删除 train/valid 两侧都恒定的 22 个特征。
+  # 060/W3：恢复 052 的完整 M2 ramp 输入，只删除 train/valid 两侧都恒定的 22 个特征。
   # 新增天气物理特征由 weather.full_channel_physics.* 控制。
   # 打开后，FeatureEngineer 会在生成完整特征名之后应用 allowlist/blocklist/topK。
   enabled: true

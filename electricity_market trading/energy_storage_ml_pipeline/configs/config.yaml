@@ -58,12 +58,29 @@ weather:
   data_var: data
   channel_names: [ghi, sp, t2m, tcc, tp, u100, v100]
 
-  # 只保留最有物理解释的变量：
-  # ghi: 光照，影响光伏；
-  # t2m: 温度，影响负荷；
-  # u100/v100: 百米风，影响风电。
-  # variables: [ghi, sp, t2m, tcc, tp, u100, v100]
+  # 058/W1：读取完整官方 nc 通道，但只把已验证过的变量暴露为原始 weather_{var}_{stat}。
+  # load_variables: 允许派生特征读取完整 nc 通道；
+  # model_variables: 控制普通粗区域 weather_{var}_{max/min} 进入模型，避免重复早期全量天气噪声。
+  load_variables: [ghi, sp, t2m, tcc, tp, u100, v100]
+  model_variables: [ghi, t2m, u100, v100]
+  # variables 保留为兼容旧代码和旧实验配置的别名；新实验优先使用 load/model_variables。
   variables: [ghi, t2m, u100, v100]
+
+  full_channel_physics:
+    wind_power_density:
+      # 058 / W1：风电区域空气密度 + 风功率密度 + 风机工作区间。
+      enabled: true
+      air_gas_constant: 287.05
+      cut_in_speed: 3.0
+      rated_speed: 12.0
+      cut_out_speed: 25.0
+      include_power_density: true
+      include_turbine_regime_flags: true
+      include_hourly_diff: true
+    wind_direction_regime:
+      enabled: false
+    pv_effective_irradiance:
+      enabled: false
 
   # 粗略蒙西范围，用于减少大范围天气噪声；后续可根据 nc 网格和业务区域继续收紧。
   # 024 天气锚点：base_spatial + [max, min] + saturation + 新能源数据驱动权重。
@@ -161,7 +178,7 @@ feature_engineering:
     include_tie_bidding_ratio: true
 
   market_derived_features:
-    # 057 / M2-plus：回到 052 完整 ramp 锚点，并新增同向 ramp 压力增强特征。
+    # 058 / W1：回到 052 完整 M2 ramp 锚点，测试完整气象通道风电物理特征。
     enabled: true
 
     supply_regime:
@@ -177,14 +194,13 @@ feature_engineering:
       include_peak_interactions: true
 
     ramp_pressure:
-      # 先恢复 052 完整 M2 ramp，不删除 wind/pv/renewable ramp。
-      # 057 额外新增“净负荷上行 + 新能源下行 + 竞价空间扩大”的同向压力特征。
+      # 052 完整 M2 ramp，不删除 wind/pv/renewable ramp。
       enabled: true
       ramp_1h_steps: 4
       ramp_4h_steps: 16
       include_abs_ramp: true
       include_peak_interactions: true
-      include_directional_pressure: true
+      include_directional_pressure: false
       include_pressure_peak_interaction: true
 
     weather_forecast_deviation:
@@ -206,8 +222,8 @@ feature_engineering:
 # 特征精简 / 筛选
 # ============================================================
 feature_selection:
-  # 057/M2-plus：恢复 052 的完整 M2 ramp 输入，只删除 train/valid 两侧都恒定的 22 个特征。
-  # 新增的 ramp 压力增强特征由 market_derived_features.ramp_pressure.include_directional_pressure 控制。
+  # 058/W1：恢复 052 的完整 M2 ramp 输入，只删除 train/valid 两侧都恒定的 22 个特征。
+  # 新增天气物理特征由 weather.full_channel_physics.wind_power_density.enabled 控制。
   # 打开后，FeatureEngineer 会在生成完整特征名之后应用 allowlist/blocklist/topK。
   enabled: true
   mode: blocklist  # none / allowlist / blocklist / topk

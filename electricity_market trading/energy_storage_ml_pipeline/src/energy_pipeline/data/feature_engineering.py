@@ -1263,8 +1263,12 @@ class FeatureEngineer:
         base_spatial_enabled = bool(get_config(self.config, "weather.base_spatial.enabled", True))
         variables = list(get_config(
             self.config,
-            "weather.variables",
-            ["u100", "v100", "t2m", "tp", "tcc", "sp", "ghi"],
+            "weather.model_variables",
+            get_config(
+                self.config,
+                "weather.variables",
+                ["u100", "v100", "t2m", "tp", "tcc", "sp", "ghi"],
+            ),
         ))
         stats = list(get_config(self.config, "weather.spatial_stats", ["mean", "std"]))
 
@@ -1326,7 +1330,50 @@ class FeatureEngineer:
             base_features.extend(daily_features)
 
         base_features.extend(self._get_regional_weather_feature_names())
+        base_features.extend(self._get_full_channel_physics_feature_names())
         return base_features
+
+    def _get_full_channel_physics_feature_names(self) -> list[str]:
+        """返回完整 nc 通道派生出的物理天气特征名。
+
+        这些特征不是粗区域 `weather_sp_max/min` 之类的原始统计量，而是使用
+        完整通道在新能源数据驱动风电网格上计算的物理 proxy。默认关闭，只有
+        `weather.full_channel_physics.*.enabled=true` 时才进入模型，保证旧实验可复现。
+        """
+        features: list[str] = []
+        if bool(get_config(self.config, "weather.full_channel_physics.wind_power_density.enabled", False)):
+            if bool(get_config(
+                self.config,
+                "weather.full_channel_physics.wind_power_density.include_power_density",
+                True,
+            )):
+                features.extend(
+                    [
+                        "weather_wind_air_density_proxy",
+                        "weather_wind_power_density_proxy",
+                        "weather_wind_power_density_capped",
+                    ]
+                )
+                if bool(get_config(
+                    self.config,
+                    "weather.full_channel_physics.wind_power_density.include_hourly_diff",
+                    True,
+                )):
+                    features.append("weather_wind_power_density_hourly_diff")
+            if bool(get_config(
+                self.config,
+                "weather.full_channel_physics.wind_power_density.include_turbine_regime_flags",
+                True,
+            )):
+                features.extend(
+                    [
+                        "weather_wind_speed_cutin_flag",
+                        "weather_wind_speed_rated_flag",
+                        "weather_wind_speed_cutout_risk_flag",
+                        "weather_wind_speed_over_rated_excess",
+                    ]
+                )
+        return features
 
     def _get_regional_weather_feature_names(self) -> list[str]:
         """返回区域加权天气特征列名。

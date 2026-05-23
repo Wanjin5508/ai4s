@@ -213,7 +213,7 @@ class WeatherFeatureBuilder:
         base_spatial_enabled = self._base_spatial_enabled()
         base_arr = self._select_region(arr) if base_spatial_enabled else arr
         channel_names = self._channel_names(base_arr, channel_dim)
-        variables = list(get_config(self.config, "weather.variables", channel_names))
+        variables = self._model_weather_variables(channel_names)
         stats = list(get_config(self.config, "weather.spatial_stats", ["mean", "std"]))
         hour_values = self._forecast_hour_values(base_arr, hour_dim)
         valid_hours = self._valid_beijing_hours(path, base_arr, hour_dim, hour_values)
@@ -240,11 +240,36 @@ class WeatherFeatureBuilder:
         `valid_time` 作为预报时效维度，而不是赛题文档中的 channel/hour。
         这条路径让 weather loader 对实际文件结构更稳健。
         """
-        variables = list(get_config(
+        load_variables = list(get_config(
             self.config,
-            "weather.variables",
-            ["u100", "v100", "t2m", "tp", "tcc", "sp", "ghi"],
+            "weather.load_variables",
+            get_config(
+                self.config,
+                "weather.variables",
+                ["u100", "v100", "t2m", "tp", "tcc", "sp", "ghi"],
+            ),
         ))
+        model_variables = set(get_config(
+            self.config,
+            "weather.model_variables",
+            get_config(
+                self.config,
+                "weather.variables",
+                ["u100", "v100", "t2m", "tp", "tcc", "sp", "ghi"],
+            ),
+        ))
+        variables = list(load_variables)
+        if not variables:
+            variables = [
+                "u100",
+                "v100",
+                "t2m",
+                "tp",
+                "tcc",
+                "sp",
+                "ghi",
+            ]
+
         base_spatial_enabled = self._base_spatial_enabled()
         stats = list(get_config(self.config, "weather.spatial_stats", ["mean", "std"]))
         available = [var for var in variables if var in ds.data_vars]
@@ -277,6 +302,8 @@ class WeatherFeatureBuilder:
             record: dict[str, float | pd.Timestamp] = {"weather_hour_tmp": valid_hour}
             if base_spatial_enabled:
                 for var in available:
+                    if var not in model_variables:
+                        continue
                     arr = self._select_first_forecast_time(ds[var], hour_dim=hour_dim)
                     arr = self._select_region(arr)
                     values = self._values_for_variable_hour(arr, hour_dim, hour_pos)
@@ -346,6 +373,23 @@ class WeatherFeatureBuilder:
         控制，便于消融实验只保留新能源数据驱动天气。
         """
         return bool(get_config(self.config, "weather.base_spatial.enabled", True))
+
+    def _model_weather_variables(self, fallback: list[str]) -> list[str]:
+        """Return variables allowed to become raw `weather_{var}_{stat}` features.
+
+        e12 needs to read all official NWP channels for physical derived features,
+        but previous experiments showed that directly adding many raw weather
+        statistics can hurt.  `weather.load_variables` controls what may be read
+        from nc files; `weather.model_variables` controls which variables are
+        exposed as raw spatial stats.  Archived configs without these new keys
+        keep the old behavior by falling back to `weather.variables`.
+        """
+        variables = get_config(
+            self.config,
+            "weather.model_variables",
+            get_config(self.config, "weather.variables", fallback),
+        )
+        return [str(var) for var in list(variables)]
 
     def _add_regional_weather_features(
         self,
@@ -438,19 +482,143 @@ class WeatherFeatureBuilder:
             weighted = self._weighted_grid_mean(values, spec["weights"])
             if weighted is not None:
                 record[str(output_col)] = weighted
+            if self._wind_power_density_enabled() and self._is_wind_region_spec(spec):
+                self._add_wind_power_density_features(
+                    record=record,
+                    arr=region_arr,
+                    channel_dim=channel_dim,
+                    channel_names=channel_names,
+                    hour_dim=hour_dim,
+                    hour_pos=hour_pos,
+                    weights=spec["weights"],
+                )
 
     def _add_regional_ramp_features(self, weather: pd.DataFrame) -> pd.DataFrame:
         if not self._regional_enabled() or len(weather) == 0:
             return weather
-        if not bool(get_config(self.config, "weather.regional.renewable_data_driven.add_ramp_features", True)):
-            return weather
 
         output = weather.copy()
-        for target_cfg in self._renewable_target_configs():
-            output_col = str(target_cfg.get("output_col", ""))
-            if output_col and output_col in output.columns:
-                output[f"{output_col}_hourly_diff"] = output[output_col].diff().fillna(0.0)
+        if bool(get_config(self.config, "weather.regional.renewable_data_driven.add_ramp_features", True)):
+            for target_cfg in self._renewable_target_configs():
+                output_col = str(target_cfg.get("output_col", ""))
+                if output_col and output_col in output.columns:
+                    output[f"{output_col}_hourly_diff"] = output[output_col].diff().fillna(0.0)
+        if self._wind_power_density_enabled() and bool(get_config(
+            self.config,
+            "weather.full_channel_physics.wind_power_density.include_hourly_diff",
+            True,
+        )):
+            col = "weather_wind_power_density_proxy"
+            if col in output.columns:
+                output["weather_wind_power_density_hourly_diff"] = output[col].diff().fillna(0.0)
         return output
+
+    def _wind_power_density_enabled(self) -> bool:
+        return bool(get_config(
+            self.config,
+            "weather.full_channel_physics.wind_power_density.enabled",
+            False,
+        ))
+
+    @staticmethod
+    def _is_wind_region_spec(spec: dict[str, Any]) -> bool:
+        source = str(spec.get("source", "")).lower()
+        output_col = str(spec.get("output_col", "")).lower()
+        target_col = str(spec.get("target_col", ""))
+        return source == "wind100_speed" or "wind" in output_col or "风电" in target_col
+
+    def _add_wind_power_density_features(
+        self,
+        *,
+        record: dict[str, float | pd.Timestamp],
+        arr,
+        channel_dim: str,
+        channel_names: list[str],
+        hour_dim: str,
+        hour_pos: int,
+        weights: np.ndarray,
+    ) -> None:
+        """Add wind-region physics features from full NWP channels.
+
+        W1 使用风电数据驱动网格权重，在同一组风电相关网格上提取 `sp/t2m/u100/v100`：
+
+        - air density proxy: `sp / (R * t2m)`；
+        - wind power density proxy: `air_density * wind_speed^3`；
+        - capped power density: 将风速截到额定风速，表达风机额定平台；
+        - turbine regime flags: 用区域加权风速判断 cut-in/rated/cut-out 区间。
+
+        这些特征只使用测试集可得的 NWP 和官方预测拟合出的训练折空间权重，
+        不使用价格标签，也不改变 052 已验证有效的 `weather_renewable_*` 特征。
+        """
+        wind_speed = self._source_grid_for_hour(arr, channel_dim, channel_names, "wind100_speed", hour_dim, hour_pos)
+        sp = self._source_grid_for_hour(arr, channel_dim, channel_names, "sp", hour_dim, hour_pos)
+        t2m = self._source_grid_for_hour(arr, channel_dim, channel_names, "t2m", hour_dim, hour_pos)
+        if wind_speed is None or sp is None or t2m is None:
+            return
+
+        wind_speed = np.asarray(wind_speed, dtype=float)
+        sp = np.asarray(sp, dtype=float)
+        t2m = np.asarray(t2m, dtype=float)
+        if wind_speed.shape != weights.shape or sp.shape != weights.shape or t2m.shape != weights.shape:
+            return
+
+        gas_constant = float(get_config(
+            self.config,
+            "weather.full_channel_physics.wind_power_density.air_gas_constant",
+            287.05,
+        ))
+        cut_in = float(get_config(
+            self.config,
+            "weather.full_channel_physics.wind_power_density.cut_in_speed",
+            3.0,
+        ))
+        rated = float(get_config(
+            self.config,
+            "weather.full_channel_physics.wind_power_density.rated_speed",
+            12.0,
+        ))
+        cut_out = float(get_config(
+            self.config,
+            "weather.full_channel_physics.wind_power_density.cut_out_speed",
+            25.0,
+        ))
+        include_power_density = bool(get_config(
+            self.config,
+            "weather.full_channel_physics.wind_power_density.include_power_density",
+            True,
+        ))
+        include_flags = bool(get_config(
+            self.config,
+            "weather.full_channel_physics.wind_power_density.include_turbine_regime_flags",
+            True,
+        ))
+
+        safe_t2m = np.where(np.isfinite(t2m) & (t2m > 150.0), t2m, np.nan)
+        safe_sp = np.where(np.isfinite(sp) & (sp > 0.0), sp, np.nan)
+        safe_speed = np.where(np.isfinite(wind_speed), np.clip(wind_speed, 0.0, None), np.nan)
+        air_density = safe_sp / (gas_constant * safe_t2m)
+
+        air_density_weighted = self._weighted_grid_mean(air_density, weights)
+        wind_speed_weighted = self._weighted_grid_mean(safe_speed, weights)
+        if air_density_weighted is not None:
+            record["weather_wind_air_density_proxy"] = air_density_weighted
+
+        if include_power_density:
+            power_density = air_density * np.power(safe_speed, 3)
+            capped_speed = np.minimum(safe_speed, rated)
+            capped_power_density = air_density * np.power(capped_speed, 3)
+            weighted_power = self._weighted_grid_mean(power_density, weights)
+            weighted_capped_power = self._weighted_grid_mean(capped_power_density, weights)
+            if weighted_power is not None:
+                record["weather_wind_power_density_proxy"] = weighted_power
+            if weighted_capped_power is not None:
+                record["weather_wind_power_density_capped"] = weighted_capped_power
+
+        if include_flags and wind_speed_weighted is not None:
+            record["weather_wind_speed_cutin_flag"] = int(wind_speed_weighted >= cut_in)
+            record["weather_wind_speed_rated_flag"] = int(cut_in <= wind_speed_weighted < cut_out and wind_speed_weighted >= rated)
+            record["weather_wind_speed_cutout_risk_flag"] = int(wind_speed_weighted >= cut_out)
+            record["weather_wind_speed_over_rated_excess"] = max(0.0, wind_speed_weighted - rated)
 
     def _fit_one_renewable_weight(self, df: pd.DataFrame, target_cfg: dict[str, Any]) -> dict[str, Any] | None:
         target_col = str(target_cfg.get("target_col", ""))

@@ -146,6 +146,17 @@ def feature_group(feature: str) -> str:
         "renewable_weather_proxy_daily_z",
     }:
         return "weather_forecast_deviation"
+    if feature in {
+        "weather_wind_air_density_proxy",
+        "weather_wind_power_density_proxy",
+        "weather_wind_power_density_capped",
+        "weather_wind_power_density_hourly_diff",
+        "weather_wind_speed_cutin_flag",
+        "weather_wind_speed_rated_flag",
+        "weather_wind_speed_cutout_risk_flag",
+        "weather_wind_speed_over_rated_excess",
+    }:
+        return "weather_wind_physics"
     if feature.startswith("weather_renewable_"):
         return "weather_renewable"
     if feature.startswith("weather_load_"):
@@ -211,6 +222,7 @@ def feature_priority(feature: str) -> int:
         "market_regime": 11,
         "market_ramp": 12,
         "weather_forecast_deviation": 13,
+        "weather_wind_physics": 14,
     }
     return order.get(feature_group(feature), 99)
 

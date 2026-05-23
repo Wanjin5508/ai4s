@@ -160,6 +160,34 @@ feature_engineering:
     # 联络线相对攻略竞价空间的有符号比例，避免只看绝对加减量。
     include_tie_bidding_ratio: true
 
+  market_derived_features:
+    # M2-only / 052：电力市场派生特征总开关。本轮只验证日内 ramp 压力特征。
+    enabled: true
+
+    supply_regime:
+      # 供需紧张 regime 特征：用训练集分位数定义高净负荷、低新能源、高竞价空间。
+      enabled: false
+      high_quantile: 0.80
+      low_quantile: 0.20
+      extreme_high_quantile: 0.90
+      # 阈值必须只从 train_part / train_full 拟合，再应用到 valid/test，避免验证分布泄漏。
+      fit_on_train_only: true
+      include_quantile_features: true
+      include_flag_features: true
+      include_peak_interactions: true
+
+    ramp_pressure:
+      # M2-only：日内爬坡压力特征。ramp 只在日内计算，不跨日 diff。
+      enabled: true
+      ramp_1h_steps: 4
+      ramp_4h_steps: 16
+      include_abs_ramp: true
+      include_peak_interactions: true
+
+    weather_forecast_deviation:
+      # M3 使用；M2-only 必须关闭，保证实验只验证 ramp_pressure。
+      enabled: false
+
 # ============================================================
 # 特征精简 / 筛选
 # ============================================================

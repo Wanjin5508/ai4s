@@ -104,6 +104,77 @@ def apply_feature_selection(features: list[str], config: Any) -> list[str]:
 
 def feature_group(feature: str) -> str:
     """Coarse feature group used in reports and tie-breaking."""
+    if feature in {
+        "net_load_pred_quantile",
+        "bidding_space_pred_quantile",
+        "renewable_ratio_quantile",
+        "is_high_net_load",
+        "is_low_renewable",
+        "is_high_net_load_low_renewable",
+        "is_high_bidding_space",
+        "is_high_bidding_space_peak_hour",
+    }:
+        return "market_regime"
+    if feature in {
+        "net_load_ramp_1h",
+        "net_load_ramp_4h",
+        "abs_net_load_ramp_1h",
+        "wind_ramp_1h",
+        "pv_ramp_1h",
+        "renewable_ramp_1h",
+        "bidding_space_ramp_1h",
+        "bidding_space_ramp_4h",
+        "net_load_ramp_x_peak_hour",
+        "renewable_drop_x_peak_hour",
+        "bidding_space_ramp_x_peak_hour",
+        "renewable_drop_1h",
+        "wind_drop_1h",
+        "pv_drop_1h",
+        "net_load_up_1h",
+        "bidding_space_up_1h",
+        "ramp_pressure_score",
+        "ramp_pressure_score_x_peak_hour",
+    }:
+        return "market_ramp"
+    if feature in {
+        "wind_weather_proxy_minus_wind_forecast",
+        "wind_weather_proxy_ratio_to_wind_forecast",
+        "pv_ghi_proxy_minus_pv_forecast",
+        "pv_ghi_proxy_ratio_to_pv_forecast",
+        "renewable_weather_proxy_minus_forecast",
+        "renewable_weather_proxy_ratio_to_forecast",
+        "renewable_weather_proxy_daily_z",
+    }:
+        return "weather_forecast_deviation"
+    if feature in {
+        "weather_wind_air_density_proxy",
+        "weather_wind_power_density_proxy",
+        "weather_wind_power_density_capped",
+        "weather_wind_power_density_hourly_diff",
+        "weather_wind_speed_cutin_flag",
+        "weather_wind_speed_rated_flag",
+        "weather_wind_speed_cutout_risk_flag",
+        "weather_wind_speed_over_rated_excess",
+    }:
+        return "weather_wind_physics"
+    if feature in {
+        "weather_wind_dir_sin_weighted",
+        "weather_wind_dir_cos_weighted",
+        "weather_wind_vector_consistency",
+        "weather_wind_dir_change_1h",
+        "weather_wind_dir_change_abs_1h",
+    }:
+        return "weather_wind_direction"
+    if feature in {
+        "weather_pv_effective_ghi",
+        "weather_pv_effective_ghi_capped",
+        "weather_pv_plateau_flag",
+        "weather_pv_cloud_attenuation",
+        "weather_pv_effective_ghi_hourly_diff",
+        "weather_pv_temp_derate_proxy",
+        "weather_pv_rain_cloud_flag",
+    }:
+        return "weather_pv_effective"
     if feature.startswith("weather_renewable_"):
         return "weather_renewable"
     if feature.startswith("weather_load_"):
@@ -166,6 +237,12 @@ def feature_priority(feature: str) -> int:
         "physical_cleaning": 8,
         "weather_load": 9,
         "time": 10,
+        "market_regime": 11,
+        "market_ramp": 12,
+        "weather_forecast_deviation": 13,
+        "weather_wind_physics": 14,
+        "weather_wind_direction": 15,
+        "weather_pv_effective": 16,
     }
     return order.get(feature_group(feature), 99)
 

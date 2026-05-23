@@ -1398,21 +1398,47 @@ class FeatureEngineer:
                     ]
                 )
         if bool(get_config(self.config, "weather.full_channel_physics.pv_effective_irradiance.enabled", False)):
-            features.extend(
-                [
-                    "weather_pv_effective_ghi",
-                    "weather_pv_effective_ghi_capped",
-                    "weather_pv_plateau_flag",
-                    "weather_pv_cloud_attenuation",
-                    "weather_pv_temp_derate_proxy",
-                    "weather_pv_rain_cloud_flag",
-                ]
-            )
+            if bool(get_config(
+                self.config,
+                "weather.full_channel_physics.pv_effective_irradiance.include_effective_ghi",
+                True,
+            )):
+                features.append("weather_pv_effective_ghi")
+            if bool(get_config(
+                self.config,
+                "weather.full_channel_physics.pv_effective_irradiance.include_capped",
+                True,
+            )):
+                features.append("weather_pv_effective_ghi_capped")
+            if bool(get_config(
+                self.config,
+                "weather.full_channel_physics.pv_effective_irradiance.include_plateau_flag",
+                True,
+            )):
+                features.append("weather_pv_plateau_flag")
+            if bool(get_config(
+                self.config,
+                "weather.full_channel_physics.pv_effective_irradiance.include_cloud_attenuation",
+                True,
+            )):
+                features.append("weather_pv_cloud_attenuation")
+            if bool(get_config(
+                self.config,
+                "weather.full_channel_physics.pv_effective_irradiance.include_temp_derate",
+                True,
+            )):
+                features.append("weather_pv_temp_derate_proxy")
+            if bool(get_config(
+                self.config,
+                "weather.full_channel_physics.pv_effective_irradiance.include_rain_cloud_flag",
+                True,
+            )):
+                features.append("weather_pv_rain_cloud_flag")
             if bool(get_config(
                 self.config,
                 "weather.full_channel_physics.pv_effective_irradiance.include_hourly_diff",
                 True,
-            )):
+            )) and "weather_pv_effective_ghi" in features:
                 features.append("weather_pv_effective_ghi_hourly_diff")
         return features
 

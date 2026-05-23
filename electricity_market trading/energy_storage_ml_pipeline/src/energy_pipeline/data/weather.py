@@ -805,6 +805,36 @@ class WeatherFeatureBuilder:
             "weather.full_channel_physics.pv_effective_irradiance.rain_cloud_tcc_threshold",
             0.6,
         ))
+        include_effective_ghi = bool(get_config(
+            self.config,
+            "weather.full_channel_physics.pv_effective_irradiance.include_effective_ghi",
+            True,
+        ))
+        include_capped = bool(get_config(
+            self.config,
+            "weather.full_channel_physics.pv_effective_irradiance.include_capped",
+            True,
+        ))
+        include_plateau_flag = bool(get_config(
+            self.config,
+            "weather.full_channel_physics.pv_effective_irradiance.include_plateau_flag",
+            True,
+        ))
+        include_cloud_feature = bool(get_config(
+            self.config,
+            "weather.full_channel_physics.pv_effective_irradiance.include_cloud_attenuation",
+            True,
+        ))
+        include_temp_derate = bool(get_config(
+            self.config,
+            "weather.full_channel_physics.pv_effective_irradiance.include_temp_derate",
+            True,
+        ))
+        include_rain_cloud_flag = bool(get_config(
+            self.config,
+            "weather.full_channel_physics.pv_effective_irradiance.include_rain_cloud_flag",
+            True,
+        ))
 
         safe_ghi = np.where(np.isfinite(ghi), np.clip(ghi, 0.0, None), np.nan)
         safe_t2m = np.where(np.isfinite(t2m) & (t2m > 150.0), t2m, np.nan)
@@ -818,19 +848,24 @@ class WeatherFeatureBuilder:
 
         effective_ghi = self._weighted_grid_mean(effective_ghi_grid, weights)
         if effective_ghi is not None:
-            record["weather_pv_effective_ghi"] = effective_ghi
-            record["weather_pv_effective_ghi_capped"] = min(effective_ghi, rated_ghi)
-            record["weather_pv_plateau_flag"] = int(effective_ghi >= rated_ghi)
+            if include_effective_ghi:
+                record["weather_pv_effective_ghi"] = effective_ghi
+            if include_capped:
+                record["weather_pv_effective_ghi_capped"] = min(effective_ghi, rated_ghi)
+            if include_plateau_flag:
+                record["weather_pv_plateau_flag"] = int(effective_ghi >= rated_ghi)
 
-        cloud_loss_weighted = self._weighted_grid_mean(cloud_loss, weights)
-        if cloud_loss_weighted is not None:
-            record["weather_pv_cloud_attenuation"] = cloud_loss_weighted
+        if include_cloud_feature:
+            cloud_loss_weighted = self._weighted_grid_mean(cloud_loss, weights)
+            if cloud_loss_weighted is not None:
+                record["weather_pv_cloud_attenuation"] = cloud_loss_weighted
 
-        temp_derate_weighted = self._weighted_grid_mean(temp_derate, weights)
-        if temp_derate_weighted is not None:
-            record["weather_pv_temp_derate_proxy"] = temp_derate_weighted
+        if include_temp_derate:
+            temp_derate_weighted = self._weighted_grid_mean(temp_derate, weights)
+            if temp_derate_weighted is not None:
+                record["weather_pv_temp_derate_proxy"] = temp_derate_weighted
 
-        if tp is not None:
+        if include_rain_cloud_flag and tp is not None:
             safe_tp = self._precip_to_mm(tp)
             tp_weighted = self._weighted_grid_mean(safe_tp, weights)
             tcc_weighted = self._weighted_grid_mean(tcc_norm, weights)

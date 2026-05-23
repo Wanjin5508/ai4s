@@ -83,7 +83,7 @@ weather:
       include_vector_consistency: true
       include_hourly_change: true
     pv_effective_irradiance:
-      # 060 / W3：PV 区域有效辐照 + 云量/降水/温度降额。
+      # 061 / W3-lite：060 全量 W3 线上 5235，最后只保留有效辐照三列做低扰动验证。
       enabled: true
       cloud_attenuation: 0.75
       rated_ghi: 850.0
@@ -91,6 +91,12 @@ weather:
       temp_derate_per_c: 0.004
       rain_threshold: 0.1
       rain_cloud_tcc_threshold: 0.6
+      include_effective_ghi: true
+      include_capped: true
+      include_plateau_flag: false
+      include_cloud_attenuation: false
+      include_temp_derate: false
+      include_rain_cloud_flag: false
       include_hourly_diff: true
 
   # 粗略蒙西范围，用于减少大范围天气噪声；后续可根据 nc 网格和业务区域继续收紧。
@@ -189,7 +195,7 @@ feature_engineering:
     include_tie_bidding_ratio: true
 
   market_derived_features:
-    # 060 / W3：回到 052 完整 M2 ramp 锚点，测试 PV 区域有效辐照特征。
+    # 061 / W3-lite：回到 052 完整 M2 ramp 锚点，只测试 PV 有效辐照核心三列。
     enabled: true
 
     supply_regime:
@@ -233,7 +239,7 @@ feature_engineering:
 # 特征精简 / 筛选
 # ============================================================
 feature_selection:
-  # 060/W3：恢复 052 的完整 M2 ramp 输入，只删除 train/valid 两侧都恒定的 22 个特征。
+  # 061/W3-lite：恢复 052 的完整 M2 ramp 输入，只删除 train/valid 两侧都恒定的 22 个特征。
   # 新增天气物理特征由 weather.full_channel_physics.* 控制。
   # 打开后，FeatureEngineer 会在生成完整特征名之后应用 allowlist/blocklist/topK。
   enabled: true

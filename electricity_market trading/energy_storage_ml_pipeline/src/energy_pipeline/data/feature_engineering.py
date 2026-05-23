@@ -447,6 +447,8 @@ class FeatureEngineer:
             if not supply_profile:
                 raise ValueError("供需 regime 特征已启用，但缺少训练集拟合得到的 supply_regime profile。")
             output = self._apply_supply_regime_features(output, supply_profile)
+        if self._ramp_pressure_enabled():
+            output = self._apply_ramp_pressure_features(output)
 
         return output
 
@@ -517,6 +519,82 @@ class FeatureEngineer:
         bucket[values >= float(thresholds["high"])] = 2
         bucket[values >= float(thresholds["extreme_high"])] = 3
         return bucket
+
+    def _apply_ramp_pressure_features(self, df: pd.DataFrame) -> pd.DataFrame:
+        """Apply intraday ramp-pressure features.
+
+        M2 的 ramp 特征刻画“日内爬坡压力”，用于表达电价尖峰的动态成因：
+        - 净负荷快速上升时，系统需要额外调动边际机组；
+        - 风光快速下降叠加峰时段时，新能源对价格的压制减弱；
+        - 竞价空间快速扩大时，市场化机组的出清压力上升。
+
+        所有 ramp 都按自然日分组计算，首个窗口用 0 填充，避免前一天 23:45 与
+        当天 00:00 被错误相减。这里不需要训练标签或训练分布阈值，因此只要
+        输入边界条件和时间列可用，验证集/测试集都可以安全生成。
+        """
+        output = df.copy()
+        datetime_col = self.config.data.datetime_col
+        required = [
+            datetime_col,
+            "net_load_pred",
+            "风电预测值",
+            "光伏预测值",
+            "风光总加预测值",
+            "bidding_space_pred",
+        ]
+        missing = [col for col in required if col not in output.columns]
+        if missing:
+            raise KeyError(f"ramp 压力特征缺少基础列: {missing}")
+
+        step_1h = int(get_config(
+            self.config,
+            "feature_engineering.market_derived_features.ramp_pressure.ramp_1h_steps",
+            4,
+        ))
+        step_4h = int(get_config(
+            self.config,
+            "feature_engineering.market_derived_features.ramp_pressure.ramp_4h_steps",
+            16,
+        ))
+        include_abs = bool(get_config(
+            self.config,
+            "feature_engineering.market_derived_features.ramp_pressure.include_abs_ramp",
+            True,
+        ))
+        include_peak_interactions = bool(get_config(
+            self.config,
+            "feature_engineering.market_derived_features.ramp_pressure.include_peak_interactions",
+            True,
+        ))
+
+        output[datetime_col] = pd.to_datetime(output[datetime_col])
+        date_key = output[datetime_col].dt.date
+
+        output["net_load_ramp_1h"] = self._daily_diff(output, date_key, "net_load_pred", step_1h)
+        output["net_load_ramp_4h"] = self._daily_diff(output, date_key, "net_load_pred", step_4h)
+        if include_abs:
+            output["abs_net_load_ramp_1h"] = output["net_load_ramp_1h"].abs()
+
+        output["wind_ramp_1h"] = self._daily_diff(output, date_key, "风电预测值", step_1h)
+        output["pv_ramp_1h"] = self._daily_diff(output, date_key, "光伏预测值", step_1h)
+        output["renewable_ramp_1h"] = self._daily_diff(output, date_key, "风光总加预测值", step_1h)
+        output["bidding_space_ramp_1h"] = self._daily_diff(output, date_key, "bidding_space_pred", step_1h)
+        output["bidding_space_ramp_4h"] = self._daily_diff(output, date_key, "bidding_space_pred", step_4h)
+
+        if include_peak_interactions:
+            if "is_peak_hour" not in output.columns:
+                raise KeyError("ramp 压力峰时段交互缺少基础列: is_peak_hour")
+            peak = pd.to_numeric(output["is_peak_hour"], errors="coerce").fillna(0)
+            output["net_load_ramp_x_peak_hour"] = output["net_load_ramp_1h"] * peak
+            output["renewable_drop_x_peak_hour"] = (-output["renewable_ramp_1h"]).clip(lower=0) * peak
+            output["bidding_space_ramp_x_peak_hour"] = output["bidding_space_ramp_1h"] * peak
+
+        return output
+
+    @staticmethod
+    def _daily_diff(df: pd.DataFrame, date_key: pd.Series, col: str, periods: int) -> pd.Series:
+        values = pd.to_numeric(df[col], errors="coerce")
+        return values.groupby(date_key).diff(periods).fillna(0)
 
     # =========================
     # 历史价格画像
@@ -726,6 +804,13 @@ class FeatureEngineer:
             False,
         ))
 
+    def _ramp_pressure_enabled(self) -> bool:
+        return self._market_derived_features_enabled() and bool(get_config(
+            self.config,
+            "feature_engineering.market_derived_features.ramp_pressure.enabled",
+            False,
+        ))
+
     def _get_market_derived_feature_names(self) -> list[str]:
         """返回由 YAML 显式控制的电力市场派生特征名。"""
         if not self._market_derived_features_enabled():
@@ -767,6 +852,36 @@ class FeatureEngineer:
                 )
                 if include_peak_interactions:
                     names.append("is_high_bidding_space_peak_hour")
+        if self._ramp_pressure_enabled():
+            names.extend(
+                [
+                    "net_load_ramp_1h",
+                    "net_load_ramp_4h",
+                    "wind_ramp_1h",
+                    "pv_ramp_1h",
+                    "renewable_ramp_1h",
+                    "bidding_space_ramp_1h",
+                    "bidding_space_ramp_4h",
+                ]
+            )
+            if bool(get_config(
+                self.config,
+                "feature_engineering.market_derived_features.ramp_pressure.include_abs_ramp",
+                True,
+            )):
+                names.append("abs_net_load_ramp_1h")
+            if bool(get_config(
+                self.config,
+                "feature_engineering.market_derived_features.ramp_pressure.include_peak_interactions",
+                True,
+            )):
+                names.extend(
+                    [
+                        "net_load_ramp_x_peak_hour",
+                        "renewable_drop_x_peak_hour",
+                        "bidding_space_ramp_x_peak_hour",
+                    ]
+                )
 
         return names
 

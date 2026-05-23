@@ -58,7 +58,7 @@ weather:
   data_var: data
   channel_names: [ghi, sp, t2m, tcc, tp, u100, v100]
 
-  # 058/W1：读取完整官方 nc 通道，但只把已验证过的变量暴露为原始 weather_{var}_{stat}。
+  # 059/W2：读取完整官方 nc 通道，但只把已验证过的变量暴露为原始 weather_{var}_{stat}。
   # load_variables: 允许派生特征读取完整 nc 通道；
   # model_variables: 控制普通粗区域 weather_{var}_{max/min} 进入模型，避免重复早期全量天气噪声。
   load_variables: [ghi, sp, t2m, tcc, tp, u100, v100]
@@ -68,8 +68,8 @@ weather:
 
   full_channel_physics:
     wind_power_density:
-      # 058 / W1：风电区域空气密度 + 风功率密度 + 风机工作区间。
-      enabled: true
+      # 058 / W1：风电区域空气密度 + 风功率密度 + 风机工作区间。线上 5253，先关闭。
+      enabled: false
       air_gas_constant: 287.05
       cut_in_speed: 3.0
       rated_speed: 12.0
@@ -78,7 +78,11 @@ weather:
       include_turbine_regime_flags: true
       include_hourly_diff: true
     wind_direction_regime:
-      enabled: false
+      # 059 / W2：风电区域加权风向 regime。仅测试 u/v 向量方向信息，
+      # 不引入 W1 的 sp/t2m 空气密度漂移。
+      enabled: true
+      include_vector_consistency: true
+      include_hourly_change: true
     pv_effective_irradiance:
       enabled: false
 
@@ -178,7 +182,7 @@ feature_engineering:
     include_tie_bidding_ratio: true
 
   market_derived_features:
-    # 058 / W1：回到 052 完整 M2 ramp 锚点，测试完整气象通道风电物理特征。
+    # 059 / W2：回到 052 完整 M2 ramp 锚点，测试风电区域风向 regime 特征。
     enabled: true
 
     supply_regime:
@@ -222,8 +226,8 @@ feature_engineering:
 # 特征精简 / 筛选
 # ============================================================
 feature_selection:
-  # 058/W1：恢复 052 的完整 M2 ramp 输入，只删除 train/valid 两侧都恒定的 22 个特征。
-  # 新增天气物理特征由 weather.full_channel_physics.wind_power_density.enabled 控制。
+  # 059/W2：恢复 052 的完整 M2 ramp 输入，只删除 train/valid 两侧都恒定的 22 个特征。
+  # 新增天气物理特征由 weather.full_channel_physics.* 控制。
   # 打开后，FeatureEngineer 会在生成完整特征名之后应用 allowlist/blocklist/topK。
   enabled: true
   mode: blocklist  # none / allowlist / blocklist / topk

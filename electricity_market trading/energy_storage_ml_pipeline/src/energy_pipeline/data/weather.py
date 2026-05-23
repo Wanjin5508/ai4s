@@ -492,6 +492,16 @@ class WeatherFeatureBuilder:
                     hour_pos=hour_pos,
                     weights=spec["weights"],
                 )
+            if self._wind_direction_regime_enabled() and self._is_wind_region_spec(spec):
+                self._add_wind_direction_regime_features(
+                    record=record,
+                    arr=region_arr,
+                    channel_dim=channel_dim,
+                    channel_names=channel_names,
+                    hour_dim=hour_dim,
+                    hour_pos=hour_pos,
+                    weights=spec["weights"],
+                )
 
     def _add_regional_ramp_features(self, weather: pd.DataFrame) -> pd.DataFrame:
         if not self._regional_enabled() or len(weather) == 0:
@@ -511,12 +521,32 @@ class WeatherFeatureBuilder:
             col = "weather_wind_power_density_proxy"
             if col in output.columns:
                 output["weather_wind_power_density_hourly_diff"] = output[col].diff().fillna(0.0)
+        if self._wind_direction_regime_enabled() and bool(get_config(
+            self.config,
+            "weather.full_channel_physics.wind_direction_regime.include_hourly_change",
+            True,
+        )):
+            sin_col = "weather_wind_dir_sin_weighted"
+            cos_col = "weather_wind_dir_cos_weighted"
+            if sin_col in output.columns and cos_col in output.columns:
+                angle = np.arctan2(output[sin_col].astype(float), output[cos_col].astype(float))
+                prev_angle = angle.shift(1)
+                delta = np.arctan2(np.sin(angle - prev_angle), np.cos(angle - prev_angle))
+                output["weather_wind_dir_change_1h"] = delta.fillna(0.0)
+                output["weather_wind_dir_change_abs_1h"] = np.abs(delta).fillna(0.0)
         return output
 
     def _wind_power_density_enabled(self) -> bool:
         return bool(get_config(
             self.config,
             "weather.full_channel_physics.wind_power_density.enabled",
+            False,
+        ))
+
+    def _wind_direction_regime_enabled(self) -> bool:
+        return bool(get_config(
+            self.config,
+            "weather.full_channel_physics.wind_direction_regime.enabled",
             False,
         ))
 
@@ -619,6 +649,58 @@ class WeatherFeatureBuilder:
             record["weather_wind_speed_rated_flag"] = int(cut_in <= wind_speed_weighted < cut_out and wind_speed_weighted >= rated)
             record["weather_wind_speed_cutout_risk_flag"] = int(wind_speed_weighted >= cut_out)
             record["weather_wind_speed_over_rated_excess"] = max(0.0, wind_speed_weighted - rated)
+
+    def _add_wind_direction_regime_features(
+        self,
+        *,
+        record: dict[str, float | pd.Timestamp],
+        arr,
+        channel_dim: str,
+        channel_names: list[str],
+        hour_dim: str,
+        hour_pos: int,
+        weights: np.ndarray,
+    ) -> None:
+        """Add wind-region direction regime features from weighted u/v vectors.
+
+        W2 不假设风机叶片有固定朝向。真实风机会偏航对风，且当前没有风场布局、
+        机型和机舱朝向数据，所以不能硬编码“某个夹角不做功”。这里把风向当作
+        风资源区域、天气系统和地形通道的 regime proxy：
+
+        - weighted direction sin/cos: 风电 selected grids 上的加权 u/v 方向；
+        - vector consistency: 加权向量模长 / 加权风速，表示区域内风向是否一致；
+        - hourly direction change: 小时级风向切换，作为天气系统变化强度 proxy。
+
+        特征仍只使用训练折拟合出的风电空间权重和测试可得 NWP，不使用价格标签。
+        """
+        u = self._source_grid_for_hour(arr, channel_dim, channel_names, "u100", hour_dim, hour_pos)
+        v = self._source_grid_for_hour(arr, channel_dim, channel_names, "v100", hour_dim, hour_pos)
+        wind_speed = self._source_grid_for_hour(arr, channel_dim, channel_names, "wind100_speed", hour_dim, hour_pos)
+        if u is None or v is None or wind_speed is None:
+            return
+
+        u = np.asarray(u, dtype=float)
+        v = np.asarray(v, dtype=float)
+        wind_speed = np.asarray(wind_speed, dtype=float)
+        if u.shape != weights.shape or v.shape != weights.shape or wind_speed.shape != weights.shape:
+            return
+
+        weighted_u = self._weighted_grid_mean(u, weights)
+        weighted_v = self._weighted_grid_mean(v, weights)
+        weighted_speed = self._weighted_grid_mean(np.clip(wind_speed, 0.0, None), weights)
+        if weighted_u is None or weighted_v is None:
+            return
+
+        vector_speed = float(np.sqrt(weighted_u ** 2 + weighted_v ** 2))
+        record["weather_wind_dir_sin_weighted"] = weighted_v / (vector_speed + 1e-6)
+        record["weather_wind_dir_cos_weighted"] = weighted_u / (vector_speed + 1e-6)
+
+        if bool(get_config(
+            self.config,
+            "weather.full_channel_physics.wind_direction_regime.include_vector_consistency",
+            True,
+        )) and weighted_speed is not None:
+            record["weather_wind_vector_consistency"] = vector_speed / (weighted_speed + 1e-6)
 
     def _fit_one_renewable_weight(self, df: pd.DataFrame, target_cfg: dict[str, Any]) -> dict[str, Any] | None:
         target_col = str(target_cfg.get("target_col", ""))

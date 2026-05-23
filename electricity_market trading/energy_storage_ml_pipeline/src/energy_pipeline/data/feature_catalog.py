@@ -157,6 +157,14 @@ def feature_group(feature: str) -> str:
         "weather_wind_speed_over_rated_excess",
     }:
         return "weather_wind_physics"
+    if feature in {
+        "weather_wind_dir_sin_weighted",
+        "weather_wind_dir_cos_weighted",
+        "weather_wind_vector_consistency",
+        "weather_wind_dir_change_1h",
+        "weather_wind_dir_change_abs_1h",
+    }:
+        return "weather_wind_direction"
     if feature.startswith("weather_renewable_"):
         return "weather_renewable"
     if feature.startswith("weather_load_"):
@@ -223,6 +231,7 @@ def feature_priority(feature: str) -> int:
         "market_ramp": 12,
         "weather_forecast_deviation": 13,
         "weather_wind_physics": 14,
+        "weather_wind_direction": 15,
     }
     return order.get(feature_group(feature), 99)
 

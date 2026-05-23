@@ -1373,6 +1373,30 @@ class FeatureEngineer:
                         "weather_wind_speed_over_rated_excess",
                     ]
                 )
+        if bool(get_config(self.config, "weather.full_channel_physics.wind_direction_regime.enabled", False)):
+            features.extend(
+                [
+                    "weather_wind_dir_sin_weighted",
+                    "weather_wind_dir_cos_weighted",
+                ]
+            )
+            if bool(get_config(
+                self.config,
+                "weather.full_channel_physics.wind_direction_regime.include_vector_consistency",
+                True,
+            )):
+                features.append("weather_wind_vector_consistency")
+            if bool(get_config(
+                self.config,
+                "weather.full_channel_physics.wind_direction_regime.include_hourly_change",
+                True,
+            )):
+                features.extend(
+                    [
+                        "weather_wind_dir_change_1h",
+                        "weather_wind_dir_change_abs_1h",
+                    ]
+                )
         return features
 
     def _get_regional_weather_feature_names(self) -> list[str]:

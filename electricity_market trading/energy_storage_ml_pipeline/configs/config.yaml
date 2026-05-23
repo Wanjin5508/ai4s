@@ -161,12 +161,12 @@ feature_engineering:
     include_tie_bidding_ratio: true
 
   market_derived_features:
-    # M2-only / 052：电力市场派生特征总开关。本轮只验证日内 ramp 压力特征。
+    # 053 / M2 + M1：在 052 ramp 新锚点上叠加 supply regime，验证静态供需状态是否互补。
     enabled: true
 
     supply_regime:
       # 供需紧张 regime 特征：用训练集分位数定义高净负荷、低新能源、高竞价空间。
-      enabled: false
+      enabled: true
       high_quantile: 0.80
       low_quantile: 0.20
       extreme_high_quantile: 0.90
@@ -177,7 +177,7 @@ feature_engineering:
       include_peak_interactions: true
 
     ramp_pressure:
-      # M2-only：日内爬坡压力特征。ramp 只在日内计算，不跨日 diff。
+      # M2：日内爬坡压力特征。ramp 只在日内计算，不跨日 diff。
       enabled: true
       ramp_1h_steps: 4
       ramp_4h_steps: 16
@@ -185,7 +185,7 @@ feature_engineering:
       include_peak_interactions: true
 
     weather_forecast_deviation:
-      # M3 使用；M2-only 必须关闭，保证实验只验证 ramp_pressure。
+      # M3 使用；053 必须关闭，保证本轮只验证 M1 对 M2 的增量。
       enabled: false
 
 # ============================================================

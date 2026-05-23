@@ -161,7 +161,7 @@ feature_engineering:
     include_tie_bidding_ratio: true
 
   market_derived_features:
-    # 055 / M2-core：回到 052 ramp 锚点，只通过 blocklist 移除风光分项 ramp。
+    # 056 / M2-no-pv-ramp：回到 052 ramp 锚点，只通过 blocklist 移除 pv_ramp_1h。
     enabled: true
 
     supply_regime:
@@ -177,7 +177,7 @@ feature_engineering:
       include_peak_interactions: true
 
     ramp_pressure:
-      # M2-core：先生成完整 ramp，再由 feature_selection blocklist 删除风光分项 ramp。
+      # 先生成完整 M2 ramp，再由 feature_selection blocklist 做单特征消融。
       enabled: true
       ramp_1h_steps: 4
       ramp_4h_steps: 16
@@ -203,15 +203,14 @@ feature_engineering:
 # 特征精简 / 筛选
 # ============================================================
 feature_selection:
-  # 055/M2-core：继承 040/F-S1a 的恒定列 blocklist，并额外删除
-  # wind_ramp_1h / pv_ramp_1h / renewable_ramp_1h。
+  # 056/M2-no-pv-ramp：继承 040/F-S1a 的恒定列 blocklist，并额外删除 pv_ramp_1h。
   # 若需要复现 052/M2-only，将 blocklist_path 改回
   # configs/feature_sets/blocklist_constant_both_splits_038.yaml。
   # 打开后，FeatureEngineer 会在生成完整特征名之后应用 allowlist/blocklist/topK。
   enabled: true
   mode: blocklist  # none / allowlist / blocklist / topk
   allowlist_path: configs/feature_sets/core_market_weather.yaml
-  blocklist_path: configs/feature_sets/blocklist_055_m2_core_no_renewable_ramp.yaml
+  blocklist_path: configs/feature_sets/blocklist_056_m2_no_pv_ramp.yaml
   selected_features_path: configs/feature_sets/selected_stable_top60.yaml
   top_k: 60
 

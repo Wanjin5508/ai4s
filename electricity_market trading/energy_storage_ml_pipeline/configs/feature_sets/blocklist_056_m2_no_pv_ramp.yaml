@@ -1,0 +1,37 @@
+name: blocklist_056_m2_no_pv_ramp
+description: >
+  056 / M2-no-pv-ramp 实验。继承 F-S1a 的保守恒定列删除，并额外删除
+  pv_ramp_1h。055 同时删除 wind_ramp_1h、pv_ramp_1h、renewable_ramp_1h
+  后线上降至 4846，说明不能再做组级删除。056 只测试 PV ramp 单列是否
+  是噪声；wind_ramp_1h 和 renewable_ramp_1h 均保留。
+features:
+  # power_system: 恒为 0 的 physical/raw 差值。
+  - bidding_physical_minus_raw
+
+  # weather_base: 在训练和验证两侧都恒为 0 的饱和/极端天气特征。
+  - weather_ghi_cap_excess
+  - weather_ghi_over_cap_flag
+  - weather_t2m_hot_degree
+  - weather_wind100_speed_cap_excess
+  - weather_wind100_speed_over_cap_flag
+
+  # physical_cleaning: 当前数据中两侧都没有出现的负值/不一致 flag。
+  - 光伏预测值_daylight_negative_flag
+  - 光伏预测值_negative_flag
+  - 光伏预测值_negative_magnitude
+  - 光伏预测值_night_negative_flag
+  - 光伏预测值_night_negative_magnitude
+  - 水电预测值_negative_flag
+  - 水电预测值_negative_magnitude
+  - 系统负荷预测值_negative_flag
+  - 系统负荷预测值_negative_magnitude
+  - 非市场化机组预测值_negative_flag
+  - 非市场化机组预测值_negative_magnitude
+  - 风光总加_分项不一致_flag
+  - 风光总加预测值_negative_flag
+  - 风光总加预测值_negative_magnitude
+  - 风电预测值_negative_flag
+  - 风电预测值_negative_magnitude
+
+  # 056: remove only PV ramp; keep wind and aggregate renewable ramp.
+  - pv_ramp_1h

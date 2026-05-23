@@ -161,7 +161,7 @@ feature_engineering:
     include_tie_bidding_ratio: true
 
   market_derived_features:
-    # 054 / M3-only：单独验证“天气代理量 vs 官方风光预测”的偏差特征。
+    # 055 / M2-core：回到 052 ramp 锚点，只通过 blocklist 移除风光分项 ramp。
     enabled: true
 
     supply_regime:
@@ -177,8 +177,8 @@ feature_engineering:
       include_peak_interactions: true
 
     ramp_pressure:
-      # M2：日内爬坡压力特征。ramp 只在日内计算，不跨日 diff。
-      enabled: false
+      # M2-core：先生成完整 ramp，再由 feature_selection blocklist 删除风光分项 ramp。
+      enabled: true
       ramp_1h_steps: 4
       ramp_4h_steps: 16
       include_abs_ramp: true
@@ -187,7 +187,7 @@ feature_engineering:
     weather_forecast_deviation:
       # M3-only：天气代理量先用训练折缩放到官方风/光预测量级，再构造偏差/比例。
       # 该模块只使用天气特征和官方预测边界条件，不使用电价标签。
-      enabled: true
+      enabled: false
       wind_weather_col: weather_renewable_wind_speed_weighted
       pv_weather_col: weather_renewable_pv_ghi_weighted
       wind_forecast_col: 风电预测值_nonneg
@@ -203,14 +203,15 @@ feature_engineering:
 # 特征精简 / 筛选
 # ============================================================
 feature_selection:
-  # 回退到 040/F-S1a 线上锚点：只删除 train/valid 两侧都恒定的 22 个特征。
-  # G1/G1.1/G2 均未超过 040，其中 G2 线上降至 5017，因此停止分组级删特征。
-  # 若需要复现 024/038 的完整 191 特征锚点，将 enabled 改回 false 即可。
+  # 055/M2-core：继承 040/F-S1a 的恒定列 blocklist，并额外删除
+  # wind_ramp_1h / pv_ramp_1h / renewable_ramp_1h。
+  # 若需要复现 052/M2-only，将 blocklist_path 改回
+  # configs/feature_sets/blocklist_constant_both_splits_038.yaml。
   # 打开后，FeatureEngineer 会在生成完整特征名之后应用 allowlist/blocklist/topK。
   enabled: true
   mode: blocklist  # none / allowlist / blocklist / topk
   allowlist_path: configs/feature_sets/core_market_weather.yaml
-  blocklist_path: configs/feature_sets/blocklist_constant_both_splits_038.yaml
+  blocklist_path: configs/feature_sets/blocklist_055_m2_core_no_renewable_ramp.yaml
   selected_features_path: configs/feature_sets/selected_stable_top60.yaml
   top_k: 60
 

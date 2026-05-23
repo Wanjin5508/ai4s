@@ -127,6 +127,13 @@ def feature_group(feature: str) -> str:
         "net_load_ramp_x_peak_hour",
         "renewable_drop_x_peak_hour",
         "bidding_space_ramp_x_peak_hour",
+        "renewable_drop_1h",
+        "wind_drop_1h",
+        "pv_drop_1h",
+        "net_load_up_1h",
+        "bidding_space_up_1h",
+        "ramp_pressure_score",
+        "ramp_pressure_score_x_peak_hour",
     }:
         return "market_ramp"
     if feature in {

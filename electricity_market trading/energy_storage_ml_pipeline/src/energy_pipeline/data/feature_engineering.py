@@ -552,6 +552,10 @@ class FeatureEngineer:
         - 风光快速下降叠加峰时段时，新能源对价格的压制减弱；
         - 竞价空间快速扩大时，市场化机组的出清压力上升。
 
+        057 的 directional pressure 特征不删除任何原始 ramp，而是把电价更敏感
+        的同向压力显式抽出来：净负荷上行、新能源下行、竞价空间扩大。这样保留
+        052 已证明有效的完整新能源 ramp，同时给树模型一个更直接的尖峰压力切分。
+
         所有 ramp 都按自然日分组计算，首个窗口用 0 填充，避免前一天 23:45 与
         当天 00:00 被错误相减。这里不需要训练标签或训练分布阈值，因此只要
         输入边界条件和时间列可用，验证集/测试集都可以安全生成。
@@ -590,6 +594,16 @@ class FeatureEngineer:
             "feature_engineering.market_derived_features.ramp_pressure.include_peak_interactions",
             True,
         ))
+        include_directional_pressure = bool(get_config(
+            self.config,
+            "feature_engineering.market_derived_features.ramp_pressure.include_directional_pressure",
+            False,
+        ))
+        include_pressure_peak_interaction = bool(get_config(
+            self.config,
+            "feature_engineering.market_derived_features.ramp_pressure.include_pressure_peak_interaction",
+            True,
+        ))
 
         output[datetime_col] = pd.to_datetime(output[datetime_col])
         date_key = output[datetime_col].dt.date
@@ -605,6 +619,18 @@ class FeatureEngineer:
         output["bidding_space_ramp_1h"] = self._daily_diff(output, date_key, "bidding_space_pred", step_1h)
         output["bidding_space_ramp_4h"] = self._daily_diff(output, date_key, "bidding_space_pred", step_4h)
 
+        if include_directional_pressure:
+            output["renewable_drop_1h"] = (-output["renewable_ramp_1h"]).clip(lower=0)
+            output["wind_drop_1h"] = (-output["wind_ramp_1h"]).clip(lower=0)
+            output["pv_drop_1h"] = (-output["pv_ramp_1h"]).clip(lower=0)
+            output["net_load_up_1h"] = output["net_load_ramp_1h"].clip(lower=0)
+            output["bidding_space_up_1h"] = output["bidding_space_ramp_1h"].clip(lower=0)
+            output["ramp_pressure_score"] = (
+                output["net_load_up_1h"]
+                + output["renewable_drop_1h"]
+                + output["bidding_space_up_1h"]
+            )
+
         if include_peak_interactions:
             if "is_peak_hour" not in output.columns:
                 raise KeyError("ramp 压力峰时段交互缺少基础列: is_peak_hour")
@@ -612,6 +638,13 @@ class FeatureEngineer:
             output["net_load_ramp_x_peak_hour"] = output["net_load_ramp_1h"] * peak
             output["renewable_drop_x_peak_hour"] = (-output["renewable_ramp_1h"]).clip(lower=0) * peak
             output["bidding_space_ramp_x_peak_hour"] = output["bidding_space_ramp_1h"] * peak
+            if include_directional_pressure and include_pressure_peak_interaction:
+                output["ramp_pressure_score_x_peak_hour"] = output["ramp_pressure_score"] * peak
+        elif include_directional_pressure and include_pressure_peak_interaction:
+            if "is_peak_hour" not in output.columns:
+                raise KeyError("ramp 压力同向压力峰时段交互缺少基础列: is_peak_hour")
+            peak = pd.to_numeric(output["is_peak_hour"], errors="coerce").fillna(0)
+            output["ramp_pressure_score_x_peak_hour"] = output["ramp_pressure_score"] * peak
 
         return output
 
@@ -1100,6 +1133,27 @@ class FeatureEngineer:
                         "bidding_space_ramp_x_peak_hour",
                     ]
                 )
+            if bool(get_config(
+                self.config,
+                "feature_engineering.market_derived_features.ramp_pressure.include_directional_pressure",
+                False,
+            )):
+                names.extend(
+                    [
+                        "renewable_drop_1h",
+                        "wind_drop_1h",
+                        "pv_drop_1h",
+                        "net_load_up_1h",
+                        "bidding_space_up_1h",
+                        "ramp_pressure_score",
+                    ]
+                )
+                if bool(get_config(
+                    self.config,
+                    "feature_engineering.market_derived_features.ramp_pressure.include_pressure_peak_interaction",
+                    True,
+                )):
+                    names.append("ramp_pressure_score_x_peak_hour")
 
         if self._weather_forecast_deviation_enabled():
             names.extend(

@@ -262,7 +262,7 @@ profit_pipeline:
   # - v2_price_only: v2，按验证集套利收益选择价格模型/融合模型，只导出 price-only
   # - v3_window_rerank: v3，在 v2 backbone 上增加 pure window rerank
   # - v3_1_hybrid_rerank: v3.1，增加 residual hybrid rerank，并自动选择主提交
-  algorithm: v2_price_only
+  algorithm: v3_window_rerank
   final_mode: auto  # auto / price_only / window_rerank / hybrid_residual
 
   # A. rolling / walk-forward validation。默认关闭以节省训练时间；正式提交前建议打开做稳定性重排。
@@ -316,21 +316,9 @@ profit_pipeline:
         - blend_gbr_xgb_equal_052
         - blend_top2_equal
         - blend_top2_70_30
-        - blend_top2_linear_history_auto_dl005
-        - blend_top2_nlinear_history_auto_dl005
-        - blend_top2_dlinear_history_auto_dl005
-        - blend_top2_linear_history_auto_dl003
-        - blend_top2_nlinear_history_auto_dl003
-        - blend_top2_dlinear_history_auto_dl003
-        - blend_top2_linear_history_auto_dl001
-        - blend_top2_nlinear_history_auto_dl001
-        - blend_top2_dlinear_history_auto_dl001
-        - blend_gbr_nhits_95_05
-        - blend_gbr_nhits_90_10
     include_blends: true
-    # 071 只评估显式锚点和 Linear/NLinear/DLinear 自动权重候选。
-    # 动态 top2/top3 会随单模型验证收益变化而改变组件，容易混淆“是否真的
-    # 在 052 锚点上引入了有益的 DL 修正”。
+    # 073 只使用显式 052 价格锚点，再测试 window rerank 是否能改进窗口选择。
+    # 动态 top2/top3 和深度融合候选默认关闭，避免把价格层变化与策略层变化混在一起。
     blend_candidates: []
     # 显式预测层融合候选。默认关闭；当启用 dlinear/nhits 后，可用这里固定
     # 树模型 + 轻量时序模型的权重，避免只依赖 top2/top3 自动融合。
@@ -340,8 +328,8 @@ profit_pipeline:
         model_names: [gbr_fast_current, dlinear_price]
         weights: [0.8, 0.2]
 
-      # 071 的显式 052 锚点：固定 gbr_fast_current + xgboost_price。
-      # 不依赖动态 top2 排序，便于判断 Linear/NLinear/DLinear 是否真的超过锚点。
+      # 073 的显式 052 锚点：固定 gbr_fast_current + xgboost_price。
+      # 不依赖动态 top2 排序，便于判断 window rerank 是否真的超过 price-only。
       - name: blend_gbr_xgb_equal_052
         enabled: true
         model_names: [gbr_fast_current, xgboost_price]
@@ -467,25 +455,23 @@ profit_pipeline:
         model_names: [gbr_fast_current, dlinear_price, nhits_price]
         weights: [0.7, 0.15, 0.15]
 
-    # 071 / LTSF-Linear-v1：自动扫描 Linear/NLinear/DLinear history 的 DL 权重。
-    # 这里的 target_weight_grid 表示目标 history 模型在融合中的占比；
-    # 剩余权重按 base_weights 分给 gbr_fast_current 和 xgboost_price。
-    # 每个权重会自动展开为一个普通候选，并由验证集收益自动选择。
+    # 071 / LTSF-Linear-v1 已完成。073 测试纯 window rerank，因此关闭所有
+    # 自动深度融合候选，避免价格层变化影响策略层归因。
     auto_weight_blends:
       - name_prefix: blend_top2_linear_history_auto
-        enabled: true
+        enabled: false
         base_model_names: [gbr_fast_current, xgboost_price]
         base_weights: [0.5, 0.5]
         target_model_name: linear_history_price
         target_weight_grid: [0.01, 0.03, 0.05, 0.10, 0.20, 0.30, 0.40, 0.50]
       - name_prefix: blend_top2_nlinear_history_auto
-        enabled: true
+        enabled: false
         base_model_names: [gbr_fast_current, xgboost_price]
         base_weights: [0.5, 0.5]
         target_model_name: nlinear_history_price
         target_weight_grid: [0.01, 0.03, 0.05, 0.10, 0.20, 0.30, 0.40, 0.50]
       - name_prefix: blend_top2_dlinear_history_auto
-        enabled: true
+        enabled: false
         base_model_names: [gbr_fast_current, xgboost_price]
         base_weights: [0.5, 0.5]
         target_model_name: dlinear_history_price
@@ -543,7 +529,7 @@ window_rerank:
       n_folds: 5
       min_train_days: 180
 
-  enable_hybrid_residual: true
+  enable_hybrid_residual: false
 
   # E. residual hybrid 细化：更细 alpha 搜索 + 残差分位数裁剪。
   # 先限制 residual 对 price-only 排序的干预强度；若跨验证集和线上均稳定，再扩大上限。
@@ -824,7 +810,7 @@ models:
 
   - name: linear_history_price
     class_key: linear_history
-    enabled: true
+    enabled: false
     params:
       points_per_day: 96
       # 071 / LTSF-Linear-v1：只用历史 A，先验证最小线性基线。
@@ -846,7 +832,7 @@ models:
 
   - name: nlinear_history_price
     class_key: nlinear_history
-    enabled: true
+    enabled: false
     params:
       points_per_day: 96
       # NLinear：减去历史窗口最后一个 A 后建模，再加回该状态。
@@ -868,7 +854,7 @@ models:
 
   - name: dlinear_history_price
     class_key: dlinear_history
-    enabled: true
+    enabled: false
     params:
       points_per_day: 96
       # DLinear：对历史 A 做 moving-average trend/seasonal 分解，再线性投影到未来 96 点。

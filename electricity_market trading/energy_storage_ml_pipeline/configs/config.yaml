@@ -314,12 +314,14 @@ profit_pipeline:
       # rolling stability 和模型简单性打破平局。
       preferred_candidates:
         - blend_gbr_xgb_equal_052
-        - blend_xgb_safe_voting_50_50
-        - blend_gbr_xgb_safe_voting_40_40_20
+        - blend_gbr_g1_120_d3_xgb_equal
+        - blend_gbr_g1_160_d3_xgb_equal
+        - blend_gbr_g1_240_d3_xgb_equal
+        - blend_gbr_g1_160_d4_reg_xgb_equal
         - blend_top2_equal
         - blend_top2_70_30
     include_blends: true
-    # 074 / ML-S0：补测 HGB 与 safe_sklearn_voting 是否能改进 052 价格锚点。
+    # 075 / ML-G1：测试 gbr_fast_current 的容量是否过轻。
     # 动态 top2/top3 默认关闭，只使用显式 custom_blends，避免多模型动态排序放大验证集噪声。
     blend_candidates: []
     # 显式预测层融合候选。默认关闭；当启用 dlinear/nhits 后，可用这里固定
@@ -330,22 +332,38 @@ profit_pipeline:
         model_names: [gbr_fast_current, dlinear_price]
         weights: [0.8, 0.2]
 
-      # 074 的显式 052 锚点：固定 gbr_fast_current + xgboost_price。
-      # 作为所有 safe voting / HGB 试验的对照候选。
+      # 075 的显式 052 锚点：固定原始 gbr_fast_current + xgboost_price。
+      # 所有调参 GBR 都必须先超过这个锚点，才有继续提交/组合的价值。
       - name: blend_gbr_xgb_equal_052
         enabled: true
         model_names: [gbr_fast_current, xgboost_price]
         weights: [0.5, 0.5]
 
-      # 074 / ML-S0：测试 safe_sklearn_voting 是否能替代当前较弱的 GBR 侧信号。
-      - name: blend_xgb_safe_voting_50_50
+      # 075 / ML-G1：只调整 GBR 容量，XGBoost 固定为 052 参数。
+      - name: blend_gbr_g1_120_d3_xgb_equal
         enabled: true
-        model_names: [xgboost_price, safe_sklearn_voting]
+        model_names: [gbr_g1_120_d3, xgboost_price]
+        weights: [0.5, 0.5]
+      - name: blend_gbr_g1_160_d3_xgb_equal
+        enabled: true
+        model_names: [gbr_g1_160_d3, xgboost_price]
+        weights: [0.5, 0.5]
+      - name: blend_gbr_g1_240_d3_xgb_equal
+        enabled: true
+        model_names: [gbr_g1_240_d3, xgboost_price]
+        weights: [0.5, 0.5]
+      - name: blend_gbr_g1_160_d4_reg_xgb_equal
+        enabled: true
+        model_names: [gbr_g1_160_d4_reg, xgboost_price]
         weights: [0.5, 0.5]
 
-      # 074 / ML-S0：保留 052 的 gbr+xgb 主结构，只给 safe voting 20% 权重。
+      # 074 / ML-S0 已完成：safe_sklearn_voting 与 HGB 没有超过 052，默认关闭。
+      - name: blend_xgb_safe_voting_50_50
+        enabled: false
+        model_names: [xgboost_price, safe_sklearn_voting]
+        weights: [0.5, 0.5]
       - name: blend_gbr_xgb_safe_voting_40_40_20
-        enabled: true
+        enabled: false
         model_names: [gbr_fast_current, xgboost_price, safe_sklearn_voting]
         weights: [0.4, 0.4, 0.2]
 
@@ -624,6 +642,46 @@ models:
       max_depth: 3
       random_state: 42
 
+  # 075 / ML-G1：GBR 容量扫描。保留原始 gbr_fast_current 作为 052 锚点，
+  # 这些变体只和固定 xgboost_price 做显式融合，不参与动态 top2/top3。
+  - name: gbr_g1_120_d3
+    class_key: gradient_boosting
+    enabled: true
+    params:
+      n_estimators: 120
+      learning_rate: 0.04
+      max_depth: 3
+      random_state: 42
+
+  - name: gbr_g1_160_d3
+    class_key: gradient_boosting
+    enabled: true
+    params:
+      n_estimators: 160
+      learning_rate: 0.035
+      max_depth: 3
+      random_state: 42
+
+  - name: gbr_g1_240_d3
+    class_key: gradient_boosting
+    enabled: true
+    params:
+      n_estimators: 240
+      learning_rate: 0.025
+      max_depth: 3
+      random_state: 42
+
+  - name: gbr_g1_160_d4_reg
+    class_key: gradient_boosting
+    enabled: true
+    params:
+      n_estimators: 160
+      learning_rate: 0.03
+      max_depth: 4
+      min_samples_leaf: 20
+      subsample: 0.85
+      random_state: 42
+
   - name: gbr_strong
     class_key: gradient_boosting
     enabled: false
@@ -638,7 +696,7 @@ models:
 
   - name: hgb
     class_key: hist_gradient_boosting
-    enabled: true
+    enabled: false
     params:
       loss: squared_error
       learning_rate: 0.035
@@ -675,7 +733,7 @@ models:
 
   - name: safe_sklearn_voting
     class_key: safe_sklearn_voting
-    enabled: true
+    enabled: false
     params:
       use_ensemble: true
       hgb:

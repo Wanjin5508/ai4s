@@ -180,25 +180,116 @@ custom_blends:
 2. 如果 safe voting 相关候选被选中，但验证收益只高出 052 不到 `100 元/天`，需要谨慎，优先看 duplicate check 和线上提交结果。
 3. 如果 safe voting 相关候选线上超过 5456，进入 077 小合集。
 
+### 4.1.1 074 / ML-S0 结果
+
+实验目录：
+
+```text
+outputs/submissions/experiment_074_20260525_060457
+```
+
+线上得分：
+
+```text
+5456
+```
+
+本次输出：
+
+```text
+output.csv 与 experiment_052/output.csv 完全一致
+```
+
+模型选择结果：
+
+| rank | candidate | val_profit | rmse | mae | trade_days | negative_days |
+|---:|---|---:|---:|---:|---:|---:|
+| 1 | `blend_gbr_xgb_equal_052` | 14885.183743 | 0.895449 | 0.574928 | 56 | 0 |
+| 2 | `blend_gbr_xgb_safe_voting_40_40_20` | 14407.305416 | 0.895323 | 0.576831 | 56 | 0 |
+| 3 | `gbr_fast_current` | 14332.961308 | 0.928600 | 0.565775 | 56 | 0 |
+| 4 | `xgboost_price` | 14164.669198 | 0.901561 | 0.597394 | 56 | 0 |
+| 5 | `safe_sklearn_voting` | 13750.656824 | 0.902900 | 0.591337 | 55 | 0 |
+| 6 | `blend_xgb_safe_voting_50_50` | 13747.815413 | 0.895187 | 0.592498 | 55 | 0 |
+| 7 | `hgb` | 13364.113862 | 0.921399 | 0.607342 | 55 | 0 |
+
+相对 052 锚点：
+
+```text
+safe voting 20% 融合: -477.878327 / day
+safe voting 单模型:   -1134.526919 / day
+HGB 单模型:           -1521.069881 / day
+```
+
+结论：
+
+1. `hgb` 和 `safe_sklearn_voting` 没有提供增益。
+2. `safe_sklearn_voting` 的 RMSE 接近 XGBoost，但套利收益明显更差，说明它削弱了日内峰谷排序。
+3. 074 不进入 077 小合集。
+4. 下一步按计划进入 075 / ML-G1，只调 `gbr_fast_current` 的容量，继续保持 XGBoost 和 052 锚点不变。
+
 ### 4.2 075 / ML-G1：GBR 轻量容量调整
 
 目标：
 
 验证 `gbr_fast_current` 的 80 棵树是否过轻。这个实验只调整 GBR，不同时改 XGBoost。
 
-建议配置：
+075 实际采用“一次运行多组 GBR 容量”的方式。保留原始 `gbr_fast_current` 作为 052 锚点，同时新增 4 个 GBR 变体：
+
+| model | n_estimators | learning_rate | max_depth | min_samples_leaf | subsample | 目的 |
+|---|---:|---:|---:|---:|---:|---|
+| `gbr_fast_current` | 80 | 0.05 | 3 | default | default | 052 锚点 |
+| `gbr_g1_120_d3` | 120 | 0.04 | 3 | default | default | 温和增加容量 |
+| `gbr_g1_160_d3` | 160 | 0.035 | 3 | default | default | 主测试组合 |
+| `gbr_g1_240_d3` | 240 | 0.025 | 3 | default | default | 更低学习率、更平滑 |
+| `gbr_g1_160_d4_reg` | 160 | 0.03 | 4 | 20 | 0.85 | 测试更深但正则化的树 |
+
+核心配置：
 
 ```yaml
-gbr_fast_current:
-  enabled: true
-  params:
-    n_estimators: 160
-    learning_rate: 0.035
-    max_depth: 3
-    random_state: 42
+models:
+  - name: gbr_fast_current
+    enabled: true
+    params:
+      n_estimators: 80
+      learning_rate: 0.05
+      max_depth: 3
 
-xgboost_price:
-  enabled: true
+  - name: gbr_g1_120_d3
+    class_key: gradient_boosting
+    enabled: true
+    params:
+      n_estimators: 120
+      learning_rate: 0.04
+      max_depth: 3
+
+  - name: gbr_g1_160_d3
+    class_key: gradient_boosting
+    enabled: true
+    params:
+      n_estimators: 160
+      learning_rate: 0.035
+      max_depth: 3
+
+  - name: gbr_g1_240_d3
+    class_key: gradient_boosting
+    enabled: true
+    params:
+      n_estimators: 240
+      learning_rate: 0.025
+      max_depth: 3
+
+  - name: gbr_g1_160_d4_reg
+    class_key: gradient_boosting
+    enabled: true
+    params:
+      n_estimators: 160
+      learning_rate: 0.03
+      max_depth: 4
+      min_samples_leaf: 20
+      subsample: 0.85
+
+  - name: xgboost_price
+    enabled: true
 ```
 
 关闭：
@@ -210,6 +301,36 @@ extra_trees
 lightgbm_price
 catboost_price
 all DL models
+```
+
+显式融合候选：
+
+```yaml
+custom_blends:
+  - name: blend_gbr_xgb_equal_052
+    enabled: true
+    model_names: [gbr_fast_current, xgboost_price]
+    weights: [0.5, 0.5]
+
+  - name: blend_gbr_g1_120_d3_xgb_equal
+    enabled: true
+    model_names: [gbr_g1_120_d3, xgboost_price]
+    weights: [0.5, 0.5]
+
+  - name: blend_gbr_g1_160_d3_xgb_equal
+    enabled: true
+    model_names: [gbr_g1_160_d3, xgboost_price]
+    weights: [0.5, 0.5]
+
+  - name: blend_gbr_g1_240_d3_xgb_equal
+    enabled: true
+    model_names: [gbr_g1_240_d3, xgboost_price]
+    weights: [0.5, 0.5]
+
+  - name: blend_gbr_g1_160_d4_reg_xgb_equal
+    enabled: true
+    model_names: [gbr_g1_160_d4_reg, xgboost_price]
+    weights: [0.5, 0.5]
 ```
 
 判断标准：

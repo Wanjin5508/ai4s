@@ -307,14 +307,17 @@ profit_pipeline:
       # 多个候选在验证集收益非常接近时，不直接相信最高的几个收益点。
       # 容忍区间采用 OR 逻辑：max(abs, ratio * best_profit)。
       # 当前设置约等于“100 元/天或 0.5% 以内视为近似打平”。
-      enabled: false
+      enabled: true
       profit_tie_tolerance_abs: 100.0
       profit_tie_tolerance_ratio: 0.005
       # 历史线上表现/人工经验优先级。越靠前越优先；为空则主要按
       # rolling stability 和模型简单性打破平局。
       preferred_candidates:
-        - blend_top2_70_30
         - blend_top2_equal
+        - blend_top2_70_30
+        - blend_top2_patchtst_history_auto_dl005
+        - blend_top2_patchtst_history_auto_dl003
+        - blend_top2_patchtst_history_auto_dl001
         - blend_gbr_nhits_95_05
         - blend_gbr_nhits_90_10
     include_blends: true
@@ -432,23 +435,36 @@ profit_pipeline:
 
       # 069 / PT-v1：低通道 PatchTST history 小权重融合。
       # 使用历史 A + 核心边界条件，经 patch token 建模日内形态；仍只以
-      # 1%/3%/5% 权重扰动当前最强 gbr+xgboost 锚点。
+      # 1%/3%/5% 权重扰动当前最强 gbr+xgboost 锚点。070 开始改由
+      # auto_weight_blends 统一扫描权重，这里默认关闭以避免重复候选。
       - name: blend_top2_patchtst_history_99_01
-        enabled: true
+        enabled: false
         model_names: [gbr_fast_current, xgboost_price, patchtst_history_price]
         weights: [0.495, 0.495, 0.01]
       - name: blend_top2_patchtst_history_97_03
-        enabled: true
+        enabled: false
         model_names: [gbr_fast_current, xgboost_price, patchtst_history_price]
         weights: [0.485, 0.485, 0.03]
       - name: blend_top2_patchtst_history_95_05
-        enabled: true
+        enabled: false
         model_names: [gbr_fast_current, xgboost_price, patchtst_history_price]
         weights: [0.475, 0.475, 0.05]
       - name: blend_gbr_dlinear_nhits_70_15_15
         enabled: false
         model_names: [gbr_fast_current, dlinear_price, nhits_price]
         weights: [0.7, 0.15, 0.15]
+
+    # 070 / PT-weight-sweep：自动扫描 DL 权重。
+    # 这里的 target_weight_grid 表示 patchtst_history_price 在融合中的占比；
+    # 剩余权重按 base_weights 分给 gbr_fast_current 和 xgboost_price。
+    # 每个权重会自动展开为一个普通候选，并由验证集收益自动选择。
+    auto_weight_blends:
+      - name_prefix: blend_top2_patchtst_history_auto
+        enabled: true
+        base_model_names: [gbr_fast_current, xgboost_price]
+        base_weights: [0.5, 0.5]
+        target_model_name: patchtst_history_price
+        target_weight_grid: [0.01, 0.03, 0.05, 0.10, 0.20, 0.30, 0.40, 0.50]
     threshold_max_profit_ratio: 0.95
     threshold_num_linear: 45
     threshold_percentiles: [10, 20, 30, 40, 50, 60, 70, 80, 85, 90, 95]

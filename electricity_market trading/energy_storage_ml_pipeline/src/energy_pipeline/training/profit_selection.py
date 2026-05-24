@@ -599,6 +599,59 @@ class ProfitPriceSelector:
                 raise ValueError(f"custom_blends 配置不完整: {blend}")
             add_blend(name, model_names, weights)
 
+        auto_weight_blends = list(get_config(self.config, "profit_pipeline.price_selection.auto_weight_blends", []))
+        for blend_cfg in auto_weight_blends:
+            blend = namespace_to_dict(blend_cfg) or {}
+            if not bool(blend.get("enabled", False)):
+                continue
+            self._add_auto_weight_blend_candidates(blend, add_blend)
+
+    def _add_auto_weight_blend_candidates(self, blend: dict[str, Any], add_blend) -> None:
+        """按配置自动展开 ML/DL 融合权重候选。
+
+        深度模型小权重实验经常会因为权重过小而回退到原始 ML backbone。
+        这个配置项把“要扫描哪些 DL 权重”从代码中抽出来：先固定一组基础 ML
+        模型及其相对权重，再让目标模型在给定网格中占 1%、3%、5%、10%、
+        20%、30%、40%、50% 等比例。每个权重都会成为普通 blend candidate，继续
+        复用现有验证集收益排序、rolling stability 和导出逻辑。
+        """
+        name_prefix = str(blend.get("name_prefix") or blend.get("name") or "auto_weight_blend")
+        base_model_names = [str(name) for name in list(blend.get("base_model_names", []))]
+        target_model_name = str(blend.get("target_model_name", ""))
+        target_weight_grid = [float(value) for value in list(blend.get("target_weight_grid", []))]
+        if not name_prefix or not base_model_names or not target_model_name or not target_weight_grid:
+            raise ValueError(f"auto_weight_blends 配置不完整: {blend}")
+
+        base_weights = list(blend.get("base_weights", []))
+        if base_weights:
+            base_weights_arr = np.asarray(base_weights, dtype=float)
+            if len(base_weights_arr) != len(base_model_names):
+                raise ValueError(f"auto_weight_blends {name_prefix} 的 base_weights 数量与 base_model_names 不一致。")
+            if not np.all(np.isfinite(base_weights_arr)) or float(base_weights_arr.sum()) <= 0:
+                raise ValueError(f"auto_weight_blends {name_prefix} 的 base_weights 非法: {base_weights}")
+            base_weights_arr = base_weights_arr / base_weights_arr.sum()
+        else:
+            base_weights_arr = np.full(len(base_model_names), 1.0 / len(base_model_names), dtype=float)
+
+        for target_weight in target_weight_grid:
+            if not np.isfinite(target_weight) or target_weight < 0.0 or target_weight >= 1.0:
+                raise ValueError(
+                    f"auto_weight_blends {name_prefix} 的 target_weight 必须位于 [0, 1)，当前={target_weight}"
+                )
+            ml_total_weight = 1.0 - float(target_weight)
+            weights = (base_weights_arr * ml_total_weight).tolist() + [float(target_weight)]
+            model_names = base_model_names + [target_model_name]
+            candidate_name = f"{name_prefix}_dl{self._weight_label(target_weight)}"
+            add_blend(candidate_name, model_names, weights)
+
+    @staticmethod
+    def _weight_label(weight: float) -> str:
+        pct = int(round(float(weight) * 100))
+        if abs(float(weight) * 100 - pct) < 1e-9:
+            return f"{pct:03d}"
+        bps = int(round(float(weight) * 10000))
+        return f"{bps:04d}bp"
+
     def _score_candidates_on_rolling_cv(
         self,
         candidates: list[PriceCandidateResult],

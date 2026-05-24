@@ -313,19 +313,25 @@ profit_pipeline:
       # 历史线上表现/人工经验优先级。越靠前越优先；为空则主要按
       # rolling stability 和模型简单性打破平局。
       preferred_candidates:
+        - blend_gbr_xgb_equal_052
         - blend_top2_equal
         - blend_top2_70_30
-        - blend_top2_patchtst_history_auto_dl005
-        - blend_top2_patchtst_history_auto_dl003
-        - blend_top2_patchtst_history_auto_dl001
+        - blend_top2_linear_history_auto_dl005
+        - blend_top2_nlinear_history_auto_dl005
+        - blend_top2_dlinear_history_auto_dl005
+        - blend_top2_linear_history_auto_dl003
+        - blend_top2_nlinear_history_auto_dl003
+        - blend_top2_dlinear_history_auto_dl003
+        - blend_top2_linear_history_auto_dl001
+        - blend_top2_nlinear_history_auto_dl001
+        - blend_top2_dlinear_history_auto_dl001
         - blend_gbr_nhits_95_05
         - blend_gbr_nhits_90_10
     include_blends: true
-    blend_candidates:
-      - blend_top2_equal
-      - blend_top2_70_30
-      - blend_top3_equal
-      - blend_top3_profit_weighted
+    # 071 只评估显式锚点和 Linear/NLinear/DLinear 自动权重候选。
+    # 动态 top2/top3 会随单模型验证收益变化而改变组件，容易混淆“是否真的
+    # 在 052 锚点上引入了有益的 DL 修正”。
+    blend_candidates: []
     # 显式预测层融合候选。默认关闭；当启用 dlinear/nhits 后，可用这里固定
     # 树模型 + 轻量时序模型的权重，避免只依赖 top2/top3 自动融合。
     custom_blends:
@@ -333,6 +339,13 @@ profit_pipeline:
         enabled: false
         model_names: [gbr_fast_current, dlinear_price]
         weights: [0.8, 0.2]
+
+      # 071 的显式 052 锚点：固定 gbr_fast_current + xgboost_price。
+      # 不依赖动态 top2 排序，便于判断 Linear/NLinear/DLinear 是否真的超过锚点。
+      - name: blend_gbr_xgb_equal_052
+        enabled: true
+        model_names: [gbr_fast_current, xgboost_price]
+        weights: [0.5, 0.5]
 
       # 062 / DL-A 已完成：DLinear 小权重 residual 修正没有超过 052 锚点。
       # 后续默认关闭，仅保留配置用于复现实验。
@@ -454,13 +467,32 @@ profit_pipeline:
         model_names: [gbr_fast_current, dlinear_price, nhits_price]
         weights: [0.7, 0.15, 0.15]
 
-    # 070 / PT-weight-sweep：自动扫描 DL 权重。
-    # 这里的 target_weight_grid 表示 patchtst_history_price 在融合中的占比；
+    # 071 / LTSF-Linear-v1：自动扫描 Linear/NLinear/DLinear history 的 DL 权重。
+    # 这里的 target_weight_grid 表示目标 history 模型在融合中的占比；
     # 剩余权重按 base_weights 分给 gbr_fast_current 和 xgboost_price。
     # 每个权重会自动展开为一个普通候选，并由验证集收益自动选择。
     auto_weight_blends:
-      - name_prefix: blend_top2_patchtst_history_auto
+      - name_prefix: blend_top2_linear_history_auto
         enabled: true
+        base_model_names: [gbr_fast_current, xgboost_price]
+        base_weights: [0.5, 0.5]
+        target_model_name: linear_history_price
+        target_weight_grid: [0.01, 0.03, 0.05, 0.10, 0.20, 0.30, 0.40, 0.50]
+      - name_prefix: blend_top2_nlinear_history_auto
+        enabled: true
+        base_model_names: [gbr_fast_current, xgboost_price]
+        base_weights: [0.5, 0.5]
+        target_model_name: nlinear_history_price
+        target_weight_grid: [0.01, 0.03, 0.05, 0.10, 0.20, 0.30, 0.40, 0.50]
+      - name_prefix: blend_top2_dlinear_history_auto
+        enabled: true
+        base_model_names: [gbr_fast_current, xgboost_price]
+        base_weights: [0.5, 0.5]
+        target_model_name: dlinear_history_price
+        target_weight_grid: [0.01, 0.03, 0.05, 0.10, 0.20, 0.30, 0.40, 0.50]
+      # 070 / PT-weight-sweep 已完成；默认关闭，保留用于复现实验。
+      - name_prefix: blend_top2_patchtst_history_auto
+        enabled: false
         base_model_names: [gbr_fast_current, xgboost_price]
         base_weights: [0.5, 0.5]
         target_model_name: patchtst_history_price
@@ -594,7 +626,7 @@ models:
 
   - name: gbr_strong
     class_key: gradient_boosting
-    enabled: true
+    enabled: false
     params:
       loss: squared_error
       n_estimators: 350
@@ -620,7 +652,7 @@ models:
 
   - name: extra_trees
     class_key: extra_trees
-    enabled: true
+    enabled: false
     params:
       n_estimators: 450
       max_depth: null
@@ -680,7 +712,7 @@ models:
   # 可选依赖模型。未安装对应库时请保持 enabled=false。
   - name: lightgbm_price
     class_key: lightgbm
-    enabled: true
+    enabled: false
     params:
       objective: regression
       n_estimators: 1200
@@ -699,7 +731,7 @@ models:
 
   - name: catboost_price
     class_key: catboost
-    enabled: true
+    enabled: false
     params:
       loss_function: RMSE
       iterations: 700
@@ -790,6 +822,75 @@ models:
       grad_clip: 1.0
       random_state: 42
 
+  - name: linear_history_price
+    class_key: linear_history
+    enabled: true
+    params:
+      points_per_day: 96
+      # 071 / LTSF-Linear-v1：只用历史 A，先验证最小线性基线。
+      input_mode: target_history
+      seq_len_days: 3.0
+      validate_seq_len_options: true
+      device: auto  # auto / cpu / cuda / mps
+      epochs: 100
+      batch_size: 32
+      lr: 0.001
+      weight_decay: 0.0001
+      loss: huber
+      huber_delta: 1.0
+      validation_fraction: 0.12
+      early_stopping_patience: 15
+      dropout: 0.00
+      grad_clip: 1.0
+      random_state: 42
+
+  - name: nlinear_history_price
+    class_key: nlinear_history
+    enabled: true
+    params:
+      points_per_day: 96
+      # NLinear：减去历史窗口最后一个 A 后建模，再加回该状态。
+      input_mode: target_history
+      seq_len_days: 3.0
+      validate_seq_len_options: true
+      device: auto  # auto / cpu / cuda / mps
+      epochs: 100
+      batch_size: 32
+      lr: 0.001
+      weight_decay: 0.0001
+      loss: huber
+      huber_delta: 1.0
+      validation_fraction: 0.12
+      early_stopping_patience: 15
+      dropout: 0.00
+      grad_clip: 1.0
+      random_state: 42
+
+  - name: dlinear_history_price
+    class_key: dlinear_history
+    enabled: true
+    params:
+      points_per_day: 96
+      # DLinear：对历史 A 做 moving-average trend/seasonal 分解，再线性投影到未来 96 点。
+      input_mode: target_history
+      seq_len_days: 3.0
+      validate_seq_len_options: true
+      device: auto  # auto / cpu / cuda / mps
+      epochs: 100
+      batch_size: 32
+      lr: 0.001
+      weight_decay: 0.0001
+      loss: huber
+      huber_delta: 1.0
+      validation_fraction: 0.12
+      early_stopping_patience: 15
+      moving_avg_kernel: 13
+      allowed_moving_avg_kernels: [9, 13, 17, 25, 33]
+      validate_moving_avg_kernel_options: true
+      dropout: 0.05
+      grad_clip: 1.0
+      random_state: 42
+
   - name: nhits_history_price
     class_key: nhits_history
     enabled: false
@@ -858,7 +959,7 @@ models:
 
   - name: patchtst_history_price
     class_key: patchtst_history
-    enabled: true
+    enabled: false
     params:
       points_per_day: 96
       # 069 / PT-v1：低通道 PatchTST。第一版使用历史 A + 少量核心边界条件，

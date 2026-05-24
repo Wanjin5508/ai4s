@@ -8,6 +8,8 @@ DataPipeline、ProfitPriceSelector 或导出逻辑改接口。
 设计目标：
 - DLinearDailyPriceModel：低容量线性时序基线，用于验证历史 lookback 或日内
   shape/profile residual 是否有增益；
+- LinearHistoryPriceModel / NLinearHistoryPriceModel / DLinearHistoryPriceModel：
+  LTSF-Linear 论文家族的低通道历史价格模型，用于 071 验证线性时序基线；
 - NHiTSDailyPriceModel：轻量 residual MLP block，用更强一点的非线性拟合日内
   96 点 residual；
 - NBEATSHistoryPriceModel：低通道历史价格 N-BEATS，用历史 A 预测未来一天，
@@ -41,7 +43,7 @@ def _require_torch():
         import torch.nn.functional as F
     except Exception as exc:  # pragma: no cover - optional dependency
         raise ImportError(
-            "启用了 DLinear/N-HiTS/N-BEATS/PatchTST 深度时序模型，但当前环境未安装 torch。"
+            "启用了 Linear/NLinear/DLinear/N-HiTS/N-BEATS/PatchTST 深度时序模型，但当前环境未安装 torch。"
         ) from exc
     return torch, nn, F
 
@@ -1031,6 +1033,157 @@ class NHiTSHistoryPriceModel(BasePriceModel):
                 torch.cuda.manual_seed_all(seed)
         except ImportError:
             return
+
+
+class LinearHistoryPriceModel(NHiTSHistoryPriceModel):
+    """LTSF-Linear style low-channel history model.
+
+    071 的最小线性基线。它复用 `NHiTSHistoryPriceModel` 的时间安全历史窗口：
+    训练样本用目标日前历史 A，验证/测试递归预测时只使用训练尾部真实 A 和前序
+    预测 A，不读取验证/测试真实 A 作为 lag。
+
+    模型本身只有一个线性层：
+    `historical A (+ optional core exogenous) -> next-day 96 prices`。
+    如果 Linear 都不能提供稳定增益，复杂 Transformer/MLP 在一年小样本下更需要谨慎。
+    """
+
+    model_kind = "linear_history"
+
+    def _build_network(self, input_dim: int):
+        _, nn, _ = _require_torch()
+        pred_len = self._points_per_day()
+        dropout = float(self.params.get("dropout", 0.0))
+
+        class LinearHistoryNet(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.dropout = nn.Dropout(dropout)
+                self.linear = nn.Linear(input_dim, pred_len)
+
+            def forward(self, x):
+                return self.linear(self.dropout(x))
+
+        return LinearHistoryNet()
+
+
+class NLinearHistoryPriceModel(NHiTSHistoryPriceModel):
+    """NLinear style history model with last-value normalization.
+
+    NLinear 的核心假设是：直接预测绝对水平容易受分布偏移影响，先减去历史窗口
+    最后一个价格，再在线性层输出后加回这个 last value，会让模型专注于未来一天
+    相对最近状态的变化。实现时会先把历史 A 从输入标准化尺度还原到原始价格，
+    再转换到目标标准化尺度做 last-value normalization，避免不同 lag 的输入
+    标准化参数污染 NLinear 的物理含义。
+    """
+
+    model_kind = "nlinear_history"
+
+    def _build_network(self, input_dim: int):
+        torch, nn, _ = _require_torch()
+        seq_len = self._seq_len_points()
+        pred_len = self._points_per_day()
+        dropout = float(self.params.get("dropout", 0.0))
+        hist_mean = np.asarray(self.input_mean_[:seq_len], dtype=np.float32)
+        hist_std = np.asarray(self.input_std_[:seq_len], dtype=np.float32)
+        target_mean = float(self.target_mean_)
+        target_std = float(self.target_std_)
+
+        class NLinearHistoryNet(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.dropout = nn.Dropout(dropout)
+                self.linear = nn.Linear(input_dim, pred_len)
+                self.register_buffer("hist_mean", torch.as_tensor(hist_mean).view(1, -1))
+                self.register_buffer("hist_std", torch.as_tensor(hist_std).view(1, -1))
+                self.register_buffer("target_mean", torch.as_tensor([[target_mean]], dtype=torch.float32))
+                self.register_buffer("target_std", torch.as_tensor([[target_std]], dtype=torch.float32))
+
+            def forward(self, x):
+                hist_raw = x[:, :seq_len] * self.hist_std + self.hist_mean
+                last_raw = hist_raw[:, -1:]
+                hist_centered = (hist_raw - last_raw) / self.target_std
+                if input_dim > seq_len:
+                    centered = torch.cat([hist_centered, x[:, seq_len:]], dim=1)
+                else:
+                    centered = hist_centered
+                last_target_scaled = (last_raw - self.target_mean) / self.target_std
+                return self.linear(self.dropout(centered)) + last_target_scaled
+
+        return NLinearHistoryNet()
+
+
+class DLinearHistoryPriceModel(NHiTSHistoryPriceModel):
+    """DLinear style history model with trend/seasonal decomposition.
+
+    与 `DLinearDailyPriceModel` 不同，这个模型严格走 history setup：
+    输入是目标日前 `seq_len_days` 天的历史 A，输出未来一天 96 点价格。它只在历史
+    A 上做 moving-average 分解，得到 trend 和 seasonal 两条低容量线性投影。
+    分解前会把历史 A 还原到目标标准化尺度，避免对逐 lag 标准化后的输入做
+    平滑导致日内形态被扭曲；可选核心外生变量只作为额外 context，不改变时间
+    安全的递归预测方式。
+    """
+
+    model_kind = "dlinear_history"
+
+    _ALLOWED_MOVING_AVG_KERNELS = (9, 13, 17, 25, 33)
+
+    def _moving_avg_kernel(self) -> int:
+        kernel_size = int(self.params.get("moving_avg_kernel", 13))
+        if kernel_size % 2 == 0:
+            raise ValueError(f"{self.name} moving_avg_kernel 必须是奇数，当前={kernel_size}。")
+        allowed = {int(value) for value in self.params.get("allowed_moving_avg_kernels", self._ALLOWED_MOVING_AVG_KERNELS)}
+        if bool(self.params.get("validate_moving_avg_kernel_options", True)) and kernel_size not in allowed:
+            allowed_text = ", ".join(str(value) for value in sorted(allowed))
+            raise ValueError(f"{self.name} moving_avg_kernel 仅允许 {allowed_text}，当前={kernel_size}。")
+        return kernel_size
+
+    def _build_network(self, input_dim: int):
+        torch, nn, F = _require_torch()
+        seq_len = self._seq_len_points()
+        pred_len = self._points_per_day()
+        n_exog = len(self.exogenous_feature_cols_)
+        kernel_size = self._moving_avg_kernel()
+        dropout = float(self.params.get("dropout", 0.05))
+        exog_input_dim = input_dim - seq_len
+        hist_mean = np.asarray(self.input_mean_[:seq_len], dtype=np.float32)
+        hist_std = np.asarray(self.input_std_[:seq_len], dtype=np.float32)
+        target_mean = float(self.target_mean_)
+        target_std = float(self.target_std_)
+
+        class DLinearHistoryNet(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.seasonal_linear = nn.Linear(seq_len, pred_len)
+                self.trend_linear = nn.Linear(seq_len, pred_len)
+                self.dropout = nn.Dropout(dropout)
+                self.exog_context = (
+                    nn.Linear(exog_input_dim, pred_len)
+                    if n_exog > 0 and exog_input_dim > 0
+                    else None
+                )
+                self.register_buffer("hist_mean", torch.as_tensor(hist_mean).view(1, -1))
+                self.register_buffer("hist_std", torch.as_tensor(hist_std).view(1, -1))
+                self.register_buffer("target_mean", torch.as_tensor([[target_mean]], dtype=torch.float32))
+                self.register_buffer("target_std", torch.as_tensor([[target_std]], dtype=torch.float32))
+
+            def moving_average(self, x):
+                pad = (kernel_size - 1) // 2
+                front = x[:, 0:1].repeat(1, pad)
+                end = x[:, -1:].repeat(1, pad)
+                x_pad = torch.cat([front, x, end], dim=1).unsqueeze(1)
+                return F.avg_pool1d(x_pad, kernel_size=kernel_size, stride=1).squeeze(1)
+
+            def forward(self, x):
+                hist_raw = x[:, :seq_len] * self.hist_std + self.hist_mean
+                hist_y = (hist_raw - self.target_mean) / self.target_std
+                trend = self.moving_average(hist_y)
+                seasonal = hist_y - trend
+                forecast = self.seasonal_linear(seasonal) + self.trend_linear(trend)
+                if self.exog_context is not None:
+                    forecast = forecast + self.exog_context(x[:, seq_len:])
+                return self.dropout(forecast)
+
+        return DLinearHistoryNet()
 
 
 class NBEATSHistoryPriceModel(NHiTSHistoryPriceModel):

@@ -385,17 +385,31 @@ profit_pipeline:
         model_names: [gbr_fast_current, nhits_price]
         weights: [0.8, 0.2]
 
-      # 064 / NH-v1：低通道 N-HiTS。N-HiTS 只使用历史价格 A，预测时递归
-      # 生成测试期历史，不使用测试期真实价格 lag。
+      # 064 / NH-v1 已完成：只用历史 A 的 N-HiTS 没有超过 052 锚点。
       - name: blend_top2_nhits_history_99_01
-        enabled: true
+        enabled: false
         model_names: [gbr_fast_current, xgboost_price, nhits_history_price]
         weights: [0.495, 0.495, 0.01]
       - name: blend_top2_nhits_history_97_03
-        enabled: true
+        enabled: false
         model_names: [gbr_fast_current, xgboost_price, nhits_history_price]
         weights: [0.485, 0.485, 0.03]
       - name: blend_top2_nhits_history_95_05
+        enabled: false
+        model_names: [gbr_fast_current, xgboost_price, nhits_history_price]
+        weights: [0.475, 0.475, 0.05]
+
+      # 065 / NH-v2：历史价格 A + 核心边界条件。仍只做 1%/3%/5%
+      # 小权重预测层融合，判断核心边界条件能否修正 NH-v1 的弱形态信号。
+      - name: blend_top2_nhits_core_99_01
+        enabled: true
+        model_names: [gbr_fast_current, xgboost_price, nhits_history_price]
+        weights: [0.495, 0.495, 0.01]
+      - name: blend_top2_nhits_core_97_03
+        enabled: true
+        model_names: [gbr_fast_current, xgboost_price, nhits_history_price]
+        weights: [0.485, 0.485, 0.03]
+      - name: blend_top2_nhits_core_95_05
         enabled: true
         model_names: [gbr_fast_current, xgboost_price, nhits_history_price]
         weights: [0.475, 0.475, 0.05]
@@ -705,10 +719,24 @@ models:
     enabled: true
     params:
       points_per_day: 96
-      # 064 / NH-v1：只使用历史价格 A，不吃 180 个工程特征通道。
-      # 预测验证/测试时递归使用上一日预测价格补历史窗口，避免真实测试价格泄漏。
-      input_mode: target_history  # target_history / target_history_core_features
-      seq_len_days: 3.0
+      # 065 / NH-v2：历史价格 A + 核心边界条件。相比 NH-v1 增加少量
+      # 物理解释强的已知预测变量，但仍避免 180 通道工程特征。
+      input_mode: target_history_core_features  # target_history / target_history_core_features
+      # 增加核心边界条件后输入维度上升，先用 2 天窗口控制参数量。
+      seq_len_days: 2.0
+      exogenous_feature_cols:
+        - 系统负荷预测值
+        - 风光总加预测值
+        - 风电预测值
+        - 光伏预测值
+        - 水电预测值
+        - 联络线预测值
+        - 非市场化机组预测值
+        - net_load_pred
+        - bidding_space_pred
+        - slot_sin
+        - slot_cos
+        - is_peak_hour
       validate_seq_len_options: true
       device: auto  # auto / cpu / cuda / mps
       epochs: 100
@@ -719,10 +747,10 @@ models:
       huber_delta: 1.0
       validation_fraction: 0.12
       early_stopping_patience: 15
-      hidden_size: 96
+      hidden_size: 64
       num_blocks: 2
       num_layers: 2
-      dropout: 0.10
+      dropout: 0.15
       grad_clip: 1.0
       random_state: 42
 

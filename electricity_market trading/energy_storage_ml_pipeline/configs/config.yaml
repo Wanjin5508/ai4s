@@ -331,17 +331,19 @@ profit_pipeline:
         model_names: [gbr_fast_current, dlinear_price]
         weights: [0.8, 0.2]
 
-      # DLinear 小权重融合实验
+      # 062 / DL-A：DLinear 小权重 residual 修正实验。
+      # 只允许 1%/3%/5% 小权重进入预测层融合，避免深度模型在小样本下
+      # 直接主导套利窗口排序。
       - name: blend_gbr_dlinear_95_05
-        enabled: false
+        enabled: true
         model_names: [gbr_fast_current, dlinear_price]
         weights: [0.95, 0.05]
       - name: blend_gbr_dlinear_99_01
-        enabled: false
+        enabled: true
         model_names: [gbr_fast_current, dlinear_price]
         weights: [0.99, 0.01]
       - name: blend_gbr_dlinear_97_03
-        enabled: false
+        enabled: true
         model_names: [gbr_fast_current, dlinear_price]
         weights: [0.97, 0.03]
 
@@ -615,7 +617,7 @@ models:
   # A - price_profile_blend 的 residual，最后加回 profile。
   - name: dlinear_price
     class_key: dlinear
-    enabled: false
+    enabled: true
     params:
       points_per_day: 96
       target_mode: residual_profile_blend  # absolute / residual_profile_blend
@@ -629,7 +631,9 @@ models:
       huber_delta: 1.0
       validation_fraction: 0.12
       early_stopping_patience: 8
-      moving_avg_kernel: 25
+      # 13 个 15 分钟点约 3.25 小时，比 25 点更贴近 2 小时交易窗口，
+      # 避免过度平滑日内尖峰和低谷。
+      moving_avg_kernel: 13
       dropout: 0.05
       grad_clip: 1.0
       random_state: 42

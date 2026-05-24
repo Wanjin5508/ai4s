@@ -262,7 +262,7 @@ profit_pipeline:
   # - v2_price_only: v2，按验证集套利收益选择价格模型/融合模型，只导出 price-only
   # - v3_window_rerank: v3，在 v2 backbone 上增加 pure window rerank
   # - v3_1_hybrid_rerank: v3.1，增加 residual hybrid rerank，并自动选择主提交
-  algorithm: v2_price_only
+  algorithm: v3_window_rerank
   final_mode: auto  # auto / price_only / window_rerank / hybrid_residual
 
   # A. rolling / walk-forward validation。默认关闭以节省训练时间；正式提交前建议打开做稳定性重排。
@@ -399,18 +399,18 @@ profit_pipeline:
         model_names: [gbr_fast_current, xgboost_price, nhits_history_price]
         weights: [0.475, 0.475, 0.05]
 
-      # 065 / NH-v2：历史价格 A + 核心边界条件。仍只做 1%/3%/5%
-      # 小权重预测层融合，判断核心边界条件能否修正 NH-v1 的弱形态信号。
+      # 065 / NH-v2 已完成：核心边界条件版 N-HiTS 仍未超过 052 锚点。
+      # NH-v4 开始不再让 N-HiTS 进入预测层融合，只作为 window 排序信号。
       - name: blend_top2_nhits_core_99_01
-        enabled: true
+        enabled: false
         model_names: [gbr_fast_current, xgboost_price, nhits_history_price]
         weights: [0.495, 0.495, 0.01]
       - name: blend_top2_nhits_core_97_03
-        enabled: true
+        enabled: false
         model_names: [gbr_fast_current, xgboost_price, nhits_history_price]
         weights: [0.485, 0.485, 0.03]
       - name: blend_top2_nhits_core_95_05
-        enabled: true
+        enabled: false
         model_names: [gbr_fast_current, xgboost_price, nhits_history_price]
         weights: [0.475, 0.475, 0.05]
       - name: blend_gbr_dlinear_nhits_70_15_15
@@ -434,6 +434,23 @@ window_rerank:
     methods: [price_spread, charge_low, discharge_high, rank_combo, spread_zscore]
     topk_per_method: 40
     max_total_candidates: 100
+
+  # 067 / NH-v4：N-HiTS 只作为窗口排序/置信度信号。
+  # 这些模型不会参与最终价格曲线融合；它们的预测曲线会以 aux_price_* 列进入
+  # window candidate 特征，生成“深度模型是否同意 ML 窗口”的候选级信号。
+  deep_window_signals:
+    enabled: true
+    model_names:
+      - nhits_history_price
+    # train candidates 使用 OOF 深度预测，避免 rerank 在 in-sample N-HiTS 曲线
+    # 上学习到过于理想的窗口排序。
+    use_oof_train_predictions: true
+    # 历史价格模型必须使用 expanding OOF，不能用普通 blocked OOF，否则训练块
+    # 可能包含验证块之后的价格历史。
+    oof_mode: expanding  # expanding / blocked
+    expanding_oof:
+      n_folds: 5
+      min_train_days: 180
 
   enable_hybrid_residual: true
 

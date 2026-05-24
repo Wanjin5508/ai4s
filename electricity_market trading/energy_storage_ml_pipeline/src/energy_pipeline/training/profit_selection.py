@@ -305,6 +305,105 @@ class ProfitPriceSelector:
         )
         return pred
 
+    def predict_oof_model(self, model_name: str, dataset: DatasetBundle) -> np.ndarray:
+        """为单个已配置模型生成训练集 OOF 预测。
+
+        这个接口主要给策略层辅助信号使用。例如 NH-v4 中，N-HiTS 不直接参与
+        price backbone 融合，而是作为 window rerank 的候选级置信度/排序信号。
+        若训练候选使用 in-sample N-HiTS 预测，rerank 会看到过于理想的深度模型
+        曲线；因此这里复用 blocked OOF，让训练候选上的辅助信号也接近
+        valid/test 的 out-of-sample 分布。
+        """
+        folds = self._build_oof_date_folds(dataset)
+        if not folds:
+            raise RuntimeError("无法生成 OOF fold，请检查 window_rerank.oof 配置和训练日期数量。")
+        pred = self._predict_oof_single_model(model_name, dataset, folds)
+        if not np.all(np.isfinite(pred)):
+            raise RuntimeError(f"{model_name} 的 OOF 预测包含非有限值。")
+        self.logger.info(
+            "已生成单模型 OOF 训练预测: model=%s, folds=%s, rows=%s",
+            model_name,
+            len(folds),
+            len(pred),
+        )
+        return pred
+
+    def predict_expanding_oof_model(self, model_name: str, dataset: DatasetBundle) -> np.ndarray:
+        """为依赖历史序列的模型生成时间安全的 expanding OOF 预测。
+
+        普通 blocked OOF 会用“除当前块外”的所有日期训练模型；对树模型这是
+        可接受的 out-of-sample 近似。但对 `nhits_history_price` 这类依赖历史 A
+        的模型，如果训练集中包含验证块之后的日期，模型预测验证块时保存的历史尾部
+        可能来自未来日期，形成时间方向泄漏。
+
+        expanding OOF 改为：
+        - 每个验证块只使用该块之前的日期训练；
+        - 前 `min_train_days` 天没有足够历史，仅用第一个 expanding 模型回填；
+        - 回填只影响训练候选早期样本，不使用未来验证/测试标签。
+        """
+        model_cfg = get_model_cfg_by_name(self.config, model_name, section="models")
+        params = namespace_to_dict(getattr(model_cfg, "params", {})) or {}
+        datetime_col = dataset.datetime_col
+        dates = pd.to_datetime(dataset.train_frame[datetime_col]).dt.date
+        unique_dates = np.array(sorted(dates.unique()))
+        n_folds = int(get_config(self.config, "window_rerank.deep_window_signals.expanding_oof.n_folds", 5))
+        min_train_days = int(get_config(self.config, "window_rerank.deep_window_signals.expanding_oof.min_train_days", 180))
+        min_train_days = max(1, min(min_train_days, max(1, len(unique_dates) - 1)))
+        valid_dates_all = unique_dates[min_train_days:]
+        if len(valid_dates_all) == 0:
+            raise RuntimeError(f"{model_name} expanding OOF 无可用验证日期。")
+
+        fold_dates = [arr for arr in np.array_split(valid_dates_all, max(1, n_folds)) if len(arr) > 0]
+        pred = np.full(len(dataset.X_train), np.nan, dtype=float)
+
+        first_model: BasePriceModel | None = None
+        for fold_idx, valid_dates in enumerate(fold_dates, start=1):
+            first_valid_date = valid_dates[0]
+            train_mask = dates < first_valid_date
+            valid_mask = dates.isin(set(valid_dates))
+            train_idx = np.where(train_mask.to_numpy())[0]
+            valid_idx = np.where(valid_mask.to_numpy())[0]
+            if len(train_idx) == 0 or len(valid_idx) == 0:
+                continue
+            self.logger.info(
+                "Expanding OOF 价格预测: model=%s fold=%s/%s train_rows=%s valid_rows=%s",
+                model_name,
+                fold_idx,
+                len(fold_dates),
+                len(train_idx),
+                len(valid_idx),
+            )
+            model = ModelRegistry.create(
+                model_cfg.class_key,
+                f"{model_name}_expanding_oof_{fold_idx}",
+                params=params,
+            )
+            model.fit(dataset.X_train.iloc[train_idx], dataset.y_train.iloc[train_idx])
+            pred[valid_idx] = np.asarray(model.predict(dataset.X_train.iloc[valid_idx]), dtype=float)
+            if first_model is None:
+                first_model = model
+
+        missing_idx = np.where(np.isnan(pred))[0]
+        if len(missing_idx) > 0:
+            if first_model is None:
+                raise RuntimeError(f"{model_name} expanding OOF 没有训练出任何 fold。")
+            self.logger.info(
+                "Expanding OOF 早期样本回填: model=%s rows=%s。该段位于 min_train_days 之前，仅用于训练候选特征。",
+                model_name,
+                len(missing_idx),
+            )
+            pred[missing_idx] = np.asarray(first_model.predict(dataset.X_train.iloc[missing_idx]), dtype=float)
+
+        if not np.all(np.isfinite(pred)):
+            raise RuntimeError(f"{model_name} 的 expanding OOF 预测包含非有限值。")
+        self.logger.info(
+            "已生成 expanding OOF 训练预测: model=%s, folds=%s, rows=%s",
+            model_name,
+            len(fold_dates),
+            len(pred),
+        )
+        return pred
+
     def _build_oof_date_folds(self, dataset: DatasetBundle) -> list[tuple[np.ndarray, np.ndarray]]:
         """按日期生成 blocked OOF folds，返回 train_idx/valid_idx。"""
         n_folds = int(get_config(self.config, "window_rerank.oof.n_folds", 5))

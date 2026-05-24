@@ -27,7 +27,7 @@ import pandas as pd
 from src.energy_pipeline.config import load_config
 from src.energy_pipeline.analysis.feature_selection_report import build_feature_selection_reports
 from src.energy_pipeline.data.pipeline import DataPipeline
-from src.energy_pipeline.models.registry import register_builtin_models
+from src.energy_pipeline.models.registry import ModelRegistry, register_builtin_models
 from src.energy_pipeline.optimization.strategy import FixedWindowDailySpreadStrategy
 from src.energy_pipeline.optimization.threshold_search import search_best_threshold
 from src.energy_pipeline.optimization.window_rerank import WindowRerankSelector
@@ -195,11 +195,51 @@ def run_profit_pipeline(config, algorithm: str) -> None:
             logger.info("使用 in-sample 价格预测生成 train window candidates。")
             train_price_for_window = price_result.train_predictions[best_price.name]
 
-        train_frame_for_window = dataset.train_frame.copy()
+        aux_window_models = get_window_aux_price_model_names(config)
+        aux_train_predictions: dict[str, np.ndarray] = {}
+        aux_valid_predictions: dict[str, np.ndarray] = {}
+        if aux_window_models:
+            logger.info("构建深度模型窗口辅助信号: %s", aux_window_models)
+            use_aux_oof = bool(get_config(config, "window_rerank.deep_window_signals.use_oof_train_predictions", True))
+            aux_oof_mode = str(get_config(config, "window_rerank.deep_window_signals.oof_mode", "expanding")).lower()
+            for model_name in aux_window_models:
+                if model_name not in price_result.valid_predictions:
+                    raise KeyError(f"deep_window_signals 模型未产生验证预测: {model_name}")
+                aux_valid_predictions[model_name] = price_result.valid_predictions[model_name]
+                if use_aux_oof:
+                    if aux_oof_mode == "expanding":
+                        aux_train_predictions[model_name] = price_selector.predict_expanding_oof_model(model_name, dataset)
+                    elif aux_oof_mode == "blocked":
+                        aux_train_predictions[model_name] = price_selector.predict_oof_model(model_name, dataset)
+                    else:
+                        raise ValueError(f"未知 deep_window_signals.oof_mode: {aux_oof_mode}")
+                else:
+                    if model_name not in price_result.train_predictions:
+                        raise KeyError(f"deep_window_signals 模型未产生训练预测: {model_name}")
+                    aux_train_predictions[model_name] = price_result.train_predictions[model_name]
+
+        train_frame_for_window = add_price_disagreement_context(
+            dataset.train_frame,
+            price_result.train_predictions,
+            best_price.model_names,
+            datetime_col,
+        )
+        train_frame_for_window = add_aux_price_signal_context(
+            train_frame_for_window,
+            aux_train_predictions,
+            aux_window_models,
+            datetime_col,
+        )
         valid_frame_for_window = add_price_disagreement_context(
             dataset.valid_frame,
             price_result.valid_predictions,
             best_price.model_names,
+            datetime_col,
+        )
+        valid_frame_for_window = add_aux_price_signal_context(
+            valid_frame_for_window,
+            aux_valid_predictions,
+            aux_window_models,
             datetime_col,
         )
         train_candidates = window_selector.build_candidates(
@@ -295,16 +335,40 @@ def run_profit_pipeline(config, algorithm: str) -> None:
     # 4. 全量候选 + full/test rerank 推理
     # =========================
     logger.info("生成全量训练集与测试集 top-k window candidates...")
+    aux_window_models = get_window_aux_price_model_names(config)
+    aux_full_train_predictions: dict[str, np.ndarray] = {}
+    aux_test_predictions: dict[str, np.ndarray] = {}
+    if aux_window_models:
+        logger.info("全量重训深度模型窗口辅助信号: %s", aux_window_models)
+        aux_full_train_predictions, aux_test_predictions = fit_predict_aux_price_models(
+            config=config,
+            model_names=aux_window_models,
+            full_bundle=full_bundle,
+            logger=logger,
+        )
+
     full_train_frame_for_window = add_price_disagreement_context(
         full_bundle.train_frame,
         refit_price.component_train_predictions,
         best_price.model_names,
         datetime_col,
     )
+    full_train_frame_for_window = add_aux_price_signal_context(
+        full_train_frame_for_window,
+        aux_full_train_predictions,
+        aux_window_models,
+        datetime_col,
+    )
     test_frame_for_window = add_price_disagreement_context(
         full_bundle.test_frame,
         refit_price.component_test_predictions,
         best_price.model_names,
+        datetime_col,
+    )
+    test_frame_for_window = add_aux_price_signal_context(
+        test_frame_for_window,
+        aux_test_predictions,
+        aux_window_models,
         datetime_col,
     )
     full_train_candidates = window_selector.build_candidates(
@@ -865,6 +929,77 @@ def export_price_and_price_only_submission(
     submission_df = strategy.generate_actions(strategy_input)
     exporter.export_power_submission(submission_df, filename=submission_filename)
     return submission_df
+
+
+def get_window_aux_price_model_names(config) -> list[str]:
+    """读取 NH-v4 等窗口辅助价格信号模型。
+
+    这些模型必须在 `models` 中 enabled=true，先在 price selection 阶段产出
+    out-of-sample valid 预测；随后它们不会直接改变 price backbone，而是以
+    `aux_price_*` 曲线列进入 window candidate 特征，用于候选排序/置信度建模。
+    """
+    if not bool(get_config(config, "window_rerank.deep_window_signals.enabled", False)):
+        return []
+    names = list(get_config(config, "window_rerank.deep_window_signals.model_names", []))
+    return [str(name) for name in names if str(name).strip()]
+
+
+def aux_price_column_name(model_name: str) -> str:
+    safe_name = re.sub(r"[^0-9A-Za-z_]+", "_", str(model_name)).strip("_")
+    return f"aux_price_{safe_name}"
+
+
+def add_aux_price_signal_context(
+    frame: pd.DataFrame,
+    prediction_map: dict[str, np.ndarray],
+    model_names: list[str],
+    datetime_col: str,
+) -> pd.DataFrame:
+    """把深度模型价格预测作为 window rerank 辅助曲线注入 frame。
+
+    NH-v4 的原则是：N-HiTS 不直接参与最终价格曲线融合，不改变
+    `price_pred_profit` 的主排序基准；它只生成 `aux_price_*` 曲线，后续
+    `WindowRerankSelector` 会为同一候选窗口计算 N-HiTS 预测收益、与 ML
+    预测收益的差距、排名差异和方向一致性。
+    """
+    output = frame.copy()
+    if not model_names:
+        return output
+    output[datetime_col] = pd.to_datetime(output[datetime_col])
+    for model_name in model_names:
+        if model_name not in prediction_map:
+            raise KeyError(f"缺少窗口辅助模型预测: {model_name}")
+        pred = np.asarray(prediction_map[model_name], dtype=float)
+        if len(pred) != len(output):
+            raise ValueError(f"{model_name} 辅助预测长度不一致: {len(pred)} != {len(output)}")
+        output[aux_price_column_name(model_name)] = pred
+    return output
+
+
+def fit_predict_aux_price_models(
+    config,
+    model_names: list[str],
+    full_bundle,
+    logger,
+) -> tuple[dict[str, np.ndarray], dict[str, np.ndarray]]:
+    """全量重训窗口辅助价格模型，并预测 full/test。
+
+    这些预测只用于 window candidate 特征，不参与 price backbone refit，也不会
+    覆盖 `output_price_only.csv` 的实时价格列。
+    """
+    full_train_predictions: dict[str, np.ndarray] = {}
+    test_predictions: dict[str, np.ndarray] = {}
+    for model_name in model_names:
+        model_cfg = get_model_cfg_by_name(config, model_name, section="models")
+        if not getattr(model_cfg, "enabled", False):
+            raise ValueError(f"window_rerank.deep_window_signals 引用了 disabled 模型: {model_name}")
+        params = namespace_to_dict(getattr(model_cfg, "params", {})) or {}
+        logger.info("全量重训窗口辅助价格模型: %s", model_name)
+        model = ModelRegistry.create(model_cfg.class_key, f"{model_name}_window_aux_full", params=params)
+        model.fit(full_bundle.X_train, full_bundle.y_train)
+        full_train_predictions[model_name] = np.asarray(model.predict(full_bundle.X_train), dtype=float)
+        test_predictions[model_name] = np.asarray(model.predict(full_bundle.X_test), dtype=float)
+    return full_train_predictions, test_predictions
 
 
 def add_price_disagreement_context(

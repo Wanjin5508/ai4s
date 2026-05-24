@@ -233,7 +233,14 @@ def get_window_curve_cols(df: pd.DataFrame) -> list[str]:
         and c not in cols
         and pd.api.types.is_numeric_dtype(df[c])
     ]
-    return cols + weather_cols
+    aux_price_cols = [
+        c
+        for c in df.columns
+        if c.startswith("aux_price_")
+        and c not in cols
+        and pd.api.types.is_numeric_dtype(df[c])
+    ]
+    return cols + weather_cols + aux_price_cols
 
 
 def build_one_day_candidates(
@@ -288,6 +295,7 @@ def build_one_day_candidates(
         true_price = day_df[target_col].values.astype(float)
 
     t0 = pd.to_datetime(day_df[datetime_col].iloc[0])
+    aux_price_cols = [col for col in arrays if str(col).startswith("aux_price_")]
     rows = []
     for local_rank, rec in enumerate(candidates, start=1):
         tc = int(rec["tc"])
@@ -332,6 +340,12 @@ def build_one_day_candidates(
             row[f"diff_{col}_sum"] = dstats["sum"] - cstats["sum"]
             row[f"diff_{col}_mean"] = dstats["mean"] - cstats["mean"]
             row[f"ratio_{col}_mean"] = dstats["mean"] / (abs(cstats["mean"]) + 1e-6)
+            if str(col).startswith("aux_price_"):
+                aux_profit = float(power_abs) * float(dstats["sum"] - cstats["sum"])
+                row[f"{col}_window_profit"] = aux_profit
+                row[f"{col}_profit_gap_to_price"] = aux_profit - price_pred_profit
+                row[f"{col}_profit_ratio_to_price"] = aux_profit / (abs(price_pred_profit) + 1e-6)
+                row[f"{col}_profit_sign_agree"] = int((aux_profit > 0) == (price_pred_profit > 0))
 
         if true_price is not None:
             charge_sum = true_price[tc : tc + charge_window_size].sum()
@@ -339,7 +353,18 @@ def build_one_day_candidates(
             row["target_profit"] = float(power_abs * (discharge_sum - charge_sum))
         rows.append(row)
 
-    return pd.DataFrame(rows)
+    out = pd.DataFrame(rows)
+    if len(out) > 0:
+        for col in aux_price_cols:
+            profit_col = f"{col}_window_profit"
+            if profit_col not in out.columns:
+                continue
+            out[f"{col}_profit_rank"] = out[profit_col].rank(method="first", ascending=False).astype(int)
+            out[f"{col}_profit_rank_gap_to_price"] = out[f"{col}_profit_rank"] - out["candidate_rank_by_price"]
+            best_aux_profit = float(out[profit_col].max())
+            out[f"{col}_profit_gap_to_aux_best"] = best_aux_profit - out[profit_col].astype(float)
+            out[f"{col}_profit_ratio_to_aux_best"] = out[profit_col].astype(float) / (abs(best_aux_profit) + 1e-6)
+    return out
 
 
 def build_candidate_dataset(

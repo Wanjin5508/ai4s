@@ -357,36 +357,48 @@ profit_pipeline:
         model_names: [gbr_fast_current, dlinear_price]
         weights: [0.85, 0.15]
 
-      # 063 / NH-A：N-HiTS 小权重融合。
-      # 第一组保持 052 锚点结构 gbr_fast_current + xgboost_price，只给
-      # N-HiTS 1%/3%/5% 的 residual 修正权重，避免深度模型主导。
+      # 063 / NH-A 已完成：180 通道 N-HiTS 小权重融合线上负增益。
+      # 默认关闭，避免继续让高维 N-HiTS 主导选择。
       - name: blend_top2_nhits_99_01
-        enabled: true
+        enabled: false
         model_names: [gbr_fast_current, xgboost_price, nhits_price]
         weights: [0.495, 0.495, 0.01]
       - name: blend_top2_nhits_97_03
-        enabled: true
+        enabled: false
         model_names: [gbr_fast_current, xgboost_price, nhits_price]
         weights: [0.485, 0.485, 0.03]
       - name: blend_top2_nhits_95_05
-        enabled: true
+        enabled: false
         model_names: [gbr_fast_current, xgboost_price, nhits_price]
         weights: [0.475, 0.475, 0.05]
 
-      # 第二组用于诊断 N-HiTS 是否能修正单一 gbr backbone；不作为主要
-      # 提分假设，因为当前最强结构来自 gbr + xgboost。
       - name: blend_gbr_nhits_95_05
-        enabled: true
+        enabled: false
         model_names: [gbr_fast_current, nhits_price]
         weights: [0.95, 0.05]
       - name: blend_gbr_nhits_90_10
-        enabled: true
+        enabled: false
         model_names: [gbr_fast_current, nhits_price]
         weights: [0.90, 0.10]
       - name: blend_gbr_nhits_80_20
         enabled: false
         model_names: [gbr_fast_current, nhits_price]
         weights: [0.8, 0.2]
+
+      # 064 / NH-v1：低通道 N-HiTS。N-HiTS 只使用历史价格 A，预测时递归
+      # 生成测试期历史，不使用测试期真实价格 lag。
+      - name: blend_top2_nhits_history_99_01
+        enabled: true
+        model_names: [gbr_fast_current, xgboost_price, nhits_history_price]
+        weights: [0.495, 0.495, 0.01]
+      - name: blend_top2_nhits_history_97_03
+        enabled: true
+        model_names: [gbr_fast_current, xgboost_price, nhits_history_price]
+        weights: [0.485, 0.485, 0.03]
+      - name: blend_top2_nhits_history_95_05
+        enabled: true
+        model_names: [gbr_fast_current, xgboost_price, nhits_history_price]
+        weights: [0.475, 0.475, 0.05]
       - name: blend_gbr_dlinear_nhits_70_15_15
         enabled: false
         model_names: [gbr_fast_current, dlinear_price, nhits_price]
@@ -635,6 +647,15 @@ models:
     enabled: false
     params:
       points_per_day: 96
+      # DLinear 支持两种模式：
+      # - target_day：复现 062，用目标日 96 点已知特征预测目标日 residual；
+      # - lookback：用目标日前历史特征预测目标日 residual，更接近论文中的
+      #   seq_len -> pred_len 结构。
+      sequence_mode: lookback  # target_day / lookback
+      # lookback 模式下允许 1.0 / 2.0 / 3.0 / 3.5 天，分别对应
+      # seq_len=96 / 192 / 288 / 336 个 15 分钟点；pred_len 固定为 96。
+      seq_len_days: 1.0
+      validate_seq_len_options: true
       target_mode: residual_profile_blend  # absolute / residual_profile_blend
       residual_base_col: price_profile_blend
       device: auto  # auto / cpu / cuda / mps
@@ -646,16 +667,18 @@ models:
       huber_delta: 1.0
       validation_fraction: 0.12
       early_stopping_patience: 8
-      # 13 个 15 分钟点约 3.25 小时，比 25 点更贴近 2 小时交易窗口，
-      # 避免过度平滑日内尖峰和低谷。
+      # DLinear 趋势项 moving average 平滑窗口。仅允许下列奇数取值：
+      # 9/13/17/25/33，对应约 2.25/3.25/4.25/6.25/8.25 小时。
       moving_avg_kernel: 13
+      allowed_moving_avg_kernels: [9, 13, 17, 25, 33]
+      validate_moving_avg_kernel_options: true
       dropout: 0.05
       grad_clip: 1.0
       random_state: 42
 
   - name: nhits_price
     class_key: nhits
-    enabled: true
+    enabled: false
     params:
       points_per_day: 96
       target_mode: residual_profile_blend  # absolute / residual_profile_blend
@@ -671,6 +694,32 @@ models:
       early_stopping_patience: 15
       # 063 / NH-A：一年小样本下先降低 N-HiTS 参数量，避免验证集收益过拟合。
       hidden_size: 128
+      num_blocks: 2
+      num_layers: 2
+      dropout: 0.10
+      grad_clip: 1.0
+      random_state: 42
+
+  - name: nhits_history_price
+    class_key: nhits_history
+    enabled: true
+    params:
+      points_per_day: 96
+      # 064 / NH-v1：只使用历史价格 A，不吃 180 个工程特征通道。
+      # 预测验证/测试时递归使用上一日预测价格补历史窗口，避免真实测试价格泄漏。
+      input_mode: target_history  # target_history / target_history_core_features
+      seq_len_days: 3.0
+      validate_seq_len_options: true
+      device: auto  # auto / cpu / cuda / mps
+      epochs: 100
+      batch_size: 32
+      lr: 0.001
+      weight_decay: 0.0001
+      loss: huber
+      huber_delta: 1.0
+      validation_fraction: 0.12
+      early_stopping_patience: 15
+      hidden_size: 96
       num_blocks: 2
       num_layers: 2
       dropout: 0.10

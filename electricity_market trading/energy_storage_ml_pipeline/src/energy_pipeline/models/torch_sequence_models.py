@@ -12,6 +12,8 @@ DataPipeline、ProfitPriceSelector 或导出逻辑改接口。
   96 点 residual；
 - NBEATSHistoryPriceModel：低通道历史价格 N-BEATS，用历史 A 预测未来一天，
   作为 N-HiTS 失败后的纯 MLP residual/backcast 对照；
+- PatchTSTHistoryPriceModel：低通道历史价格 PatchTST，把历史 A 和少量核心
+  外生变量切成 patch token，验证 Transformer patch 建模是否提供新信号；
 - 默认预测 `A - price_profile_blend`，最后再加回 profile。这样深度模型优先学习
   当前 profile 没解释掉的日内形态，而不是从小样本中硬学绝对价格水平。
 
@@ -39,7 +41,7 @@ def _require_torch():
         import torch.nn.functional as F
     except Exception as exc:  # pragma: no cover - optional dependency
         raise ImportError(
-            "启用了 DLinear/N-HiTS/N-BEATS 深度时序模型，但当前环境未安装 torch。"
+            "启用了 DLinear/N-HiTS/N-BEATS/PatchTST 深度时序模型，但当前环境未安装 torch。"
         ) from exc
     return torch, nn, F
 
@@ -1094,3 +1096,101 @@ class NBEATSHistoryPriceModel(NHiTSHistoryPriceModel):
                 return forecast
 
         return NBEATSHistoryNet()
+
+
+class PatchTSTHistoryPriceModel(NHiTSHistoryPriceModel):
+    """Low-channel PatchTST model for 069 / PT-v1.
+
+    该模型继续复用 `NHiTSHistoryPriceModel` 的时间安全数据构造：
+    验证/测试递归预测时只使用训练尾部真实 A 和前序预测 A，不读取验证/测试真实
+    A 作为 lag。网络结构则改为 PatchTST 风格：
+
+    - 历史 A 与可选核心边界条件按时间轴组成低通道序列；
+    - 以 `patch_len` 和 `stride` 切成 patch token；
+    - 通过小型 TransformerEncoder 汇总历史形态；
+    - 未来日的核心边界条件经一个 context projection 注入 forecast head。
+
+    第一轮配置建议 `input_mode=target_history_core_features`，只使用少量物理含义强的
+    核心特征，不把全量工程特征交给 Transformer，避免一年小样本下高维过拟合。
+    """
+
+    model_kind = "patchtst_history"
+
+    def _build_network(self, input_dim: int):
+        torch, nn, _ = _require_torch()
+        seq_len = self._seq_len_points()
+        pred_len = self._points_per_day()
+        n_exog = len(self.exogenous_feature_cols_)
+        patch_len = int(self.params.get("patch_len", 8))
+        stride = int(self.params.get("stride", 4))
+        d_model = int(self.params.get("d_model", 64))
+        n_heads = int(self.params.get("n_heads", 4))
+        num_layers = int(self.params.get("num_layers", 2))
+        dropout = float(self.params.get("dropout", 0.10))
+        dim_feedforward = int(self.params.get("dim_feedforward", d_model * 4))
+
+        if patch_len <= 0 or stride <= 0:
+            raise ValueError(f"{self.name} patch_len/stride 必须为正数。")
+        if patch_len > seq_len:
+            raise ValueError(f"{self.name} patch_len={patch_len} 不能大于 seq_len={seq_len}。")
+        if d_model % n_heads != 0:
+            raise ValueError(f"{self.name} d_model={d_model} 必须能被 n_heads={n_heads} 整除。")
+
+        n_patches = (seq_len - patch_len) // stride + 1
+        hist_channels = 1 + n_exog
+        patch_input_dim = patch_len * hist_channels
+        future_input_dim = pred_len * n_exog
+
+        class PatchTSTHistoryNet(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.patch_embed = nn.Linear(patch_input_dim, d_model)
+                self.pos_embed = nn.Parameter(torch.zeros(1, n_patches, d_model))
+                encoder_layer = nn.TransformerEncoderLayer(
+                    d_model=d_model,
+                    nhead=n_heads,
+                    dim_feedforward=dim_feedforward,
+                    dropout=dropout,
+                    activation="gelu",
+                    batch_first=True,
+                    norm_first=True,
+                )
+                self.encoder = nn.TransformerEncoder(encoder_layer, num_layers=num_layers)
+                self.dropout = nn.Dropout(dropout)
+                self.future_context = (
+                    nn.Linear(future_input_dim, d_model)
+                    if future_input_dim > 0
+                    else None
+                )
+                self.head = nn.Sequential(
+                    nn.LayerNorm(d_model),
+                    nn.Linear(d_model, d_model),
+                    nn.GELU(),
+                    nn.Dropout(dropout),
+                    nn.Linear(d_model, pred_len),
+                )
+
+            def forward(self, x):
+                hist_y = x[:, :seq_len].reshape(x.shape[0], seq_len, 1)
+                offset = seq_len
+                if n_exog > 0:
+                    hist_x_end = offset + seq_len * n_exog
+                    hist_x = x[:, offset:hist_x_end].reshape(x.shape[0], seq_len, n_exog)
+                    offset = hist_x_end
+                    future_x = x[:, offset : offset + pred_len * n_exog]
+                    hist_series = torch.cat([hist_y, hist_x], dim=-1)
+                else:
+                    future_x = None
+                    hist_series = hist_y
+
+                patches = hist_series.unfold(dimension=1, size=patch_len, step=stride)
+                patches = patches.permute(0, 1, 3, 2).reshape(x.shape[0], n_patches, -1)
+                tokens = self.patch_embed(patches) + self.pos_embed
+                encoded = self.encoder(tokens)
+                pooled = encoded.mean(dim=1)
+
+                if self.future_context is not None and future_x is not None:
+                    pooled = pooled + self.future_context(future_x)
+                return self.head(self.dropout(pooled))
+
+        return PatchTSTHistoryNet()

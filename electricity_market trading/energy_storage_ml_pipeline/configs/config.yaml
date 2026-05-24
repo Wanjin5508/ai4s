@@ -418,16 +418,32 @@ profit_pipeline:
       # N-BEATS 只使用历史 A，不吃 180 个工程特征；先以 1%/3%/5% 权重
       # 测试它是否能提供不同于 gbr+xgboost 的日内形态修正。
       - name: blend_top2_nbeats_history_99_01
-        enabled: true
+        enabled: false
         model_names: [gbr_fast_current, xgboost_price, nbeats_history_price]
         weights: [0.495, 0.495, 0.01]
       - name: blend_top2_nbeats_history_97_03
-        enabled: true
+        enabled: false
         model_names: [gbr_fast_current, xgboost_price, nbeats_history_price]
         weights: [0.485, 0.485, 0.03]
       - name: blend_top2_nbeats_history_95_05
-        enabled: true
+        enabled: false
         model_names: [gbr_fast_current, xgboost_price, nbeats_history_price]
+        weights: [0.475, 0.475, 0.05]
+
+      # 069 / PT-v1：低通道 PatchTST history 小权重融合。
+      # 使用历史 A + 核心边界条件，经 patch token 建模日内形态；仍只以
+      # 1%/3%/5% 权重扰动当前最强 gbr+xgboost 锚点。
+      - name: blend_top2_patchtst_history_99_01
+        enabled: true
+        model_names: [gbr_fast_current, xgboost_price, patchtst_history_price]
+        weights: [0.495, 0.495, 0.01]
+      - name: blend_top2_patchtst_history_97_03
+        enabled: true
+        model_names: [gbr_fast_current, xgboost_price, patchtst_history_price]
+        weights: [0.485, 0.485, 0.03]
+      - name: blend_top2_patchtst_history_95_05
+        enabled: true
+        model_names: [gbr_fast_current, xgboost_price, patchtst_history_price]
         weights: [0.475, 0.475, 0.05]
       - name: blend_gbr_dlinear_nhits_70_15_15
         enabled: false
@@ -800,7 +816,7 @@ models:
 
   - name: nbeats_history_price
     class_key: nbeats_history
-    enabled: true
+    enabled: false
     params:
       points_per_day: 96
       # 068 / NB-v1：只用历史 A。N-HiTS 的核心边界条件版本没有带来线上增益，
@@ -819,6 +835,47 @@ models:
       early_stopping_patience: 15
       hidden_size: 96
       num_blocks: 2
+      num_layers: 2
+      dropout: 0.10
+      grad_clip: 1.0
+      random_state: 42
+
+  - name: patchtst_history_price
+    class_key: patchtst_history
+    enabled: true
+    params:
+      points_per_day: 96
+      # 069 / PT-v1：低通道 PatchTST。第一版使用历史 A + 少量核心边界条件，
+      # 不使用全量工程特征，避免 Transformer 在一年小样本上吃进太多噪声。
+      input_mode: target_history_core_features  # target_history / target_history_core_features
+      seq_len_days: 3.0
+      exogenous_feature_cols:
+        - 系统负荷预测值
+        - 风光总加预测值
+        - 风电预测值
+        - 光伏预测值
+        - 水电预测值
+        - 联络线预测值
+        - 非市场化机组预测值
+        - net_load_pred
+        - bidding_space_pred
+        - slot_sin
+        - slot_cos
+        - is_peak_hour
+      validate_seq_len_options: true
+      device: auto  # auto / cpu / cuda / mps
+      epochs: 100
+      batch_size: 32
+      lr: 0.001
+      weight_decay: 0.0001
+      loss: huber
+      huber_delta: 1.0
+      validation_fraction: 0.12
+      early_stopping_patience: 15
+      patch_len: 8
+      stride: 4
+      d_model: 64
+      n_heads: 4
       num_layers: 2
       dropout: 0.10
       grad_clip: 1.0

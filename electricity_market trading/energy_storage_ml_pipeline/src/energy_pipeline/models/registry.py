@@ -62,6 +62,7 @@ def register_builtin_models() -> None:
         NBEATSHistoryPriceModel,
         NHiTSDailyPriceModel,
         NHiTSHistoryPriceModel,
+        PatchTSTHistoryPriceModel,
     )
 
     builtin = {
@@ -79,6 +80,7 @@ def register_builtin_models() -> None:
         "nhits": NHiTSDailyPriceModel,
         "nhits_history": NHiTSHistoryPriceModel,
         "nbeats_history": NBEATSHistoryPriceModel,
+        "patchtst_history": PatchTSTHistoryPriceModel,
     }
 
     for key, model_cls in builtin.items():

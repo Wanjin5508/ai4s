@@ -59,6 +59,7 @@ def register_builtin_models() -> None:
     )
     from .torch_sequence_models import (
         DLinearDailyPriceModel,
+        NBEATSHistoryPriceModel,
         NHiTSDailyPriceModel,
         NHiTSHistoryPriceModel,
     )
@@ -77,6 +78,7 @@ def register_builtin_models() -> None:
         "dlinear": DLinearDailyPriceModel,
         "nhits": NHiTSDailyPriceModel,
         "nhits_history": NHiTSHistoryPriceModel,
+        "nbeats_history": NBEATSHistoryPriceModel,
     }
 
     for key, model_cls in builtin.items():

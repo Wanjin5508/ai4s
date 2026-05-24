@@ -10,6 +10,8 @@ DataPipeline、ProfitPriceSelector 或导出逻辑改接口。
   shape/profile residual 是否有增益；
 - NHiTSDailyPriceModel：轻量 residual MLP block，用更强一点的非线性拟合日内
   96 点 residual；
+- NBEATSHistoryPriceModel：低通道历史价格 N-BEATS，用历史 A 预测未来一天，
+  作为 N-HiTS 失败后的纯 MLP residual/backcast 对照；
 - 默认预测 `A - price_profile_blend`，最后再加回 profile。这样深度模型优先学习
   当前 profile 没解释掉的日内形态，而不是从小样本中硬学绝对价格水平。
 
@@ -37,7 +39,7 @@ def _require_torch():
         import torch.nn.functional as F
     except Exception as exc:  # pragma: no cover - optional dependency
         raise ImportError(
-            "启用了 DLinear/N-HiTS 深度时序模型，但当前环境未安装 torch。"
+            "启用了 DLinear/N-HiTS/N-BEATS 深度时序模型，但当前环境未安装 torch。"
         ) from exc
     return torch, nn, F
 
@@ -1027,3 +1029,68 @@ class NHiTSHistoryPriceModel(BasePriceModel):
                 torch.cuda.manual_seed_all(seed)
         except ImportError:
             return
+
+
+class NBEATSHistoryPriceModel(NHiTSHistoryPriceModel):
+    """Low-channel generic N-BEATS model driven by historical price A.
+
+    这是 068 / NB-v1 的第一版深度模型。它复用 `NHiTSHistoryPriceModel`
+    的数据构造、标准化、递归预测和保存/加载逻辑，但网络结构改成更接近论文
+    N-BEATS 的 generic block：
+
+    - 输入：过去 `seq_len_days` 天的历史 A；
+    - 可选输入：YAML 控制的少量核心外生变量，第一轮默认关闭；
+    - 输出：未来一天 96 点价格；
+    - 结构：多个 fully-connected block 逐步解释 input residual，并累加
+      forecast，不使用 N-HiTS 的多尺度插值思想。
+
+    这样能回答一个更干净的问题：在一年小样本下，纯 MLP 的历史形态记忆是否
+    比 N-HiTS 更稳定。默认 `input_mode=target_history`，避免把 180 个工程特征
+    塞进神经网络导致过拟合。
+    """
+
+    model_kind = "nbeats_history"
+
+    def _build_network(self, input_dim: int):
+        _, nn, _ = _require_torch()
+        pred_len = self._points_per_day()
+        hidden_size = int(self.params.get("hidden_size", 96))
+        num_blocks = int(self.params.get("num_blocks", 2))
+        num_layers = int(self.params.get("num_layers", 2))
+        dropout = float(self.params.get("dropout", 0.10))
+
+        class NBEATSBlock(nn.Module):
+            def __init__(self):
+                super().__init__()
+                layers = []
+                in_dim = input_dim
+                for _ in range(num_layers):
+                    layers.append(nn.Linear(in_dim, hidden_size))
+                    layers.append(nn.ReLU())
+                    if dropout > 0:
+                        layers.append(nn.Dropout(dropout))
+                    in_dim = hidden_size
+                self.mlp = nn.Sequential(*layers)
+                self.theta = nn.Linear(hidden_size, input_dim + pred_len)
+
+            def forward(self, residual):
+                theta = self.theta(self.mlp(residual))
+                backcast = theta[:, :input_dim]
+                forecast = theta[:, input_dim:]
+                return backcast, forecast
+
+        class NBEATSHistoryNet(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.blocks = nn.ModuleList([NBEATSBlock() for _ in range(num_blocks)])
+
+            def forward(self, x):
+                residual = x
+                forecast = residual.new_zeros((x.shape[0], pred_len))
+                for block in self.blocks:
+                    backcast, block_forecast = block(residual)
+                    residual = residual - backcast
+                    forecast = forecast + block_forecast
+                return forecast
+
+        return NBEATSHistoryNet()

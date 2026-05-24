@@ -255,8 +255,16 @@ def run_profit_pipeline(config, algorithm: str) -> None:
             target_col=target_col,
         )
 
-        exporter.export_dataframe(train_candidates.head(2000), "reports", "window_train_candidates_sample.csv")
-        exporter.export_dataframe(valid_candidates, "reports", "window_valid_candidates.csv")
+        exporter.export_dataframe(
+            compact_window_candidate_report(config, train_candidates, sample_kind="train"),
+            "reports",
+            "window_train_candidates_sample.csv",
+        )
+        exporter.export_dataframe(
+            compact_window_candidate_report(config, valid_candidates, sample_kind="valid"),
+            "reports",
+            "window_valid_candidates.csv",
+        )
 
         window_selection = window_selector.fit_select(
             train_candidates=train_candidates,
@@ -929,6 +937,72 @@ def export_price_and_price_only_submission(
     submission_df = strategy.generate_actions(strategy_input)
     exporter.export_power_submission(submission_df, filename=submission_filename)
     return submission_df
+
+
+def compact_window_candidate_report(config, candidates: pd.DataFrame, sample_kind: str) -> pd.DataFrame:
+    """生成轻量 window candidate 诊断报告。
+
+    NH-v4 之后，候选表会包含每条辅助价格曲线的窗口统计、天气统计、日内统计等
+    大量列；把完整 candidates 放进 submission experiment 目录会让一次实验膨胀
+    到几十 MB。训练和推理仍使用完整特征，这里只压缩归档报告，不改变模型输入。
+    """
+    if len(candidates) == 0:
+        return candidates.copy()
+
+    report_cfg_path = f"window_rerank.report.{sample_kind}"
+    max_rows = int(get_config(config, f"{report_cfg_path}.max_rows", 600 if sample_kind == "train" else 1200))
+    top_per_day = int(get_config(config, f"{report_cfg_path}.top_per_day", 10 if sample_kind == "valid" else 0))
+
+    core_cols = [
+        "date",
+        "tc",
+        "td",
+        "candidate_rank_by_price",
+        "candidate_rank_in_pool",
+        "gap_slots",
+        "charge_hour",
+        "discharge_hour",
+        "dayofweek",
+        "month",
+        "price_pred_profit",
+        "price_pred_profit_gap_to_best",
+        "price_pred_profit_ratio_to_best",
+        "target_profit",
+        "charge_pred_price_sum",
+        "discharge_pred_price_sum",
+        "charge_low_rank",
+        "discharge_high_rank",
+        "rank_combo_score",
+        "spread_zscore",
+        "recall_source_count",
+        "risk_model_disagreement",
+    ]
+    prefix_cols = [
+        "recall_from_",
+        "aux_price_",
+        "risk_",
+        "day_risk_",
+    ]
+    keep_cols = [
+        col
+        for col in candidates.columns
+        if col in core_cols or any(str(col).startswith(prefix) for prefix in prefix_cols)
+    ]
+    report = candidates[keep_cols].copy()
+
+    if top_per_day > 0 and "date" in report.columns and "candidate_rank_by_price" in report.columns:
+        report = (
+            report.sort_values(["date", "candidate_rank_by_price"], ascending=[True, True])
+            .groupby("date", group_keys=False)
+            .head(top_per_day)
+        )
+    elif "candidate_rank_by_price" in report.columns:
+        sort_cols = ["date", "candidate_rank_by_price"] if "date" in report.columns else ["candidate_rank_by_price"]
+        report = report.sort_values(sort_cols)
+
+    if max_rows > 0 and len(report) > max_rows:
+        report = report.head(max_rows)
+    return report.reset_index(drop=True)
 
 
 def get_window_aux_price_model_names(config) -> list[str]:

@@ -16,6 +16,7 @@ from datetime import datetime
 from pathlib import Path
 import hashlib
 import json
+import re
 import shutil
 from typing import TYPE_CHECKING, Any
 
@@ -145,17 +146,28 @@ class ExperimentExporter:
         目录名格式：
         `experiment_001_20260519_142501`
 
-        其中序号来自当前 `outputs/submissions` 下已有 experiment_* 目录数量，
+        其中序号来自当前 `outputs/submissions` 下已有 experiment_* 最大编号加一，
         时间戳来自运行时刻。这样可以同时满足：
         - 人眼按实验次数排序；
         - 多次运行不会覆盖；
         - 复盘时能快速定位某次 output.csv 对应的配置。
         """
         self.submission_dir.mkdir(parents=True, exist_ok=True)
-        existing = [p for p in self.submission_dir.iterdir() if p.is_dir() and p.name.startswith("experiment_")]
-        trial_id = len(existing) + 1
+        existing_ids = []
+        pattern = re.compile(r"^experiment_(\d+)_")
+        for path in self.submission_dir.iterdir():
+            if not path.is_dir():
+                continue
+            match = pattern.match(path.name)
+            if match:
+                existing_ids.append(int(match.group(1)))
+        trial_id = max(existing_ids, default=0) + 1
         timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-        return self.submission_dir / f"experiment_{trial_id:03d}_{timestamp}"
+        while True:
+            experiment_dir = self.submission_dir / f"experiment_{trial_id:03d}_{timestamp}"
+            if not experiment_dir.exists():
+                return experiment_dir
+            trial_id += 1
 
     def _export_config_snapshot(self) -> None:
         """保存本次实验使用的配置。

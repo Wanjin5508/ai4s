@@ -262,7 +262,7 @@ profit_pipeline:
   # - v2_price_only: v2，按验证集套利收益选择价格模型/融合模型，只导出 price-only
   # - v3_window_rerank: v3，在 v2 backbone 上增加 pure window rerank
   # - v3_1_hybrid_rerank: v3.1，增加 residual hybrid rerank，并自动选择主提交
-  algorithm: v3_window_rerank
+  algorithm: v2_price_only
   final_mode: auto  # auto / price_only / window_rerank / hybrid_residual
 
   # A. rolling / walk-forward validation。默认关闭以节省训练时间；正式提交前建议打开做稳定性重排。
@@ -314,11 +314,13 @@ profit_pipeline:
       # rolling stability 和模型简单性打破平局。
       preferred_candidates:
         - blend_gbr_xgb_equal_052
+        - blend_xgb_safe_voting_50_50
+        - blend_gbr_xgb_safe_voting_40_40_20
         - blend_top2_equal
         - blend_top2_70_30
     include_blends: true
-    # 073 只使用显式 052 价格锚点，再测试 window rerank 是否能改进窗口选择。
-    # 动态 top2/top3 和深度融合候选默认关闭，避免把价格层变化与策略层变化混在一起。
+    # 074 / ML-S0：补测 HGB 与 safe_sklearn_voting 是否能改进 052 价格锚点。
+    # 动态 top2/top3 默认关闭，只使用显式 custom_blends，避免多模型动态排序放大验证集噪声。
     blend_candidates: []
     # 显式预测层融合候选。默认关闭；当启用 dlinear/nhits 后，可用这里固定
     # 树模型 + 轻量时序模型的权重，避免只依赖 top2/top3 自动融合。
@@ -328,12 +330,24 @@ profit_pipeline:
         model_names: [gbr_fast_current, dlinear_price]
         weights: [0.8, 0.2]
 
-      # 073 的显式 052 锚点：固定 gbr_fast_current + xgboost_price。
-      # 不依赖动态 top2 排序，便于判断 window rerank 是否真的超过 price-only。
+      # 074 的显式 052 锚点：固定 gbr_fast_current + xgboost_price。
+      # 作为所有 safe voting / HGB 试验的对照候选。
       - name: blend_gbr_xgb_equal_052
         enabled: true
         model_names: [gbr_fast_current, xgboost_price]
         weights: [0.5, 0.5]
+
+      # 074 / ML-S0：测试 safe_sklearn_voting 是否能替代当前较弱的 GBR 侧信号。
+      - name: blend_xgb_safe_voting_50_50
+        enabled: true
+        model_names: [xgboost_price, safe_sklearn_voting]
+        weights: [0.5, 0.5]
+
+      # 074 / ML-S0：保留 052 的 gbr+xgb 主结构，只给 safe voting 20% 权重。
+      - name: blend_gbr_xgb_safe_voting_40_40_20
+        enabled: true
+        model_names: [gbr_fast_current, xgboost_price, safe_sklearn_voting]
+        weights: [0.4, 0.4, 0.2]
 
       # 062 / DL-A 已完成：DLinear 小权重 residual 修正没有超过 052 锚点。
       # 后续默认关闭，仅保留配置用于复现实验。
@@ -624,7 +638,7 @@ models:
 
   - name: hgb
     class_key: hist_gradient_boosting
-    enabled: false
+    enabled: true
     params:
       loss: squared_error
       learning_rate: 0.035
@@ -661,7 +675,7 @@ models:
 
   - name: safe_sklearn_voting
     class_key: safe_sklearn_voting
-    enabled: false
+    enabled: true
     params:
       use_ensemble: true
       hgb:

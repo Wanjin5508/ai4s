@@ -314,14 +314,11 @@ profit_pipeline:
       # rolling stability 和模型简单性打破平局。
       preferred_candidates:
         - blend_gbr_xgb_equal_052
-        - blend_gbr_g1_120_d3_xgb_equal
-        - blend_gbr_g1_160_d3_xgb_equal
-        - blend_gbr_g1_240_d3_xgb_equal
-        - blend_gbr_g1_160_d4_reg_xgb_equal
+        - blend_gbr_xgb_x1_conservative_equal
         - blend_top2_equal
         - blend_top2_70_30
     include_blends: true
-    # 075 / ML-G1：测试 gbr_fast_current 的容量是否过轻。
+    # 076 / ML-X1：测试 XGBoost 保守化是否能改善与原始 GBR 的互补性。
     # 动态 top2/top3 默认关闭，只使用显式 custom_blends，避免多模型动态排序放大验证集噪声。
     blend_candidates: []
     # 显式预测层融合候选。默认关闭；当启用 dlinear/nhits 后，可用这里固定
@@ -332,28 +329,33 @@ profit_pipeline:
         model_names: [gbr_fast_current, dlinear_price]
         weights: [0.8, 0.2]
 
-      # 075 的显式 052 锚点：固定原始 gbr_fast_current + xgboost_price。
-      # 所有调参 GBR 都必须先超过这个锚点，才有继续提交/组合的价值。
+      # 076 的显式 052 锚点：原始 gbr_fast_current + 原始 xgboost_price。
       - name: blend_gbr_xgb_equal_052
         enabled: true
         model_names: [gbr_fast_current, xgboost_price]
         weights: [0.5, 0.5]
 
-      # 075 / ML-G1：只调整 GBR 容量，XGBoost 固定为 052 参数。
-      - name: blend_gbr_g1_120_d3_xgb_equal
+      # 076 / ML-X1：只调整 XGBoost，GBR 固定为 052 原始参数。
+      - name: blend_gbr_xgb_x1_conservative_equal
         enabled: true
+        model_names: [gbr_fast_current, xgboost_x1_conservative]
+        weights: [0.5, 0.5]
+
+      # 075 / ML-G1 已完成：调参 GBR 融合没有超过 052，默认关闭。
+      - name: blend_gbr_g1_120_d3_xgb_equal
+        enabled: false
         model_names: [gbr_g1_120_d3, xgboost_price]
         weights: [0.5, 0.5]
       - name: blend_gbr_g1_160_d3_xgb_equal
-        enabled: true
+        enabled: false
         model_names: [gbr_g1_160_d3, xgboost_price]
         weights: [0.5, 0.5]
       - name: blend_gbr_g1_240_d3_xgb_equal
-        enabled: true
+        enabled: false
         model_names: [gbr_g1_240_d3, xgboost_price]
         weights: [0.5, 0.5]
       - name: blend_gbr_g1_160_d4_reg_xgb_equal
-        enabled: true
+        enabled: false
         model_names: [gbr_g1_160_d4_reg, xgboost_price]
         weights: [0.5, 0.5]
 
@@ -646,7 +648,7 @@ models:
   # 这些变体只和固定 xgboost_price 做显式融合，不参与动态 top2/top3。
   - name: gbr_g1_120_d3
     class_key: gradient_boosting
-    enabled: true
+    enabled: false
     params:
       n_estimators: 120
       learning_rate: 0.04
@@ -655,7 +657,7 @@ models:
 
   - name: gbr_g1_160_d3
     class_key: gradient_boosting
-    enabled: true
+    enabled: false
     params:
       n_estimators: 160
       learning_rate: 0.035
@@ -664,7 +666,7 @@ models:
 
   - name: gbr_g1_240_d3
     class_key: gradient_boosting
-    enabled: true
+    enabled: false
     params:
       n_estimators: 240
       learning_rate: 0.025
@@ -673,7 +675,7 @@ models:
 
   - name: gbr_g1_160_d4_reg
     class_key: gradient_boosting
-    enabled: true
+    enabled: false
     params:
       n_estimators: 160
       learning_rate: 0.03
@@ -809,6 +811,25 @@ models:
       learning_rate: 0.025
       max_depth: 4
       min_child_weight: 8
+      subsample: 0.85
+      colsample_bytree: 0.85
+      reg_alpha: 0.05
+      reg_lambda: 1.0
+      random_state: 42
+      n_jobs: -1
+      tree_method: hist
+      eval_metric: rmse
+      verbosity: 0
+
+  - name: xgboost_x1_conservative
+    class_key: xgboost
+    enabled: true
+    params:
+      objective: reg:squarederror
+      n_estimators: 1200
+      learning_rate: 0.02
+      max_depth: 3
+      min_child_weight: 12
       subsample: 0.85
       colsample_bytree: 0.85
       reg_alpha: 0.05

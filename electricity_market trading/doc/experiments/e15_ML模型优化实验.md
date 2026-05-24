@@ -339,11 +339,76 @@ custom_blends:
 2. 如果 `blend_gbr_xgb_equal_052` 或新的等权融合线上超过 5456，保留该 GBR 参数进入 077。
 3. 如果线上低于 052，恢复原始 `n_estimators=80, learning_rate=0.05, max_depth=3`。
 
+### 4.2.1 075 / ML-G1 结果
+
+实验目录：
+
+```text
+outputs/submissions/experiment_075_20260525_064823
+```
+
+提交状态：
+
+```text
+未提交；不建议提交。
+```
+
+本次输出：
+
+```text
+output.csv 与 experiment_052/output.csv 完全一致
+```
+
+模型选择结果：
+
+| rank | candidate | val_profit | rmse | mae | trade_days | negative_days |
+|---:|---|---:|---:|---:|---:|---:|
+| 1 | `blend_gbr_xgb_equal_052` | 14885.183743 | 0.895449 | 0.574928 | 56 | 0 |
+| 2 | `blend_gbr_g1_160_d3_xgb_equal` | 14787.645575 | 0.893622 | 0.576234 | 56 | 0 |
+| 3 | `blend_gbr_g1_120_d3_xgb_equal` | 14766.700227 | 0.894087 | 0.577114 | 56 | 0 |
+| 4 | `gbr_g1_160_d4_reg` | 14468.626734 | 0.910343 | 0.561096 | 56 | 0 |
+| 5 | `blend_gbr_g1_160_d4_reg_xgb_equal` | 14372.053314 | 0.892199 | 0.574443 | 56 | 0 |
+| 6 | `gbr_fast_current` | 14332.961308 | 0.928600 | 0.565775 | 56 | 0 |
+| 7 | `gbr_g1_160_d3` | 14297.844527 | 0.918102 | 0.564952 | 56 | 0 |
+| 8 | `gbr_g1_120_d3` | 14169.977471 | 0.918670 | 0.567091 | 56 | 0 |
+| 9 | `xgboost_price` | 14164.669198 | 0.901561 | 0.597394 | 56 | 0 |
+| 10 | `blend_gbr_g1_240_d3_xgb_equal` | 14069.319694 | 0.896154 | 0.579856 | 56 | 0 |
+| 11 | `gbr_g1_240_d3` | 13806.620331 | 0.919049 | 0.571715 | 56 | 0 |
+
+相对 052 锚点：
+
+```text
+最佳调参融合 gbr_g1_160_d3 + xgboost: -97.538168 / day
+最佳调参单模型 gbr_g1_160_d4_reg:    +135.665426 / day vs 原始 gbr_fast_current
+但其与 XGBoost 融合后:              -513.130429 / day vs 052
+```
+
+结论：
+
+1. 增加 GBR 容量没有超过 052。
+2. `gbr_g1_160_d4_reg` 单模型比原始 `gbr_fast_current` 更强，但它与 XGBoost 的互补性明显变差。
+3. `gbr_g1_160_d3` / `gbr_g1_120_d3` 的融合接近但仍低于 052，且输出主文件已经回退为 052 完全重复。
+4. 不建议提交 075。
+5. GBR 容量路线基本收口；下一步如果继续 e15，应执行 076 / ML-X1，测试 XGBoost 保守化，而不是继续加大 GBR。
+
 ### 4.3 076 / ML-X1：XGBoost 保守化调整
 
 目标：
 
 降低 XGBoost 过拟合风险，测试更浅、更稳的 XGBoost 是否提升线上泛化。
+
+是否使用 075 中更强的 GBR 参数：
+
+```text
+不使用。
+```
+
+原因：
+
+1. 075 中 `gbr_g1_160_d4_reg` 单模型确实强于原始 `gbr_fast_current`，但与 XGBoost 融合后明显低于 052。
+2. 052 的优势来自 `gbr_fast_current` 和 `xgboost_price` 的误差互补，不是单模型收益最高。
+3. 076 的实验目标是单独判断 XGBoost 保守化是否改善互补性，因此必须固定原始 `gbr_fast_current`。
+4. 如果 076 出现正信号，再在 077 小合集里考虑是否组合 `gbr_g1_160_d4_reg`。
 
 建议配置：
 
@@ -374,6 +439,21 @@ gbr_fast_current:
   n_estimators: 80
   learning_rate: 0.05
   max_depth: 3
+```
+
+076 实际显式融合候选：
+
+```yaml
+custom_blends:
+  - name: blend_gbr_xgb_equal_052
+    enabled: true
+    model_names: [gbr_fast_current, xgboost_price]
+    weights: [0.5, 0.5]
+
+  - name: blend_gbr_xgb_x1_conservative_equal
+    enabled: true
+    model_names: [gbr_fast_current, xgboost_x1_conservative]
+    weights: [0.5, 0.5]
 ```
 
 判断标准：

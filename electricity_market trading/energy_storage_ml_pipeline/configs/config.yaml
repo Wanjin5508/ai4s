@@ -594,13 +594,16 @@ risk_control:
 # e16 深度学习日级决策建模
 # ============================================================
 daily_decision:
-  # 077 / DL-D1：不再让深度模型预测 96 点价格，而是学习“今天是否值得交易”。
+  # 078 / DL-D1b：不再让深度模型预测 96 点价格，而是学习“今天是否值得交易”。
+  # 077 使用 trade_profit_floor=500，训练正样本率达到 99%+，分类任务退化为
+  # “几乎每天交易”。078 改为训练集 oracle_profit 分位数标签，让模型真正看到
+  # 低价值交易日样本。
   # 当前配置只在 052 price-only 策略输出前增加日级 trade gate：
   # 1. price backbone 仍固定为 blend_gbr_xgb_equal_052；
   # 2. DailyDecisionMLP 只决定是否过滤低置信交易日；
   # 3. 不改变 052 已验证有效的充放电窗口选择。
   enabled: true
-  experiment: DL-D1
+  experiment: DL-D1b
   mode: trade_gate  # trade_gate / period_gate / candidate_score
   base_backbone: blend_gbr_xgb_equal_052
   # 训练 daily gate 时，价格诊断特征必须尽量模拟 valid/test 的 out-of-sample 状态。
@@ -609,10 +612,11 @@ daily_decision:
   use_oof_train_price_predictions: true
 
   label:
-    # 使用真实训练日 oracle 最优收益构造交易标签：
-    # label_trade = int(oracle_profit > trade_profit_floor)。
+    # 使用真实训练日 oracle 最优收益构造交易标签。
+    # 078 使用分位数阈值：label_trade = oracle_profit > q30(oracle_profit)。
+    # 这会把训练集中约 30% 的低价值日标为负样本，修复 077 全正样本问题。
     trade_profit_floor: 500.0
-    use_profit_quantile: false
+    use_profit_quantile: true
     trade_profit_quantile: 0.30
     period_bins: [0, 32, 64, 96]
 
@@ -646,9 +650,9 @@ daily_decision:
     profit_aux: 0.10
 
   selection:
-    threshold_grid: [0.30, 0.35, 0.40, 0.45, 0.50, 0.55, 0.60, 0.65, 0.70]
+    threshold_grid: [0.25, 0.30, 0.35, 0.40, 0.45, 0.50, 0.55, 0.60, 0.65, 0.70, 0.75, 0.80]
     min_validation_gain: 100.0
-    max_trade_day_drop_ratio: 0.30
+    max_trade_day_drop_ratio: 0.35
 
   period_gate:
     require_charge_agreement: false

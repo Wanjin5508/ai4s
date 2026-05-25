@@ -671,18 +671,20 @@ daily_decision:
     period_disagreement_penalty: 0.90
 
 # ============================================================
-# LOW-A：低价/高价区间概率辅助 WS-B 窗口替换
+# LOW-B：日内相对低价/高价区间概率辅助 WS-B 窗口替换
 # ============================================================
 window_decision:
-  # LOW-A 不重训新的价格曲线，也不启用 v3 的大候选池收益回归 rerank。
-  # 它先用训练集真实价格构造低价/负价/高价/尖峰标签，再用 OOF 分类器生成
-  # price_regime_*_prob 概率列，作为 charge/discharge 窗口统计特征进入 WS-B。
+  # LOW-B 不重训新的价格曲线，也不启用 v3 的大候选池收益回归 rerank。
+  # 它先用训练集真实价格构造“每天内部低分位/高分位”标签，再用 OOF 分类器生成
+  # price_regime_daily_*_prob 概率列，作为 charge/discharge 窗口统计特征进入 WS-B。
+  # 相比 LOW-A 的全局阈值，LOW-B 更贴近储能套利问题：每个交易日都要在当天
+  # 96 点价格序列内部寻找相对低价充电窗口和相对高价放电窗口。
   # 它只回答一个更贴近线上收益的问题：
   # “052 price-only 已经选出 rank1 窗口后，某个候选窗口是否值得替换它？”
   # 若验证集没有明确增益，则主 output.csv 自动回退到 price-only，
   # 另保留 output_window_decision.csv 供人工复盘。
   enabled: true
-  experiment: LOW-A
+  experiment: LOW-B
   mode: candidate_classifier
   base_backbone: blend_gbr_xgb_equal_052
 
@@ -702,11 +704,14 @@ window_decision:
     enabled: true
     use_oof_train_probabilities: true
     oof_folds: 5
-    labels: [low, negative, high, spike]
-    # 手工规则 / 阈值：
-    # - low/high 用训练集分位数定义，适应不同月份价格水平；
-    # - negative 用绝对 0 元阈值，直接标记负价点；
-    # - spike 用日内相邻点绝对跳变的训练分位数，捕捉尖峰/突变。
+    labels: [daily_low, daily_high]
+    # LOW-B 规则：
+    # - daily_low 标记每天内部价格最低的一段，用于辅助识别充电窗口；
+    # - daily_high 标记每天内部价格最高的一段，用于辅助识别放电窗口。
+    # 保留 LOW-A 的全局阈值参数是为了复现实验，但本轮 labels 不包含
+    # low/negative/high/spike，因此这些参数不会参与特征生成。
+    daily_low_quantile: 0.20
+    daily_high_quantile: 0.80
     low_price_threshold: null
     high_price_threshold: null
     low_quantile: 0.15

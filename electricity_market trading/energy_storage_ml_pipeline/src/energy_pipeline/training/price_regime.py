@@ -35,13 +35,15 @@ class PriceRegimeFeatureResult:
 
 
 class PriceRegimeFeatureBuilder:
-    """Build low/high/negative/spike price regime probabilities.
+    """Build price regime probabilities for strategy-layer features.
 
     Labels are defined from true price only on the training side:
     - low: price <= train low quantile or configured absolute threshold;
     - negative: price < configured negative threshold, usually 0;
     - high: price >= train high quantile or configured absolute threshold;
     - spike: within-day absolute price change above a train quantile.
+    - daily_low: price is in the low quantile within that day;
+    - daily_high: price is in the high quantile within that day.
 
     The true labels are never attached to validation/test frames.  Only
     predicted probabilities are appended to all frames.
@@ -166,9 +168,68 @@ class PriceRegimeFeatureBuilder:
                 labels[self._label_col(name)] = (prices >= thresholds["high_price_threshold"]).astype(int).to_numpy()
             elif name == "spike":
                 labels[self._label_col(name)] = (abs_diff >= thresholds["spike_abs_diff_threshold"]).astype(int).to_numpy()
+            elif name == "daily_low":
+                labels[self._label_col(name)] = self._daily_quantile_label(
+                    frame=frame,
+                    prices=prices,
+                    quantile=float(get_config(
+                        self.config,
+                        "window_decision.price_regime_features.daily_low_quantile",
+                        0.20,
+                    )),
+                    side="low",
+                )
+            elif name == "daily_high":
+                labels[self._label_col(name)] = self._daily_quantile_label(
+                    frame=frame,
+                    prices=prices,
+                    quantile=float(get_config(
+                        self.config,
+                        "window_decision.price_regime_features.daily_high_quantile",
+                        0.80,
+                    )),
+                    side="high",
+                )
             else:
                 raise ValueError(f"未知 price regime label: {name}")
         return pd.DataFrame(labels, index=np.arange(len(prices)))
+
+    def _daily_quantile_label(
+        self,
+        frame: pd.DataFrame,
+        prices: pd.Series,
+        quantile: float,
+        side: str,
+    ) -> np.ndarray:
+        """Label relative low/high intervals inside each complete day.
+
+        LOW-A used global thresholds and collapsed low price into roughly
+        zero/negative price.  Storage arbitrage, however, searches daily charge
+        and discharge windows.  LOW-B therefore marks the bottom/top portion
+        inside every day, making the auxiliary task align with the submission
+        strategy's within-day ranking problem.
+        """
+        datetime_col = self.config.data.datetime_col
+        helper = pd.DataFrame(
+            {
+                "dt": pd.to_datetime(frame[datetime_col]).to_numpy(),
+                "price": np.asarray(prices, dtype=float),
+            }
+        )
+        helper["date"] = helper["dt"].dt.date
+        labels = np.zeros(len(helper), dtype=int)
+        for _, group in helper.groupby("date", sort=False):
+            idx = group.index.to_numpy()
+            if len(idx) == 0:
+                continue
+            q = float(group["price"].quantile(float(quantile)))
+            if side == "low":
+                labels[idx] = (group["price"].to_numpy(dtype=float) <= q).astype(int)
+            elif side == "high":
+                labels[idx] = (group["price"].to_numpy(dtype=float) >= q).astype(int)
+            else:
+                raise ValueError(f"未知 daily quantile side: {side}")
+        return labels
 
     def _within_day_abs_diff(self, frame: pd.DataFrame, prices: pd.Series) -> pd.Series:
         datetime_col = self.config.data.datetime_col

@@ -769,6 +769,12 @@ class WindowDecisionSelector:
             "discharge_price_regime_spike_prob_max",
             "diff_price_regime_low_prob_mean",
             "diff_price_regime_high_prob_mean",
+            "charge_price_regime_daily_low_prob_mean",
+            "charge_price_regime_daily_low_prob_max",
+            "discharge_price_regime_daily_high_prob_mean",
+            "discharge_price_regime_daily_high_prob_max",
+            "diff_price_regime_daily_low_prob_mean",
+            "diff_price_regime_daily_high_prob_mean",
         ]
         cols = [c for c in preferred if c in candidates.columns]
         return candidates[cols].copy()

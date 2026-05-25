@@ -160,6 +160,20 @@ feature_engineering:
     # 联络线相对攻略竞价空间的有符号比例，避免只看绝对加减量。
     include_tie_bidding_ratio: true
 
+  calendar_regime_features:
+    # 090 / CAL-FE-A：把 CAL-A 发现的纯日期 regime 写入价格模型特征。
+    # 089 显示验证日没有需要直接跳过的负收益日，因此不做策略过滤；
+    # 日期结构只作为上下文输入，由树模型自行学习月初/月末、年初、周内等价格形态。
+    enabled: true
+    month_start_window_days: 3
+    month_end_window_days: 3
+    include_month_start_end: true
+    include_week_of_month: true
+    include_day_bucket_7d: true
+    include_days_from_year_start: true
+    include_composite_ids: true
+    include_peak_interactions: true
+
   market_derived_features:
     # M2-only / 052：电力市场派生特征总开关。本轮只验证日内 ramp 压力特征。
     enabled: true
@@ -598,12 +612,12 @@ risk_control:
 # 089 / CAL-A：日期 regime 诊断，不改变提交
 # ============================================================
 calendar_regime:
-  # CAL-A 只导出 reports/calendar_regime_*.csv/json，不训练新模型，不改 output.csv。
+  # CAL-FE-A 会继续导出 reports/calendar_regime_*.csv/json 作为诊断；
+  # 真正改变模型的是 feature_engineering.calendar_regime_features。
   # 当前只使用日期本身可推导的字段，避免引入官方节假日/调休表等外部数据。
-  # 目的：先判断 052 price-only 的收益、regret 和置信度是否存在明显日期分层；
-  # 若某些纯日期 regime 明显弱，再进入 CAL-B 的日级 gate。
+  # 目的：验证纯日期 regime 作为价格模型特征是否优于策略过滤。
   enabled: true
-  experiment: CAL-A
+  experiment: CAL-FE-A
   pure_date_only: true
   min_group_days: 2
   top_n: 20

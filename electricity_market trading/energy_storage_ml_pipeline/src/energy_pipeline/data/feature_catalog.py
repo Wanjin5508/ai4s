@@ -200,6 +200,23 @@ def feature_group(feature: str) -> str:
     }:
         return "raw_boundary"
     if feature in {
+        "is_month_start",
+        "is_month_end",
+        "days_to_month_end",
+        "week_of_month",
+        "day_bucket_7d_id",
+        "days_from_year_start",
+        "days_from_year_start_bucket_id",
+        "month_dayofweek_id",
+        "month_weekend_id",
+        "week_of_month_dayofweek_id",
+        "day_bucket_7d_weekend_id",
+        "month_start_x_peak_hour",
+        "month_end_x_peak_hour",
+        "weekend_x_peak_hour",
+    }:
+        return "calendar_regime"
+    if feature in {
         "hour",
         "minute",
         "dayofweek",
@@ -237,12 +254,13 @@ def feature_priority(feature: str) -> int:
         "physical_cleaning": 8,
         "weather_load": 9,
         "time": 10,
-        "market_regime": 11,
-        "market_ramp": 12,
-        "weather_forecast_deviation": 13,
-        "weather_wind_physics": 14,
-        "weather_wind_direction": 15,
-        "weather_pv_effective": 16,
+        "calendar_regime": 11,
+        "market_regime": 12,
+        "market_ramp": 13,
+        "weather_forecast_deviation": 14,
+        "weather_wind_physics": 15,
+        "weather_wind_direction": 16,
+        "weather_pv_effective": 17,
     }
     return order.get(feature_group(feature), 99)
 

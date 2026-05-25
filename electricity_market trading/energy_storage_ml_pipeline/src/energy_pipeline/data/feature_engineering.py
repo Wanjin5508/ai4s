@@ -49,12 +49,13 @@ class FeatureEngineer:
         datetime_col = self.config.data.datetime_col
 
         df[datetime_col] = pd.to_datetime(df[datetime_col])
+        dt = df[datetime_col]
 
-        df["hour"] = df[datetime_col].dt.hour
-        df["minute"] = df[datetime_col].dt.minute
-        df["dayofweek"] = df[datetime_col].dt.dayofweek
-        df["month"] = df[datetime_col].dt.month
-        df["day"] = df[datetime_col].dt.day
+        df["hour"] = dt.dt.hour
+        df["minute"] = dt.dt.minute
+        df["dayofweek"] = dt.dt.dayofweek
+        df["month"] = dt.dt.month
+        df["day"] = dt.dt.day
         df["is_weekend"] = (df["dayofweek"] >= 5).astype(int)
 
         # 15 分钟分辨率下，一天 96 个点。
@@ -72,7 +73,79 @@ class FeatureEngineer:
         df["is_evening_peak"] = df["hour"].between(17, 21).astype(int)
         df["is_peak_hour"] = ((df["is_morning_peak"] == 1) | (df["is_evening_peak"] == 1)).astype(int)
 
+        if self._calendar_regime_features_enabled():
+            df = self.add_calendar_regime_features(df)
+
         return df
+
+    @staticmethod
+    def _bucket_days_from_year_start(days: pd.Series) -> pd.Series:
+        bins = [-1, 2, 6, 13, 20, 30, 44, 59, 89, 366]
+        labels = list(range(len(bins) - 1))
+        return pd.cut(days.astype(int), bins=bins, labels=labels).astype(float).fillna(len(labels) - 1)
+
+    def add_calendar_regime_features(self, df: pd.DataFrame) -> pd.DataFrame:
+        """构造纯日期 regime 特征。
+
+        CAL-A 诊断显示，052 price-only 的收益和 regret 在月初/月末、周内、
+        月内第几周等日期分层上存在差异，但所有验证日仍为正收益，因此不适合
+        直接做 no-trade gate。CAL-FE-A 将这些纯日期 regime 作为价格模型输入，
+        让价格模型自行学习这些日期结构对 96 点价格曲线的影响。
+
+        这些特征只依赖 `times`，不使用真实价格、官方节假日表或外部调休数据：
+        - is_month_start / is_month_end: 月初/月末窗口；
+        - week_of_month / day_bucket_7d_id: 月内粗分段；
+        - days_from_year_start / days_from_year_start_bucket_id: 测试集 1-2 月相对年初位置；
+        - *_id composite features: CAL-A 中观察到的纯日期组合 regime。
+
+        默认不进入模型，必须通过
+        `feature_engineering.calendar_regime_features.enabled=true` 显式打开。
+        """
+        output = df.copy()
+        datetime_col = self.config.data.datetime_col
+        dt = pd.to_datetime(output[datetime_col])
+        month_start_window = int(get_config(
+            self.config,
+            "feature_engineering.calendar_regime_features.month_start_window_days",
+            3,
+        ))
+        month_end_window = int(get_config(
+            self.config,
+            "feature_engineering.calendar_regime_features.month_end_window_days",
+            3,
+        ))
+
+        day = dt.dt.day.astype(int)
+        month_start = dt.dt.to_period("M").dt.to_timestamp()
+        month_end = month_start + pd.offsets.MonthEnd(0)
+        year_start = pd.to_datetime(dt.dt.year.astype(str) + "-01-01")
+        days_to_month_end = (month_end.dt.normalize() - dt.dt.normalize()).dt.days.astype(int)
+        days_from_year_start = (dt.dt.normalize() - year_start.dt.normalize()).dt.days.astype(int)
+
+        output["is_month_start"] = (day <= month_start_window).astype(int)
+        output["is_month_end"] = (days_to_month_end < month_end_window).astype(int)
+        output["week_of_month"] = ((day - 1) // 7 + 1).astype(int)
+        output["day_bucket_7d_id"] = ((day - 1) // 7).clip(lower=0, upper=4).astype(int)
+        output["days_to_month_end"] = days_to_month_end
+        output["days_from_year_start"] = days_from_year_start
+        output["days_from_year_start_bucket_id"] = self._bucket_days_from_year_start(days_from_year_start).astype(int)
+
+        if bool(get_config(self.config, "feature_engineering.calendar_regime_features.include_composite_ids", True)):
+            output["month_dayofweek_id"] = (output["month"].astype(int) * 10 + output["dayofweek"].astype(int)).astype(int)
+            output["month_weekend_id"] = (output["month"].astype(int) * 2 + output["is_weekend"].astype(int)).astype(int)
+            output["week_of_month_dayofweek_id"] = (
+                output["week_of_month"].astype(int) * 10 + output["dayofweek"].astype(int)
+            ).astype(int)
+            output["day_bucket_7d_weekend_id"] = (
+                output["day_bucket_7d_id"].astype(int) * 2 + output["is_weekend"].astype(int)
+            ).astype(int)
+
+        if bool(get_config(self.config, "feature_engineering.calendar_regime_features.include_peak_interactions", True)):
+            output["month_start_x_peak_hour"] = output["is_month_start"].astype(int) * output["is_peak_hour"].astype(int)
+            output["month_end_x_peak_hour"] = output["is_month_end"].astype(int) * output["is_peak_hour"].astype(int)
+            output["weekend_x_peak_hour"] = output["is_weekend"].astype(int) * output["is_peak_hour"].astype(int)
+
+        return output
 
     # =========================
     # 电力系统供需结构特征
@@ -914,6 +987,7 @@ class FeatureEngineer:
             "is_evening_peak",
             "is_peak_hour",
         ]
+        time_features.extend(self._get_calendar_regime_feature_names())
 
         system_features = [
             "net_load_pred",
@@ -1033,6 +1107,49 @@ class FeatureEngineer:
             raise ValueError(f"模型特征中不允许包含这些列: {bad_features}")
 
         return apply_feature_selection(features, self.config)
+
+    def _calendar_regime_features_enabled(self) -> bool:
+        """是否将纯日期 regime 作为价格模型特征。
+
+        089 / CAL-A 证明日期 regime 更适合作为价格模型的上下文输入，而不是
+        直接做日级 no-trade 过滤。这里默认关闭，只有配置文件显式打开时才改变
+        特征空间，确保历史实验可复现。
+        """
+        return bool(get_config(self.config, "feature_engineering.calendar_regime_features.enabled", False))
+
+    def _get_calendar_regime_feature_names(self) -> list[str]:
+        """返回 YAML 控制的纯日期 regime 特征名。"""
+        if not self._calendar_regime_features_enabled():
+            return []
+
+        cfg_path = "feature_engineering.calendar_regime_features"
+        names: list[str] = []
+        if bool(get_config(self.config, f"{cfg_path}.include_month_start_end", True)):
+            names.extend(["is_month_start", "is_month_end", "days_to_month_end"])
+        if bool(get_config(self.config, f"{cfg_path}.include_week_of_month", True)):
+            names.append("week_of_month")
+        if bool(get_config(self.config, f"{cfg_path}.include_day_bucket_7d", True)):
+            names.append("day_bucket_7d_id")
+        if bool(get_config(self.config, f"{cfg_path}.include_days_from_year_start", True)):
+            names.extend(["days_from_year_start", "days_from_year_start_bucket_id"])
+        if bool(get_config(self.config, f"{cfg_path}.include_composite_ids", True)):
+            names.extend(
+                [
+                    "month_dayofweek_id",
+                    "month_weekend_id",
+                    "week_of_month_dayofweek_id",
+                    "day_bucket_7d_weekend_id",
+                ]
+            )
+        if bool(get_config(self.config, f"{cfg_path}.include_peak_interactions", True)):
+            names.extend(
+                [
+                    "month_start_x_peak_hour",
+                    "month_end_x_peak_hour",
+                    "weekend_x_peak_hour",
+                ]
+            )
+        return names
 
     def _market_derived_features_enabled(self) -> bool:
         """是否启用电力市场派生特征。

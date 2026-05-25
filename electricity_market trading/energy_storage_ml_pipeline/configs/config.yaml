@@ -608,15 +608,17 @@ risk_control:
   enabled: true
 
 # ============================================================
-# 092 / HOL-T-B：只覆盖元旦 3 天 + 春节 7 天核心假期
+# 093 / HOL-S1：节假日相似日模板检索，加权 z-score 欧氏距离
 # ============================================================
 holiday_template_strategy:
   # 不用 ML/DL 预测元旦/春节价格，而是在 2025 对应真实价格区间上搜索
-  # 充放电窗口模板，再平移到 2026 测试集节假日日期。该模块只覆盖 power，
+  # 充放电窗口模板。HOL-S 系列不再按日期偏移硬复制，而是用测试日的
+  # 供需/气象特征在历史节假日模板池中检索相似日。该模块只覆盖 power，
   # 不修改价格模型，也不新增日期模型特征。
   enabled: true
-  experiment: HOL-T-B
+  experiment: HOL-S1-weighted-euclidean
   apply_to_main: true
+  selection_mode: similar_day   # offset_day / segment_profile / similar_day
   template_mode: offset_day      # offset_day / segment_profile
   fallback_mode: segment_profile # 训练日不完整时使用该段平均 profile 模板
   overlap_policy: error          # error / later_overrides
@@ -631,11 +633,68 @@ holiday_template_strategy:
       train_range: [2025-01-28, 2025-02-03]
       test_range: [2026-02-16, 2026-02-22]
 
+  similarity:
+    # HOL-S1: weighted_euclidean
+    # HOL-S2: zscore_euclidean
+    # HOL-S3: weighted_manhattan
+    # HOL-S4: dtw_curve
+    # HOL-S5: profit_rescore
+    method: weighted_euclidean
+    min_feature_count: 6
+
+    # 低维日级相似特征。缺失列会自动跳过，避免天气配置变化导致实验不可运行。
+    # 权重体现业务优先级：供需/竞价空间 > 新能源预测 > 气象。
+    daily_features:
+      - column: net_load_pred
+        stats: [mean, max, min, range, ramp_abs_max]
+        weight: 2.0
+      - column: bidding_space_pred
+        stats: [mean, max, min, range, ramp_abs_max]
+        weight: 2.0
+      - column: 风光总加预测值
+        stats: [mean, max, min, range, ramp_abs_max]
+        weight: 1.5
+      - column: 风电预测值
+        stats: [mean, max, range, ramp_abs_max]
+        weight: 1.5
+      - column: 光伏预测值
+        stats: [mean, max, range]
+        weight: 1.3
+      - column: weather_renewable_wind_speed_weighted
+        stats: [mean, max, range]
+        weight: 1.0
+      - column: weather_renewable_pv_ghi_weighted
+        stats: [mean, max, range]
+        weight: 1.0
+      - column: weather_load_t2m_c_weighted
+        stats: [mean, max, min, range]
+        weight: 0.8
+
+    curve_features:
+      - column: net_load_pred
+        weight: 2.0
+      - column: bidding_space_pred
+        weight: 2.0
+      - column: 风光总加预测值
+        weight: 1.5
+      - column: weather_renewable_wind_speed_weighted
+        weight: 1.0
+      - column: weather_renewable_pv_ghi_weighted
+        weight: 1.0
+
+    dtw:
+      # 15 分钟曲线降采样到小时级，降低 DTW 对局部噪声和微小错位的敏感性。
+      downsample_step: 4
+
+    profit_rescore:
+      # score = candidate_predicted_profit - lambda_distance * distance
+      lambda_distance: 500.0
+
 # ============================================================
 # 089 / CAL-A：日期 regime 诊断，不改变提交
 # ============================================================
 calendar_regime:
-  # HOL-T-B 不需要导出纯日期 regime 诊断；保留该块仅用于复现实验 089/090。
+  # HOL-S 系列不需要导出纯日期 regime 诊断；保留该块仅用于复现实验 089/090。
   # 当前只使用日期本身可推导的字段，避免引入官方节假日/调休表等外部数据。
   enabled: false
   experiment: CAL-A

@@ -486,6 +486,7 @@ def run_profit_pipeline(config, algorithm: str) -> None:
         holiday_result = HolidayTemplateStrategy(config).fit_apply(
             train_frame=full_bundle.train_frame,
             base_submission=price_only_submission,
+            test_frame=full_bundle.test_frame,
         )
         exporter.export_dataframe(
             holiday_result.segment_report,
@@ -497,6 +498,12 @@ def run_profit_pipeline(config, algorithm: str) -> None:
             "reports",
             "holiday_template_day_report.csv",
         )
+        if holiday_result.candidate_report is not None:
+            exporter.export_dataframe(
+                holiday_result.candidate_report,
+                "reports",
+                "holiday_similarity_candidate_report.csv",
+            )
         exporter.export_json(
             holiday_result.summary,
             "reports",

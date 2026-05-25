@@ -30,6 +30,7 @@ class HolidayTemplateResult:
     submission: pd.DataFrame
     day_report: pd.DataFrame
     segment_report: pd.DataFrame
+    candidate_report: pd.DataFrame | None
     summary: dict[str, Any]
 
 
@@ -45,6 +46,9 @@ class HolidayTemplateStrategy:
       copy the same holiday-offset window to the test day.
     - ``segment_profile``: optimize one common window on the average profile of
       all complete train days in the segment.
+    - ``similar_day``: build a low-dimensional daily feature vector from
+      market/weather features, retrieve the most similar historical holiday
+      template, and optionally rescore templates by predicted test-day profit.
 
     ``offset_day`` is the default because it matches the idea of translating
     holiday-day patterns, while ``segment_profile`` is used as fallback for
@@ -66,13 +70,25 @@ class HolidayTemplateStrategy:
         self.fallback_mode = str(
             get_config(config, "holiday_template_strategy.fallback_mode", "segment_profile")
         ).strip().lower()
+        self.selection_mode = str(
+            get_config(config, "holiday_template_strategy.selection_mode", self.template_mode)
+        ).strip().lower()
+        self.similarity_method = str(
+            get_config(config, "holiday_template_strategy.similarity.method", "weighted_euclidean")
+        ).strip().lower()
 
-    def fit_apply(self, train_frame: pd.DataFrame, base_submission: pd.DataFrame) -> HolidayTemplateResult:
+    def fit_apply(
+        self,
+        train_frame: pd.DataFrame,
+        base_submission: pd.DataFrame,
+        test_frame: pd.DataFrame | None = None,
+    ) -> HolidayTemplateResult:
         segments = self._load_segments()
         if not segments:
             raise ValueError("holiday_template_strategy.enabled=true 但 segments 为空。")
 
         train = self._prepare_train_frame(train_frame)
+        test = self._prepare_test_frame(test_frame) if self.selection_mode == "similar_day" else None
         output = base_submission.copy()
         output[self.datetime_col] = pd.to_datetime(output[self.datetime_col])
         output = output.sort_values(self.datetime_col).reset_index(drop=True)
@@ -80,6 +96,7 @@ class HolidayTemplateStrategy:
 
         day_records: list[dict[str, Any]] = []
         segment_records: list[dict[str, Any]] = []
+        candidate_records: list[dict[str, Any]] = []
         overwritten_dates: set[date] = set()
         total_changed_rows = 0
 
@@ -89,6 +106,7 @@ class HolidayTemplateStrategy:
             templates = segment_result["templates"]
             train_dates = segment_result["train_dates"]
             segment_template = segment_result["segment_template"]
+            template_pool = segment_result["template_pool"]
             test_dates = self._date_range(segment["test_range"])
 
             for offset, test_date in enumerate(test_dates):
@@ -101,13 +119,28 @@ class HolidayTemplateStrategy:
                     if overlap_policy != "later_overrides":
                         raise ValueError(f"未知 holiday_template_strategy.overlap_policy: {overlap_policy}")
 
-                template = templates.get(offset)
-                if template is None:
-                    template = segment_template | {
-                        "source": "segment_profile_offset_overflow",
-                        "train_date": None,
-                        "offset": offset,
-                    }
+                if self.selection_mode == "similar_day":
+                    if test is None:
+                        raise ValueError("holiday_template_strategy.selection_mode=similar_day 需要传入 test_frame。")
+                    template, selection_candidates = self._select_similar_template(
+                        train=train,
+                        test=test,
+                        base_submission=output,
+                        segment=segment,
+                        template_pool=template_pool,
+                        segment_template=segment_template,
+                        test_date=test_date,
+                        offset=offset,
+                    )
+                    candidate_records.extend(selection_candidates)
+                else:
+                    template = templates.get(offset)
+                    if template is None:
+                        template = segment_template | {
+                            "source": "segment_profile_offset_overflow",
+                            "train_date": None,
+                            "offset": offset,
+                        }
 
                 day_mask = output["date_tmp"] == test_date
                 if int(day_mask.sum()) != self.points_per_day:
@@ -151,11 +184,14 @@ class HolidayTemplateStrategy:
         output = output.drop(columns=["date_tmp"])
         day_report = pd.DataFrame(day_records)
         segment_report = pd.DataFrame(segment_records)
+        candidate_report = pd.DataFrame(candidate_records) if candidate_records else None
         summary = {
             "enabled": True,
             "experiment": str(get_config(self.config, "holiday_template_strategy.experiment", "HOL-T-A")),
+            "selection_mode": self.selection_mode,
             "template_mode": self.template_mode,
             "fallback_mode": self.fallback_mode,
+            "similarity_method": self.similarity_method if self.selection_mode == "similar_day" else "",
             "segments": int(len(segments)),
             "overridden_days": int(day_report["applied"].sum()) if len(day_report) else 0,
             "changed_power_rows": int(total_changed_rows),
@@ -165,6 +201,7 @@ class HolidayTemplateStrategy:
             submission=output,
             day_report=day_report,
             segment_report=segment_report,
+            candidate_report=candidate_report,
             summary=summary,
         )
 
@@ -221,6 +258,7 @@ class HolidayTemplateStrategy:
             }
 
         templates: dict[int, dict[str, Any]] = {}
+        template_pool: list[dict[str, Any]] = []
         for offset, train_date in enumerate(train_dates):
             prices = complete_prices.get(train_date)
             if prices is None:
@@ -259,6 +297,7 @@ class HolidayTemplateStrategy:
                 "train_oracle_profit": float(oracle_profit),
                 "predicted_template_profit": float(oracle_profit),
             }
+            template_pool.append(templates[offset])
 
         segment_record = {
             "segment": segment["name"],
@@ -280,10 +319,12 @@ class HolidayTemplateStrategy:
             "segment_template_regret": float(
                 segment_template["train_oracle_profit"] - segment_template["train_actual_profit"]
             ),
+            "template_pool_days": int(len(template_pool)),
         }
         return {
             "train_dates": train_dates,
             "templates": templates,
+            "template_pool": template_pool,
             "segment_template": segment_template,
             "segment_record": segment_record,
         }
@@ -293,11 +334,22 @@ class HolidayTemplateStrategy:
         missing = [col for col in required if col not in train_frame.columns]
         if missing:
             raise KeyError(f"holiday_template_strategy 训练数据缺少列: {missing}")
-        train = train_frame[required].copy()
+        train = train_frame.copy()
         train[self.datetime_col] = pd.to_datetime(train[self.datetime_col])
         train = train.sort_values(self.datetime_col).reset_index(drop=True)
         train["date_tmp"] = train[self.datetime_col].dt.date
         return train
+
+    def _prepare_test_frame(self, test_frame: pd.DataFrame | None) -> pd.DataFrame:
+        if test_frame is None:
+            raise ValueError("holiday_template_strategy.similar_day 需要 full_bundle.test_frame。")
+        if self.datetime_col not in test_frame.columns:
+            raise KeyError(f"holiday_template_strategy 测试数据缺少时间列: {self.datetime_col}")
+        test = test_frame.copy()
+        test[self.datetime_col] = pd.to_datetime(test[self.datetime_col])
+        test = test.sort_values(self.datetime_col).reset_index(drop=True)
+        test["date_tmp"] = test[self.datetime_col].dt.date
+        return test
 
     def _prices_for_date(self, train: pd.DataFrame, target_date: date) -> np.ndarray | None:
         day = train[train["date_tmp"] == target_date]
@@ -353,6 +405,11 @@ class HolidayTemplateStrategy:
             "train_date": str(train_date) if train_date is not None else "",
             "test_date": str(test_date),
             "source": template.get("source", ""),
+            "similarity_method": template.get("similarity_method", ""),
+            "similarity_distance": float(template.get("similarity_distance", np.nan)),
+            "similarity_score": float(template.get("similarity_score", np.nan)),
+            "candidate_predicted_profit": float(template.get("candidate_predicted_profit", np.nan)),
+            "feature_count": int(template.get("feature_count", 0)),
             "charge_start": charge_start,
             "discharge_start": discharge_start,
             "charge_hour": self._slot_to_hour(charge_start),
@@ -374,6 +431,272 @@ class HolidayTemplateStrategy:
             if "name" not in segment or "train_range" not in segment or "test_range" not in segment:
                 raise ValueError(f"holiday_template_strategy segment 缺少 name/train_range/test_range: {segment}")
         return segments
+
+    def _select_similar_template(
+        self,
+        train: pd.DataFrame,
+        test: pd.DataFrame,
+        base_submission: pd.DataFrame,
+        segment: dict[str, Any],
+        template_pool: list[dict[str, Any]],
+        segment_template: dict[str, Any],
+        test_date: date,
+        offset: int,
+    ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+        if not template_pool:
+            template = segment_template | {
+                "source": "similar_day_fallback_segment_profile",
+                "train_date": None,
+                "offset": offset,
+                "similarity_method": self.similarity_method,
+            }
+            return template, []
+
+        feature_specs = self._similarity_feature_specs()
+        train_vectors: dict[date, pd.Series] = {}
+        weights: dict[str, float] = {}
+        for template in template_pool:
+            train_date = template.get("train_date")
+            if train_date is None:
+                continue
+            vec, vec_weights = self._daily_feature_vector(train, train_date, feature_specs)
+            if len(vec):
+                train_vectors[train_date] = vec
+                weights.update(vec_weights)
+        test_vec, test_weights = self._daily_feature_vector(test, test_date, feature_specs)
+        weights.update(test_weights)
+
+        common_features = set(test_vec.index)
+        for vec in train_vectors.values():
+            common_features &= set(vec.index)
+        min_feature_count = int(get_config(self.config, "holiday_template_strategy.similarity.min_feature_count", 4))
+        if len(common_features) < min_feature_count:
+            template = segment_template | {
+                "source": "similar_day_fallback_insufficient_features",
+                "train_date": None,
+                "offset": offset,
+                "similarity_method": self.similarity_method,
+                "feature_count": int(len(common_features)),
+            }
+            return template, []
+
+        feature_cols = sorted(common_features)
+        train_matrix = pd.DataFrame({k: v[feature_cols] for k, v in train_vectors.items()}).T.astype(float)
+        test_vector = test_vec[feature_cols].astype(float)
+        mean = train_matrix.mean(axis=0)
+        std = train_matrix.std(axis=0).replace(0.0, 1.0).fillna(1.0)
+        train_z = (train_matrix - mean) / std
+        test_z = (test_vector - mean) / std
+        weight_series = pd.Series({col: float(weights.get(col, 1.0)) for col in feature_cols}, dtype=float)
+        weight_series = weight_series.replace([np.inf, -np.inf], np.nan).fillna(1.0).clip(lower=0.0)
+        if float(weight_series.sum()) <= 0:
+            weight_series[:] = 1.0
+
+        candidate_records: list[dict[str, Any]] = []
+        best_template: dict[str, Any] | None = None
+        best_score = -np.inf
+        for template in template_pool:
+            train_date = template.get("train_date")
+            if train_date not in train_z.index:
+                continue
+            if self.similarity_method == "dtw_curve":
+                distance = self._dtw_curve_distance(train, test, train_date, test_date)
+            else:
+                distance = self._feature_distance(train_z.loc[train_date], test_z, weight_series)
+            predicted_profit = self._candidate_predicted_profit(base_submission, test_date, template)
+            if self.similarity_method == "profit_rescore":
+                lambda_distance = float(
+                    get_config(self.config, "holiday_template_strategy.similarity.profit_rescore.lambda_distance", 500.0)
+                )
+                score = float(predicted_profit) - lambda_distance * float(distance)
+            else:
+                score = -float(distance)
+
+            record = {
+                "segment": segment["name"],
+                "test_date": str(test_date),
+                "offset": int(offset),
+                "candidate_train_date": str(train_date),
+                "method": self.similarity_method,
+                "distance": float(distance),
+                "candidate_predicted_profit": float(predicted_profit),
+                "score": float(score),
+                "charge_start": int(template["charge_start"]),
+                "discharge_start": int(template["discharge_start"]),
+                "charge_hour": self._slot_to_hour(int(template["charge_start"])),
+                "discharge_hour": self._slot_to_hour(int(template["discharge_start"])),
+                "train_actual_profit": float(template.get("train_actual_profit", 0.0)),
+                "feature_count": int(len(feature_cols)),
+            }
+            candidate_records.append(record)
+            if score > best_score:
+                best_score = score
+                best_template = template | {
+                    "source": f"similar_day_{self.similarity_method}",
+                    "offset": offset,
+                    "similarity_method": self.similarity_method,
+                    "similarity_distance": float(distance),
+                    "similarity_score": float(score),
+                    "candidate_predicted_profit": float(predicted_profit),
+                    "feature_count": int(len(feature_cols)),
+                }
+
+        if best_template is None:
+            best_template = segment_template | {
+                "source": "similar_day_fallback_no_candidate",
+                "train_date": None,
+                "offset": offset,
+                "similarity_method": self.similarity_method,
+            }
+        return best_template, candidate_records
+
+    def _similarity_feature_specs(self) -> list[dict[str, Any]]:
+        raw_specs = get_config(self.config, "holiday_template_strategy.similarity.daily_features", [])
+        specs = namespace_to_dict(raw_specs)
+        if not isinstance(specs, list) or not specs:
+            raise ValueError("holiday_template_strategy.similarity.daily_features 必须是非空 list。")
+        return specs
+
+    def _daily_feature_vector(
+        self,
+        frame: pd.DataFrame,
+        target_date: date,
+        specs: list[dict[str, Any]],
+    ) -> tuple[pd.Series, dict[str, float]]:
+        day = frame[frame["date_tmp"] == target_date]
+        if len(day) != self.points_per_day:
+            return pd.Series(dtype=float), {}
+
+        values: dict[str, float] = {}
+        weights: dict[str, float] = {}
+        for spec in specs:
+            col = str(spec.get("column", "")).strip()
+            if not col or col not in day.columns:
+                continue
+            series = pd.to_numeric(day[col], errors="coerce")
+            if series.isna().all():
+                continue
+            stat_names = spec.get("stats", ["mean"])
+            if isinstance(stat_names, str):
+                stat_names = [stat_names]
+            weight = float(spec.get("weight", 1.0))
+            for stat in stat_names:
+                stat = str(stat)
+                feature_name = f"{col}__{stat}"
+                stat_value = self._daily_stat(series, stat)
+                if stat_value is None or not np.isfinite(stat_value):
+                    continue
+                values[feature_name] = float(stat_value)
+                weights[feature_name] = weight
+        return pd.Series(values, dtype=float), weights
+
+    @staticmethod
+    def _daily_stat(series: pd.Series, stat: str) -> float | None:
+        values = series.astype(float)
+        if stat == "mean":
+            return float(values.mean())
+        if stat == "max":
+            return float(values.max())
+        if stat == "min":
+            return float(values.min())
+        if stat == "std":
+            return float(values.std(ddof=0))
+        if stat == "range":
+            return float(values.max() - values.min())
+        if stat == "ramp_abs_max":
+            return float(values.diff().abs().max())
+        if stat == "ramp_mean_abs":
+            return float(values.diff().abs().mean())
+        if stat == "first":
+            return float(values.iloc[0])
+        if stat == "last":
+            return float(values.iloc[-1])
+        raise ValueError(f"未知 holiday similarity daily stat: {stat}")
+
+    def _feature_distance(self, train_z: pd.Series, test_z: pd.Series, weights: pd.Series) -> float:
+        diff = (train_z - test_z).astype(float)
+        if self.similarity_method in {"zscore_euclidean", "euclidean"}:
+            return float(np.sqrt(np.mean(np.square(diff.to_numpy(dtype=float)))))
+        if self.similarity_method == "weighted_euclidean":
+            numerator = float(np.sum(weights.to_numpy(dtype=float) * np.square(diff.to_numpy(dtype=float))))
+            denominator = float(np.sum(weights.to_numpy(dtype=float)))
+            return float(np.sqrt(numerator / max(denominator, 1e-12)))
+        if self.similarity_method in {"manhattan", "weighted_manhattan"}:
+            numerator = float(np.sum(weights.to_numpy(dtype=float) * np.abs(diff.to_numpy(dtype=float))))
+            denominator = float(np.sum(weights.to_numpy(dtype=float)))
+            return numerator / max(denominator, 1e-12)
+        if self.similarity_method == "profit_rescore":
+            numerator = float(np.sum(weights.to_numpy(dtype=float) * np.square(diff.to_numpy(dtype=float))))
+            denominator = float(np.sum(weights.to_numpy(dtype=float)))
+            return float(np.sqrt(numerator / max(denominator, 1e-12)))
+        if self.similarity_method == "cosine":
+            a = train_z.to_numpy(dtype=float)
+            b = test_z.to_numpy(dtype=float)
+            denom = float(np.linalg.norm(a) * np.linalg.norm(b))
+            if denom <= 1e-12:
+                return 1.0
+            return float(1.0 - np.dot(a, b) / denom)
+        raise ValueError(f"未知 holiday_template_strategy.similarity.method: {self.similarity_method}")
+
+    def _dtw_curve_distance(self, train: pd.DataFrame, test: pd.DataFrame, train_date: date, test_date: date) -> float:
+        raw_specs = get_config(self.config, "holiday_template_strategy.similarity.curve_features", [])
+        specs = namespace_to_dict(raw_specs)
+        if not isinstance(specs, list) or not specs:
+            raise ValueError("method=dtw_curve 需要配置 similarity.curve_features。")
+        downsample_step = int(get_config(self.config, "holiday_template_strategy.similarity.dtw.downsample_step", 4))
+        distances = []
+        weights = []
+        for spec in specs:
+            col = str(spec.get("column", "")).strip()
+            if not col or col not in train.columns or col not in test.columns:
+                continue
+            train_day = train[train["date_tmp"] == train_date]
+            test_day = test[test["date_tmp"] == test_date]
+            if len(train_day) != self.points_per_day or len(test_day) != self.points_per_day:
+                continue
+            train_values = pd.to_numeric(train_day[col], errors="coerce").to_numpy(dtype=float)
+            test_values = pd.to_numeric(test_day[col], errors="coerce").to_numpy(dtype=float)
+            if np.isnan(train_values).any() or np.isnan(test_values).any():
+                continue
+            if downsample_step > 1:
+                train_values = train_values[::downsample_step]
+                test_values = test_values[::downsample_step]
+            scale = float(np.nanstd(train_values))
+            if scale <= 1e-12:
+                scale = 1.0
+            distance = self._dtw_distance(train_values / scale, test_values / scale)
+            distances.append(distance)
+            weights.append(float(spec.get("weight", 1.0)))
+        if not distances:
+            return float("inf")
+        weights_arr = np.asarray(weights, dtype=float)
+        distances_arr = np.asarray(distances, dtype=float)
+        return float(np.sum(weights_arr * distances_arr) / max(float(np.sum(weights_arr)), 1e-12))
+
+    @staticmethod
+    def _dtw_distance(a: np.ndarray, b: np.ndarray) -> float:
+        n = len(a)
+        m = len(b)
+        dp = np.full((n + 1, m + 1), np.inf)
+        dp[0, 0] = 0.0
+        for i in range(1, n + 1):
+            for j in range(1, m + 1):
+                cost = abs(float(a[i - 1]) - float(b[j - 1]))
+                dp[i, j] = cost + min(dp[i - 1, j], dp[i, j - 1], dp[i - 1, j - 1])
+        return float(dp[n, m] / max(n + m, 1))
+
+    def _candidate_predicted_profit(
+        self,
+        base_submission: pd.DataFrame,
+        test_date: date,
+        template: dict[str, Any],
+    ) -> float:
+        day = base_submission[base_submission["date_tmp"] == test_date]
+        if len(day) != self.points_per_day:
+            return 0.0
+        price = pd.to_numeric(day["实时价格"], errors="coerce").to_numpy(dtype=float)
+        power = self._power_from_template(template)
+        return float(np.sum(price * power))
 
     @staticmethod
     def _date_range(value) -> list[date]:

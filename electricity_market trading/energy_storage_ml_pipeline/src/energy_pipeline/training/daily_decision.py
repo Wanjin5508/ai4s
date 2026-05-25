@@ -100,7 +100,8 @@ class _DailyDecisionMLP:
         y_trade = labels["label_trade"].to_numpy(dtype=np.float32)
         y_charge = labels["label_charge_period"].to_numpy(dtype=np.int64)
         y_discharge = labels["label_discharge_period"].to_numpy(dtype=np.int64)
-        y_profit = labels["oracle_profit"].to_numpy(dtype=np.float32)
+        profit_target_col = "label_profit_target" if "label_profit_target" in labels.columns else "oracle_profit"
+        y_profit = labels[profit_target_col].to_numpy(dtype=np.float32)
         self.profit_mean_ = float(np.mean(y_profit))
         self.profit_std_ = float(np.std(y_profit))
         if self.profit_std_ < 1e-6:
@@ -346,8 +347,18 @@ class DailyDecisionGate:
         price-only submission.
         """
         self._validate_mode()
-        train_daily = self._build_daily_supervised_frame(dataset.train_frame, train_price_pred, require_target=True)
-        valid_daily = self._build_daily_supervised_frame(dataset.valid_frame, valid_price_pred, require_target=True)
+        train_daily = self._build_daily_supervised_frame(
+            dataset.train_frame,
+            train_price_pred,
+            require_target=True,
+            price_threshold=price_threshold,
+        )
+        valid_daily = self._build_daily_supervised_frame(
+            dataset.valid_frame,
+            valid_price_pred,
+            require_target=True,
+            price_threshold=price_threshold,
+        )
 
         model = self._fit_model(train_daily)
         valid_pred = self._attach_predictions(valid_daily, model.predict(valid_daily.features))
@@ -379,8 +390,18 @@ class DailyDecisionGate:
             applied_to_main,
         )
 
-        full_daily = self._build_daily_supervised_frame(full_bundle.train_frame, full_train_price_pred, require_target=True)
-        test_daily = self._build_daily_supervised_frame(full_bundle.test_frame, test_price_pred, require_target=False)
+        full_daily = self._build_daily_supervised_frame(
+            full_bundle.train_frame,
+            full_train_price_pred,
+            require_target=True,
+            price_threshold=price_threshold,
+        )
+        test_daily = self._build_daily_supervised_frame(
+            full_bundle.test_frame,
+            test_price_pred,
+            require_target=False,
+            price_threshold=price_threshold,
+        )
         final_model = self._fit_model(full_daily)
         test_pred = self._attach_predictions(test_daily, final_model.predict(test_daily.features))
 
@@ -413,6 +434,10 @@ class DailyDecisionGate:
             "valid_days": int(len(valid_pred)),
             "test_days": int(len(test_pred)),
             "train_trade_positive_rate": float(train_daily.labels["label_trade"].mean()),
+            "label_target": str(get_config(self.config, "daily_decision.label.target", "oracle_profit")),
+            "train_trade_profit_floor": float(train_daily.labels["trade_profit_floor"].iloc[0])
+            if len(train_daily.labels) and "trade_profit_floor" in train_daily.labels.columns
+            else None,
         }
 
         return DailyDecisionResult(
@@ -450,6 +475,7 @@ class DailyDecisionGate:
         frame: pd.DataFrame,
         price_pred: np.ndarray,
         require_target: bool,
+        price_threshold: float,
     ):
         datetime_col = self.config.data.datetime_col
         target_col = self.config.data.target_col
@@ -475,7 +501,14 @@ class DailyDecisionGate:
             if require_target:
                 if target_col not in group.columns:
                     raise KeyError(f"daily_decision 构造标签需要真实价格列: {target_col}")
-                label_records.append(self._daily_label_record(date, group[target_col].to_numpy(dtype=float)))
+                label_records.append(
+                    self._daily_label_record(
+                        date=date,
+                        true_prices=group[target_col].to_numpy(dtype=float),
+                        pred_prices=group["__pred_price__"].to_numpy(dtype=float),
+                        price_threshold=float(price_threshold),
+                    )
+                )
 
         features = pd.DataFrame(feature_records)
         labels = pd.DataFrame(label_records) if require_target else pd.DataFrame({"date": features["date"]})
@@ -510,9 +543,15 @@ class DailyDecisionGate:
 
         return record
 
-    def _daily_label_record(self, date, true_prices: np.ndarray) -> dict[str, float | int | object]:
+    def _daily_label_record(
+        self,
+        date,
+        true_prices: np.ndarray,
+        pred_prices: np.ndarray,
+        price_threshold: float,
+    ) -> dict[str, float | int | object]:
         strategy_cfg = self._strategy_params()
-        _, oracle_profit, tc, td = optimize_one_day_strategy(
+        _, oracle_profit, oracle_tc, oracle_td = optimize_one_day_strategy(
             true_prices,
             points_per_day=int(strategy_cfg["points_per_day"]),
             charge_window_size=int(strategy_cfg["charge_window_size"]),
@@ -520,15 +559,30 @@ class DailyDecisionGate:
             power_abs=int(strategy_cfg["power_abs"]),
             min_predicted_profit=-np.inf,
         )
+        model_power, model_predicted_profit, model_tc, model_td = optimize_one_day_strategy(
+            pred_prices,
+            points_per_day=int(strategy_cfg["points_per_day"]),
+            charge_window_size=int(strategy_cfg["charge_window_size"]),
+            discharge_window_size=int(strategy_cfg["discharge_window_size"]),
+            power_abs=int(strategy_cfg["power_abs"]),
+            min_predicted_profit=float(price_threshold),
+        )
+        model_actual_profit = float(np.sum(np.asarray(true_prices, dtype=float) * model_power))
         floor = self._trade_profit_floor(float(oracle_profit))
         return {
             "date": date,
             "oracle_profit": float(oracle_profit),
-            "oracle_charge_start": int(tc),
-            "oracle_discharge_start": int(td),
+            "oracle_charge_start": int(oracle_tc),
+            "oracle_discharge_start": int(oracle_td),
+            "model_predicted_profit": float(model_predicted_profit),
+            "model_actual_profit": model_actual_profit,
+            "model_regret": float(oracle_profit) - model_actual_profit,
+            "model_charge_start": int(model_tc),
+            "model_discharge_start": int(model_td),
+            "model_traded": int(np.any(model_power != 0)),
             "label_trade": int(float(oracle_profit) > floor),
-            "label_charge_period": self._period_index(int(tc)),
-            "label_discharge_period": self._period_index(int(td)),
+            "label_charge_period": self._period_index(int(oracle_tc)),
+            "label_discharge_period": self._period_index(int(oracle_td)),
             "trade_profit_floor": float(floor),
         }
 
@@ -543,14 +597,22 @@ class DailyDecisionGate:
         useful when oracle profits have a different scale in future folds.
         """
         output = labels.copy()
+        target_col = str(get_config(self.config, "daily_decision.label.target", "oracle_profit"))
+        if target_col not in output.columns:
+            raise KeyError(
+                f"daily_decision.label.target={target_col} 不存在。"
+                "可选: oracle_profit / model_actual_profit / model_predicted_profit / model_regret。"
+            )
         if bool(get_config(self.config, "daily_decision.label.use_profit_quantile", False)):
             quantile = float(get_config(self.config, "daily_decision.label.trade_profit_quantile", 0.30))
             quantile = max(0.0, min(1.0, quantile))
-            floor = float(output["oracle_profit"].quantile(quantile))
+            floor = float(output[target_col].quantile(quantile))
         else:
             floor = float(get_config(self.config, "daily_decision.label.trade_profit_floor", 500.0))
         output["trade_profit_floor"] = floor
-        output["label_trade"] = (output["oracle_profit"].astype(float) > floor).astype(int)
+        output["label_target"] = target_col
+        output["label_profit_target"] = output[target_col].astype(float)
+        output["label_trade"] = (output[target_col].astype(float) > floor).astype(int)
         return output
 
     def _period_index(self, start: int) -> int:

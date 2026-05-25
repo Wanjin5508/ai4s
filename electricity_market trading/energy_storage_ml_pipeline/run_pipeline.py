@@ -30,6 +30,7 @@ from src.energy_pipeline.analysis.calendar_regime_report import build_calendar_r
 from src.energy_pipeline.analysis.feature_selection_report import build_feature_selection_reports
 from src.energy_pipeline.data.pipeline import DataPipeline
 from src.energy_pipeline.models.registry import ModelRegistry, register_builtin_models
+from src.energy_pipeline.optimization.holiday_template import HolidayTemplateStrategy
 from src.energy_pipeline.optimization.strategy import FixedWindowDailySpreadStrategy
 from src.energy_pipeline.optimization.threshold_search import search_best_threshold
 from src.energy_pipeline.optimization.window_rerank import WindowRerankSelector
@@ -314,8 +315,14 @@ def run_profit_pipeline(config, algorithm: str) -> None:
 
     daily_decision_enabled = bool(get_config(config, "daily_decision.enabled", False))
     window_decision_enabled = bool(get_config(config, "window_decision.enabled", False))
+    holiday_template_enabled = bool(get_config(config, "holiday_template_strategy.enabled", False))
+    holiday_template_apply_to_main = holiday_template_enabled and bool(
+        get_config(config, "holiday_template_strategy.apply_to_main", True)
+    )
     if daily_decision_enabled and window_decision_enabled:
         raise ValueError("daily_decision 与 window_decision 不应同时启用；请一次只跑一个策略层实验。")
+    if holiday_template_enabled and (daily_decision_enabled or window_decision_enabled or do_window):
+        raise ValueError("holiday_template_strategy 当前只支持 v2_price_only，且不应与 daily/window 决策层同时启用。")
 
     price_only_submission = export_price_and_price_only_submission(
         config=config,
@@ -324,7 +331,11 @@ def run_profit_pipeline(config, algorithm: str) -> None:
         test_pred=refit_price.test_prediction,
         threshold=best_price.best_threshold,
         price_filename="sklearn_baseline_output.csv",
-        submission_filename="output_price_only.csv" if (do_window or daily_decision_enabled or window_decision_enabled) else "output.csv",
+        submission_filename=(
+            "output_price_only.csv"
+            if (do_window or daily_decision_enabled or window_decision_enabled or holiday_template_apply_to_main)
+            else "output.csv"
+        ),
     )
     export_calendar_regime_reports_if_enabled(
         config=config,
@@ -467,6 +478,41 @@ def run_profit_pipeline(config, algorithm: str) -> None:
             window_decision_result.applied_to_main,
             window_decision_result.best_alpha,
             window_decision_result.selected_alpha,
+        )
+
+    if holiday_template_enabled:
+        holiday_experiment = str(get_config(config, "holiday_template_strategy.experiment", "HOL-T-A"))
+        logger.info("运行 %s holiday_template_strategy，按历史节假日真实价格覆盖测试节假日 power...", holiday_experiment)
+        holiday_result = HolidayTemplateStrategy(config).fit_apply(
+            train_frame=full_bundle.train_frame,
+            base_submission=price_only_submission,
+        )
+        exporter.export_dataframe(
+            holiday_result.segment_report,
+            "reports",
+            "holiday_template_segment_report.csv",
+        )
+        exporter.export_dataframe(
+            holiday_result.day_report,
+            "reports",
+            "holiday_template_day_report.csv",
+        )
+        exporter.export_json(
+            holiday_result.summary,
+            "reports",
+            "holiday_template_summary.json",
+        )
+        holiday_output_filename = str(
+            get_config(config, "holiday_template_strategy.output_filename", "output_holiday_template.csv")
+        )
+        exporter.export_power_submission(holiday_result.submission, holiday_output_filename)
+        if holiday_template_apply_to_main:
+            exporter.export_power_submission(holiday_result.submission, "output.csv")
+        logger.info(
+            "holiday_template_strategy 完成: overridden_days=%s, changed_power_rows=%s, apply_to_main=%s",
+            holiday_result.summary["overridden_days"],
+            holiday_result.summary["changed_power_rows"],
+            holiday_result.summary["apply_to_main"],
         )
 
     strategy_exports = run_strategy_experiment_exports(

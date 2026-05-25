@@ -190,6 +190,7 @@ class ExperimentExporter:
         risk_enabled = get_config(self.config, "risk_control.enabled", False)
         daily_decision_enabled = get_config(self.config, "daily_decision.enabled", False)
         window_decision_enabled = get_config(self.config, "window_decision.enabled", False)
+        holiday_template_enabled = get_config(self.config, "holiday_template_strategy.enabled", False)
         lines = [
             "# Experiment Log",
             "",
@@ -201,6 +202,7 @@ class ExperimentExporter:
             f"- risk_control.enabled: `{risk_enabled}`",
             f"- daily_decision.enabled: `{daily_decision_enabled}`",
             f"- window_decision.enabled: `{window_decision_enabled}`",
+            f"- holiday_template_strategy.enabled: `{holiday_template_enabled}`",
             f"- 配置快照: `config.yaml`",
             "",
             "## 导出文件",

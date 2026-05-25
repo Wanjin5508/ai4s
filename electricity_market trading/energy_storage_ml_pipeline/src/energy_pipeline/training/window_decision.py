@@ -14,6 +14,12 @@ the 052 price-only choice.  WS-B therefore adds a strategy-aware target:
 ``candidate_target_profit - price_best_target_profit``.  The model only tries
 to answer whether a candidate should replace the current price-only rank-1
 window, and falls back to price-only unless validation gain is large enough.
+
+LOW-C keeps the same conservative fallback, but stops asking a classifier to
+learn replacement directly.  Instead it treats daily-relative low/high price
+regime probabilities as a small window-ranking prior: a good charge window
+should have high ``daily_low`` probability, and a good discharge window should
+have high ``daily_high`` probability.
 """
 
 from __future__ import annotations
@@ -201,6 +207,8 @@ class WindowDecisionSelector:
             "best_probability_threshold": self._json_float(best.get("probability_threshold")),
             "best_min_pred_delta": self._json_float(best.get("min_pred_delta")),
             "best_max_pred_profit_gap_to_best": self._json_float(best.get("max_pred_profit_gap_to_best")),
+            "best_regime_lambda": self._json_float(best.get("regime_lambda")),
+            "best_min_regime_score_improvement": self._json_float(best.get("min_regime_score_improvement")),
             "applied_to_main": bool(applied_to_main),
             "min_validation_gain": min_gain,
             "train_rows": int(len(train_candidates)),
@@ -423,7 +431,62 @@ class WindowDecisionSelector:
         # 测试候选没有 target_profit，但这个字段本质上只表示是否为预测收益 rank1，
         # 因此可由同一组预测窗口位置安全构造，避免 train/test window 特征列不一致。
         output["same_as_price_best_window"] = output["is_price_best_candidate"].astype(int)
+        return self._add_regime_prior_context(output)
+
+    def _add_regime_prior_context(self, candidates: pd.DataFrame) -> pd.DataFrame:
+        """Add LOW-C daily-relative regime prior columns to window candidates.
+
+        The prior deliberately uses only predicted probability columns generated
+        by ``PriceRegimeFeatureBuilder``.  It does not use true price or target
+        profit, so the same calculation is valid for train/validation/test.
+
+        Raw score:
+            charge daily_low + discharge daily_high
+            - charge daily_high - discharge daily_low
+
+        The raw score is normalized within each day because absolute probability
+        levels drift across months.  LOW-C then compares each candidate's
+        normalized prior with the price-only rank-1 window of the same day.
+        """
+        if len(candidates) == 0:
+            return candidates
+        output = candidates.copy()
+        charge_low = self._numeric_col(output, "charge_price_regime_daily_low_prob_mean")
+        discharge_high = self._numeric_col(output, "discharge_price_regime_daily_high_prob_mean")
+        charge_high = self._numeric_col(output, "charge_price_regime_daily_high_prob_mean")
+        discharge_low = self._numeric_col(output, "discharge_price_regime_daily_low_prob_mean")
+        raw = charge_low + discharge_high - charge_high - discharge_low
+        output["regime_prior_score_raw"] = raw.to_numpy(dtype=float)
+
+        daily_min = output.groupby("date", sort=False)["regime_prior_score_raw"].transform("min").astype(float)
+        daily_max = output.groupby("date", sort=False)["regime_prior_score_raw"].transform("max").astype(float)
+        denom = (daily_max - daily_min).replace(0.0, np.nan)
+        norm = ((output["regime_prior_score_raw"].astype(float) - daily_min) / denom).fillna(0.0)
+        output["regime_prior_score_norm"] = norm.to_numpy(dtype=float)
+
+        if "is_price_best_candidate" in output.columns:
+            best_prior = (
+                output.loc[output["is_price_best_candidate"].astype(int) == 1, ["date", "regime_prior_score_norm"]]
+                .drop_duplicates("date")
+                .rename(columns={"regime_prior_score_norm": "price_best_regime_prior_score_norm"})
+            )
+            output = output.drop(columns=["price_best_regime_prior_score_norm"], errors="ignore")
+            output = pd.merge(output, best_prior, on="date", how="left")
+            fallback_prior = output.groupby("date", sort=False)["regime_prior_score_norm"].transform("max").astype(float)
+            output["price_best_regime_prior_score_norm"] = output[
+                "price_best_regime_prior_score_norm"
+            ].fillna(fallback_prior)
+            output["regime_prior_improvement_vs_price_best"] = (
+                output["regime_prior_score_norm"].astype(float)
+                - output["price_best_regime_prior_score_norm"].astype(float)
+            )
         return output
+
+    @staticmethod
+    def _numeric_col(frame: pd.DataFrame, col: str) -> pd.Series:
+        if col not in frame.columns:
+            return pd.Series(0.0, index=frame.index, dtype=float)
+        return pd.to_numeric(frame[col], errors="coerce").fillna(0.0).astype(float)
 
     def _fit_classifier(
         self,
@@ -488,6 +551,12 @@ class WindowDecisionSelector:
         price_threshold: float,
         base_mean_daily_profit: float,
     ) -> pd.DataFrame:
+        if self._scoring_method() == "price_regime_prior_boost":
+            return self._evaluate_regime_prior_grid(
+                valid_candidates=valid_candidates,
+                price_threshold=price_threshold,
+                base_mean_daily_profit=base_mean_daily_profit,
+            )
         if self._scoring_method() == "replace_if_beats_price_best":
             return self._evaluate_replacement_grid(
                 valid_candidates=valid_candidates,
@@ -588,6 +657,78 @@ class WindowDecisionSelector:
             ascending=[False, True, True, False],
         ).reset_index(drop=True)
 
+    def _evaluate_regime_prior_grid(
+        self,
+        valid_candidates: pd.DataFrame,
+        price_threshold: float,
+        base_mean_daily_profit: float,
+    ) -> pd.DataFrame:
+        """Evaluate LOW-C window prior boost.
+
+        LOW-C is intentionally simpler than WS-B.  It does not trust the
+        replacement classifier's probability calibration.  A non-rank1 window
+        can compete only when its regime prior is better than the price-only
+        rank1 window by a configured margin and its predicted-profit gap is
+        still small.
+        """
+        rows = []
+        lambda_grid = list(get_config(self.config, "window_decision.scoring.lambda_grid", [100.0, 300.0, 500.0]))
+        max_gap_grid = self._as_float_grid(
+            get_config(
+                self.config,
+                "window_decision.scoring.max_pred_profit_gap_to_best_grid",
+                get_config(self.config, "window_decision.scoring.max_pred_profit_gap_to_best", 300.0),
+            )
+        )
+        min_prior_grid = list(
+            get_config(self.config, "window_decision.scoring.min_regime_score_improvement_grid", [0.02, 0.05, 0.08])
+        )
+        for lam in lambda_grid:
+            for max_gap in max_gap_grid:
+                for min_prior in min_prior_grid:
+                    scored = valid_candidates.copy()
+                    scored["window_decision_score"] = self._score_regime_prior_candidates(
+                        scored,
+                        regime_lambda=float(lam),
+                        max_pred_profit_gap_to_best=float(max_gap),
+                        min_regime_score_improvement=float(min_prior),
+                    )
+                    daily = self._evaluate_scored_candidates(
+                        scored,
+                        score_col="window_decision_score",
+                        threshold=float(price_threshold),
+                    )
+                    rows.append(
+                        {
+                            "alpha": float(lam),
+                            "score_weight": float(lam),
+                            "regime_lambda": float(lam),
+                            "probability_threshold": np.nan,
+                            "min_pred_delta": np.nan,
+                            "max_pred_profit_gap_to_best": float(max_gap),
+                            "min_regime_score_improvement": float(min_prior),
+                            "mean_daily_profit": float(daily["actual_profit"].mean()) if len(daily) else 0.0,
+                            "total_profit": float(daily["actual_profit"].sum()) if len(daily) else 0.0,
+                            "std_daily_profit": float(daily["actual_profit"].std(ddof=0)) if len(daily) else 0.0,
+                            "trade_days": int(daily["traded"].sum()) if len(daily) else 0,
+                            "negative_profit_days": int(((daily["actual_profit"] < 0) & daily["traded"]).sum()) if len(daily) else 0,
+                            "total_days": int(len(daily)),
+                            "changed_window_days": int(daily["changed_from_price_best"].sum()) if len(daily) else 0,
+                            "gain_vs_base": (float(daily["actual_profit"].mean()) - float(base_mean_daily_profit)) if len(daily) else -float(base_mean_daily_profit),
+                        }
+                    )
+        report = pd.DataFrame(rows)
+        return report.sort_values(
+            [
+                "mean_daily_profit",
+                "negative_profit_days",
+                "changed_window_days",
+                "max_pred_profit_gap_to_best",
+                "min_regime_score_improvement",
+            ],
+            ascending=[False, True, True, True, False],
+        ).reset_index(drop=True)
+
     def _score_near_oracle_candidates(self, candidates: pd.DataFrame, alpha: float) -> np.ndarray:
         score = candidates["price_pred_profit"].to_numpy(dtype=float) * (
             1.0 + float(alpha) * candidates["p_good_window"].to_numpy(dtype=float)
@@ -625,7 +766,47 @@ class WindowDecisionSelector:
         score[~is_best & eligible] = base_score[~is_best & eligible] + float(beta) * pred_delta[~is_best & eligible]
         return score
 
+    def _score_regime_prior_candidates(
+        self,
+        candidates: pd.DataFrame,
+        regime_lambda: float,
+        max_pred_profit_gap_to_best: float,
+        min_regime_score_improvement: float,
+    ) -> np.ndarray:
+        """Score candidates with a small daily-relative LOW-C prior boost.
+
+        The price-only rank1 candidate is always eligible and keeps its original
+        predicted profit.  Other candidates only receive a boost when their
+        daily-relative regime prior is better than rank1 and the original price
+        model ranked them close enough to rank1.
+        """
+        work = self._add_regime_prior_context(candidates)
+        base_score = work["price_pred_profit"].to_numpy(dtype=float)
+        score = np.full(len(work), -1.0e18, dtype=float)
+        is_best = work.get("is_price_best_candidate", pd.Series(0, index=work.index)).astype(int).to_numpy() == 1
+        pred_gap = work.get("price_pred_profit_gap_to_best", pd.Series(0.0, index=work.index)).to_numpy(dtype=float)
+        prior_improvement = work.get(
+            "regime_prior_improvement_vs_price_best",
+            pd.Series(0.0, index=work.index),
+        ).to_numpy(dtype=float)
+        eligible = (
+            (pred_gap <= float(max_pred_profit_gap_to_best))
+            & (prior_improvement >= float(min_regime_score_improvement))
+        )
+        score[is_best] = base_score[is_best]
+        score[~is_best & eligible] = (
+            base_score[~is_best & eligible] + float(regime_lambda) * prior_improvement[~is_best & eligible]
+        )
+        return score
+
     def _score_candidates_from_row(self, candidates: pd.DataFrame, row: pd.Series) -> np.ndarray:
+        if self._scoring_method() == "price_regime_prior_boost":
+            return self._score_regime_prior_candidates(
+                candidates,
+                regime_lambda=float(row["score_weight"]),
+                max_pred_profit_gap_to_best=float(row["max_pred_profit_gap_to_best"]),
+                min_regime_score_improvement=float(row["min_regime_score_improvement"]),
+            )
         if self._scoring_method() == "replace_if_beats_price_best":
             return self._score_replacement_candidates(
                 candidates,
@@ -759,6 +940,10 @@ class WindowDecisionSelector:
             "price_pred_profit_ratio_to_best",
             "price_best_pred_profit",
             "same_as_price_best_window",
+            "regime_prior_score_raw",
+            "regime_prior_score_norm",
+            "price_best_regime_prior_score_norm",
+            "regime_prior_improvement_vs_price_best",
             "charge_price_regime_low_prob_mean",
             "charge_price_regime_low_prob_max",
             "charge_price_regime_negative_prob_mean",
@@ -771,6 +956,10 @@ class WindowDecisionSelector:
             "diff_price_regime_high_prob_mean",
             "charge_price_regime_daily_low_prob_mean",
             "charge_price_regime_daily_low_prob_max",
+            "charge_price_regime_daily_high_prob_mean",
+            "charge_price_regime_daily_high_prob_max",
+            "discharge_price_regime_daily_low_prob_mean",
+            "discharge_price_regime_daily_low_prob_max",
             "discharge_price_regime_daily_high_prob_mean",
             "discharge_price_regime_daily_high_prob_max",
             "diff_price_regime_daily_low_prob_mean",
@@ -797,6 +986,12 @@ class WindowDecisionSelector:
         if self._label_target() == "beats_price_best" and method == "conservative_boost":
             return "replace_if_beats_price_best"
         return method
+
+    @staticmethod
+    def _as_float_grid(value: Any) -> list[float]:
+        if isinstance(value, (list, tuple, np.ndarray, pd.Series)):
+            return [float(v) for v in value]
+        return [float(value)]
 
     @staticmethod
     def _json_float(value: Any) -> float | None:

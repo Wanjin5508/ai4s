@@ -671,20 +671,22 @@ daily_decision:
     period_disagreement_penalty: 0.90
 
 # ============================================================
-# LOW-B：日内相对低价/高价区间概率辅助 WS-B 窗口替换
+# LOW-C：日内相对低价/高价概率作为窗口排序先验
 # ============================================================
 window_decision:
-  # LOW-B 不重训新的价格曲线，也不启用 v3 的大候选池收益回归 rerank。
+  # LOW-C 不重训新的价格曲线，也不启用 v3 的大候选池收益回归 rerank。
   # 它先用训练集真实价格构造“每天内部低分位/高分位”标签，再用 OOF 分类器生成
-  # price_regime_daily_*_prob 概率列，作为 charge/discharge 窗口统计特征进入 WS-B。
-  # 相比 LOW-A 的全局阈值，LOW-B 更贴近储能套利问题：每个交易日都要在当天
-  # 96 点价格序列内部寻找相对低价充电窗口和相对高价放电窗口。
-  # 它只回答一个更贴近线上收益的问题：
-  # “052 price-only 已经选出 rank1 窗口后，某个候选窗口是否值得替换它？”
+  # price_regime_daily_*_prob 概率列。
+  # 与 LOW-B 不同，本轮不再依赖“是否替换 rank1”的分类概率，而是直接把
+  # daily_low/daily_high 概率构造成窗口排序先验：
+  #   regime_prior = charge_daily_low + discharge_daily_high
+  #                  - charge_daily_high - discharge_daily_low
+  # 只有当候选窗口的 regime_prior 明显好于 price-only rank1，且预测收益差距
+  # 仍在很小范围内时，才允许小权重修正 price_pred_profit。
   # 若验证集没有明确增益，则主 output.csv 自动回退到 price-only，
   # 另保留 output_window_decision.csv 供人工复盘。
   enabled: true
-  experiment: LOW-B
+  experiment: LOW-C
   mode: candidate_classifier
   base_backbone: blend_gbr_xgb_equal_052
 
@@ -765,16 +767,17 @@ window_decision:
 
   scoring:
     # rank1 price-only 窗口永远作为 fallback。
-    # 非 rank1 候选必须同时满足：
-    # 1. p_beats_price_best >= probability_threshold；
-    # 2. pred_delta_vs_price_best >= min_pred_delta；
-    # 3. 原价格模型没有把它排得离 rank1 太远。
-    # 合格后 score = price_pred_profit + beta * pred_delta_vs_price_best。
-    method: replace_if_beats_price_best
-    beta_grid: [0.25, 0.50, 0.75, 1.00]
-    probability_threshold_grid: [0.45, 0.50, 0.55, 0.60, 0.65]
-    min_pred_delta_grid: [0.0, 100.0, 300.0]
-    max_pred_profit_gap_to_best: 2500.0
+    # LOW-C 不使用 p_beats_price_best / pred_delta_vs_price_best 做门控；
+    # 它只验证 daily_low/daily_high 能否作为“小权重窗口排序先验”修正局部窗口。
+    # 合格候选:
+    # 1. price_pred_profit_gap_to_best <= max_pred_profit_gap_to_best_grid；
+    # 2. regime_prior_score_norm - price_best_regime_prior_score_norm
+    #    >= min_regime_score_improvement_grid。
+    # score = price_pred_profit + lambda * regime_prior_improvement_vs_price_best。
+    method: price_regime_prior_boost
+    lambda_grid: [100.0, 300.0, 500.0, 800.0]
+    max_pred_profit_gap_to_best_grid: [100.0, 200.0, 300.0]
+    min_regime_score_improvement_grid: [0.02, 0.05, 0.08]
 
   selection:
     min_validation_gain: 100.0

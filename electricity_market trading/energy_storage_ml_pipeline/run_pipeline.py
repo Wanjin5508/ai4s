@@ -20,6 +20,7 @@ from __future__ import annotations
 from dataclasses import asdict
 from pathlib import Path
 import re
+from types import SimpleNamespace
 
 import numpy as np
 import pandas as pd
@@ -32,6 +33,7 @@ from src.energy_pipeline.optimization.strategy import FixedWindowDailySpreadStra
 from src.energy_pipeline.optimization.threshold_search import search_best_threshold
 from src.energy_pipeline.optimization.window_rerank import WindowRerankSelector
 from src.energy_pipeline.reporting.exporter import ExperimentExporter
+from src.energy_pipeline.training.daily_decision import DailyDecisionGate
 from src.energy_pipeline.training.evaluator import Evaluator
 from src.energy_pipeline.training.profit_selection import ProfitPriceSelector
 from src.energy_pipeline.training.trainer import Trainer
@@ -308,6 +310,7 @@ def run_profit_pipeline(config, algorithm: str) -> None:
         save_dir=Path(config.paths.model_dir),
     )
 
+    daily_decision_enabled = bool(get_config(config, "daily_decision.enabled", False))
     price_only_submission = export_price_and_price_only_submission(
         config=config,
         exporter=exporter,
@@ -315,8 +318,72 @@ def run_profit_pipeline(config, algorithm: str) -> None:
         test_pred=refit_price.test_prediction,
         threshold=best_price.best_threshold,
         price_filename="sklearn_baseline_output.csv",
-        submission_filename="output_price_only.csv" if do_window else "output.csv",
+        submission_filename="output_price_only.csv" if (do_window or daily_decision_enabled) else "output.csv",
     )
+
+    if daily_decision_enabled and do_window:
+        logger.warning("daily_decision 当前只接入 v2_price_only；v3/v3.1 模式下暂不改写最终提交。")
+    elif daily_decision_enabled:
+        logger.info("运行 e16 daily_decision trade gate...")
+        use_oof_price = bool(get_config(config, "daily_decision.use_oof_train_price_predictions", True))
+        if use_oof_price:
+            logger.info("daily_decision 使用 OOF 价格预测构造训练日级诊断，避免 in-sample gate 过拟合。")
+            decision_train_price = price_selector.predict_oof_candidate(best_price, dataset)
+            full_oof_bundle = SimpleNamespace(
+                train_frame=full_bundle.train_frame,
+                X_train=full_bundle.X_train,
+                y_train=full_bundle.y_train,
+                datetime_col=datetime_col,
+            )
+            decision_full_train_price = price_selector.predict_oof_candidate(best_price, full_oof_bundle)
+        else:
+            logger.info("daily_decision 使用 in-sample 价格预测构造训练日级诊断。")
+            decision_train_price = price_result.train_predictions[best_price.name]
+            decision_full_train_price = refit_price.train_prediction
+
+        daily_decision_result = DailyDecisionGate(config).fit_select_apply(
+            dataset=dataset,
+            train_price_pred=decision_train_price,
+            valid_price_pred=price_result.valid_predictions[best_price.name],
+            full_bundle=full_bundle,
+            full_train_price_pred=decision_full_train_price,
+            test_price_pred=refit_price.test_prediction,
+            price_threshold=best_price.best_threshold,
+            price_only_submission=price_only_submission,
+        )
+        exporter.export_dataframe(
+            daily_decision_result.train_labels,
+            "reports",
+            "daily_decision_train_labels.csv",
+        )
+        exporter.export_dataframe(
+            daily_decision_result.valid_predictions,
+            "reports",
+            "daily_decision_valid_predictions.csv",
+        )
+        exporter.export_dataframe(
+            daily_decision_result.test_predictions,
+            "reports",
+            "daily_decision_test_predictions.csv",
+        )
+        exporter.export_dataframe(
+            daily_decision_result.threshold_report,
+            "reports",
+            "daily_decision_threshold_search.csv",
+        )
+        exporter.export_json(
+            daily_decision_result.summary,
+            "reports",
+            "daily_decision_summary.json",
+        )
+        exporter.export_power_submission(daily_decision_result.candidate_submission, "output_daily_decision_gate.csv")
+        exporter.export_power_submission(daily_decision_result.final_submission, "output.csv")
+        logger.info(
+            "daily_decision 完成: applied_to_main=%s, best_th=%.3f, selected_th=%s",
+            daily_decision_result.applied_to_main,
+            daily_decision_result.best_threshold,
+            daily_decision_result.selected_threshold,
+        )
 
     strategy_exports = run_strategy_experiment_exports(
         config=config,

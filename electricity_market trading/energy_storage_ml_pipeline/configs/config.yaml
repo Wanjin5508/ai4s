@@ -314,11 +314,10 @@ profit_pipeline:
       # rolling stability 和模型简单性打破平局。
       preferred_candidates:
         - blend_gbr_xgb_equal_052
-        - blend_gbr_xgb_x1_conservative_equal
         - blend_top2_equal
         - blend_top2_70_30
     include_blends: true
-    # 076 / ML-X1：测试 XGBoost 保守化是否能改善与原始 GBR 的互补性。
+    # e16 / 077：回到 052 price backbone 锚点，后续由 daily_decision 做日级交易 gate。
     # 动态 top2/top3 默认关闭，只使用显式 custom_blends，避免多模型动态排序放大验证集噪声。
     blend_candidates: []
     # 显式预测层融合候选。默认关闭；当启用 dlinear/nhits 后，可用这里固定
@@ -335,9 +334,9 @@ profit_pipeline:
         model_names: [gbr_fast_current, xgboost_price]
         weights: [0.5, 0.5]
 
-      # 076 / ML-X1：只调整 XGBoost，GBR 固定为 052 原始参数。
+      # 076 / ML-X1 已完成：保守 XGBoost 未超过 052，默认关闭。
       - name: blend_gbr_xgb_x1_conservative_equal
-        enabled: true
+        enabled: false
         model_names: [gbr_fast_current, xgboost_x1_conservative]
         weights: [0.5, 0.5]
 
@@ -592,6 +591,76 @@ risk_control:
   enabled: true
 
 # ============================================================
+# e16 深度学习日级决策建模
+# ============================================================
+daily_decision:
+  # 077 / DL-D1：不再让深度模型预测 96 点价格，而是学习“今天是否值得交易”。
+  # 当前配置只在 052 price-only 策略输出前增加日级 trade gate：
+  # 1. price backbone 仍固定为 blend_gbr_xgb_equal_052；
+  # 2. DailyDecisionMLP 只决定是否过滤低置信交易日；
+  # 3. 不改变 052 已验证有效的充放电窗口选择。
+  enabled: true
+  experiment: DL-D1
+  mode: trade_gate  # trade_gate / period_gate / candidate_score
+  base_backbone: blend_gbr_xgb_equal_052
+  # 训练 daily gate 时，价格诊断特征必须尽量模拟 valid/test 的 out-of-sample 状态。
+  # true 会额外训练 OOF 价格模型，耗时更长，但能避免 in-sample 价格曲线让 gate
+  # 学到过于理想的 predicted_day_profit / top2_margin。
+  use_oof_train_price_predictions: true
+
+  label:
+    # 使用真实训练日 oracle 最优收益构造交易标签：
+    # label_trade = int(oracle_profit > trade_profit_floor)。
+    trade_profit_floor: 500.0
+    use_profit_quantile: false
+    trade_profit_quantile: 0.30
+    period_bins: [0, 32, 64, 96]
+
+  features:
+    # 控制日级输入，不使用 96 * feature_dim 的高维序列展开。
+    include_boundary_daily_stats: true
+    include_price_diagnostics: true
+    include_weather_daily_stats: true
+    include_calendar: true
+    boundary_stats: [mean, min, max, std, range]
+    weather_stats: [mean, min, max]
+    max_feature_count_hint: 50
+
+  model:
+    class_key: daily_decision_mlp
+    hidden_sizes: [32, 16]
+    dropout: 0.10
+    # 日级样本只有数百天，CPU 足够且更稳定；如需测试 MPS/CUDA 可手动改为 auto。
+    device: cpu  # cpu / auto / cuda / mps
+    lr: 0.001
+    weight_decay: 0.0001
+    epochs: 200
+    batch_size: 32
+    early_stopping_patience: 20
+    random_state: 42
+
+  loss_weights:
+    trade: 0.50
+    charge_period: 0.25
+    discharge_period: 0.25
+    profit_aux: 0.10
+
+  selection:
+    threshold_grid: [0.30, 0.35, 0.40, 0.45, 0.50, 0.55, 0.60, 0.65, 0.70]
+    min_validation_gain: 100.0
+    max_trade_day_drop_ratio: 0.30
+
+  period_gate:
+    require_charge_agreement: false
+    require_discharge_agreement: false
+    min_period_prob: 0.40
+
+  candidate_score:
+    p_trade_power: 1.0
+    period_agreement_bonus: 1.05
+    period_disagreement_penalty: 0.90
+
+# ============================================================
 # 策略层 A/B/C 实验。默认关闭，不影响 v2_price_only 主流程复现。
 # ============================================================
 strategy_experiments:
@@ -823,7 +892,7 @@ models:
 
   - name: xgboost_x1_conservative
     class_key: xgboost
-    enabled: true
+    enabled: false
     params:
       objective: reg:squarederror
       n_estimators: 1200

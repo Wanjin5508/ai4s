@@ -393,7 +393,8 @@ def run_profit_pipeline(config, algorithm: str) -> None:
     if window_decision_enabled and do_window:
         logger.warning("window_decision 当前只接入 v2_price_only；v3/v3.1 模式下暂不改写最终提交。")
     elif window_decision_enabled:
-        logger.info("运行 081 / WS-A window_decision candidate classifier...")
+        window_experiment = str(get_config(config, "window_decision.experiment", "window_decision"))
+        logger.info("运行 %s window_decision candidate classifier...", window_experiment)
         use_oof_price = bool(get_config(config, "window_decision.candidates.use_oof_train_candidates", True))
         if use_oof_price:
             logger.info("window_decision 使用 OOF 价格预测构造训练候选，避免候选分类器学习 in-sample 价格曲线。")

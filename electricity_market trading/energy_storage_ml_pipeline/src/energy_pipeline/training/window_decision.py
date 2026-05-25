@@ -1,4 +1,4 @@
-"""Conservative window/strategy selection layer for WS-A experiments.
+"""Conservative window/strategy selection layer for WS experiments.
 
 The daily no-trade gate in e16 did not improve the 052 anchor because the
 anchor already trades almost every validation day with zero negative-profit
@@ -6,12 +6,14 @@ days.  This module therefore keeps trading by default and only asks a more
 specific question:
 
     Among a small set of price-backbone window candidates, is another window
-    more likely to be close to the oracle window than the price-only best?
+    worth replacing the price-only best window?
 
-The first implementation, WS-A, trains a lightweight candidate classifier
-using OOF price candidates.  It does not replace the price backbone.  It only
-adds a small conservative score boost to candidate windows and falls back to
-price-only unless validation gain is large enough.
+WS-A used a near-oracle label.  That was too indirect: a window can be close
+to oracle on a low-value day while still not being a better replacement for
+the 052 price-only choice.  WS-B therefore adds a strategy-aware target:
+``candidate_target_profit - price_best_target_profit``.  The model only tries
+to answer whether a candidate should replace the current price-only rank-1
+window, and falls back to price-only unless validation gain is large enough.
 """
 
 from __future__ import annotations
@@ -53,12 +55,13 @@ class WindowDecisionResult:
 
 
 class WindowDecisionSelector:
-    """WS-A conservative candidate window selector.
+    """Conservative candidate window selector.
 
     This is deliberately smaller than the old v3 rerank:
     - candidate pool is small and config-controlled;
-    - target is a near-oracle-window label, not raw target_profit regression;
-    - scoring only applies a small boost to price_pred_profit;
+    - targets are candidate classification/regression signals, not raw rerank
+      over a huge candidate pool;
+    - scoring only applies conservative replacement rules;
     - final output falls back to price-only unless validation gain is clear.
     """
 
@@ -81,8 +84,9 @@ class WindowDecisionSelector:
         base_valid_trade_days: int,
         base_valid_negative_days: int,
     ) -> WindowDecisionResult:
-        """Train WS-A classifier, select alpha on validation, apply to test."""
+        """Train window decision model, select scoring params on validation, apply to test."""
         self._validate_mode()
+        label_col = self._label_col()
 
         train_candidates = self._build_labeled_candidates(
             frame=dataset.train_frame,
@@ -99,21 +103,23 @@ class WindowDecisionSelector:
         if len(train_candidates) == 0 or len(valid_candidates) == 0:
             raise RuntimeError("window_decision 候选为空，请检查完整日和候选配置。")
 
-        model, feature_cols, fill_values = self._fit_classifier(train_candidates)
-        valid_candidates = self._predict_good_window_probability(
+        model, feature_cols, fill_values = self._fit_classifier(train_candidates, label_col=label_col)
+        delta_model = self._fit_delta_regressor(train_candidates, feature_cols, fill_values)
+        valid_candidates = self._predict_window_signals(
             model=model,
+            delta_model=delta_model,
             candidates=valid_candidates,
             feature_cols=feature_cols,
             fill_values=fill_values,
         )
-        selection_report = self._evaluate_alpha_grid(
+        selection_report = self._evaluate_scoring_grid(
             valid_candidates=valid_candidates,
             price_threshold=price_threshold,
             base_mean_daily_profit=float(base_valid_mean_daily_profit),
         )
 
         best = selection_report.iloc[0]
-        best_alpha = float(best["alpha"])
+        best_alpha = float(best["score_weight"])
         best_profit = float(best["mean_daily_profit"])
         min_gain = float(get_config(self.config, "window_decision.selection.min_validation_gain", 100.0))
         max_neg_inc = int(get_config(self.config, "window_decision.selection.max_negative_day_increase", 0))
@@ -126,7 +132,8 @@ class WindowDecisionSelector:
         selected_alpha = best_alpha if applied_to_main else None
 
         self.logger.info(
-            "window_decision 验证: base=%.6f, best=%.6f, alpha=%.3f, applied=%s",
+            "window_decision 验证: target=%s, base=%.6f, best=%.6f, score_weight=%.3f, applied=%s",
+            self._label_target(),
             base_valid_mean_daily_profit,
             best_profit,
             best_alpha,
@@ -144,15 +151,20 @@ class WindowDecisionSelector:
             pred_price=test_price_pred,
             datetime_col=self.config.data.datetime_col,
         )
-        final_model, final_feature_cols, final_fill_values = self._fit_classifier(full_train_candidates)
-        test_candidates = self._predict_good_window_probability(
+        final_model, final_feature_cols, final_fill_values = self._fit_classifier(
+            full_train_candidates,
+            label_col=label_col,
+        )
+        final_delta_model = self._fit_delta_regressor(full_train_candidates, final_feature_cols, final_fill_values)
+        test_candidates = self._predict_window_signals(
             model=final_model,
+            delta_model=final_delta_model,
             candidates=test_candidates,
             feature_cols=final_feature_cols,
             fill_values=final_fill_values,
         )
 
-        candidate_score = self._score_candidates(test_candidates, alpha=best_alpha)
+        candidate_score = self._score_candidates_from_row(test_candidates, best)
         candidate_submission = self._make_submission(
             test_frame=full_bundle.test_frame,
             test_candidates=test_candidates,
@@ -161,7 +173,7 @@ class WindowDecisionSelector:
             pred_price=test_price_pred,
         )
         if applied_to_main and selected_alpha is not None:
-            final_score = self._score_candidates(test_candidates, alpha=float(selected_alpha))
+            final_score = self._score_candidates_from_row(test_candidates, best)
             final_submission = self._make_submission(
                 test_frame=full_bundle.test_frame,
                 test_candidates=test_candidates,
@@ -175,10 +187,16 @@ class WindowDecisionSelector:
         summary = {
             "mode": str(get_config(self.config, "window_decision.mode", "candidate_classifier")),
             "base_backbone": str(get_config(self.config, "window_decision.base_backbone", "")),
+            "label_target": self._label_target(),
+            "label_col": label_col,
+            "scoring_method": self._scoring_method(),
             "base_valid_mean_daily_profit": float(base_valid_mean_daily_profit),
             "best_valid_mean_daily_profit": best_profit,
-            "best_alpha": best_alpha,
-            "selected_alpha": selected_alpha,
+            "best_score_weight": best_alpha,
+            "selected_score_weight": selected_alpha,
+            "best_probability_threshold": self._json_float(best.get("probability_threshold")),
+            "best_min_pred_delta": self._json_float(best.get("min_pred_delta")),
+            "best_max_pred_profit_gap_to_best": self._json_float(best.get("max_pred_profit_gap_to_best")),
             "applied_to_main": bool(applied_to_main),
             "min_validation_gain": min_gain,
             "train_rows": int(len(train_candidates)),
@@ -187,8 +205,8 @@ class WindowDecisionSelector:
             "train_days": int(train_candidates["date"].nunique()),
             "valid_days": int(valid_candidates["date"].nunique()),
             "test_days": int(test_candidates["date"].nunique()),
-            "train_good_window_rate": float(train_candidates["label_good_window"].mean()),
-            "valid_good_window_rate": float(valid_candidates["label_good_window"].mean()),
+            "train_label_positive_rate": float(train_candidates[label_col].mean()),
+            "valid_label_positive_rate": float(valid_candidates[label_col].mean()),
         }
 
         return WindowDecisionResult(
@@ -210,6 +228,11 @@ class WindowDecisionSelector:
         mode = str(get_config(self.config, "window_decision.mode", "candidate_classifier"))
         if mode != "candidate_classifier":
             raise NotImplementedError(f"window_decision 当前仅实现 mode=candidate_classifier，收到 {mode}。")
+        if self._label_target() not in {"near_oracle_window", "beats_price_best"}:
+            raise NotImplementedError(
+                "window_decision.label.target 当前仅支持 near_oracle_window / beats_price_best，"
+                f"收到 {self._label_target()}。"
+            )
 
     def _build_labeled_candidates(
         self,
@@ -220,7 +243,8 @@ class WindowDecisionSelector:
     ) -> pd.DataFrame:
         candidates = self._build_candidates(frame, pred_price, datetime_col, target_col=target_col)
         oracle = self._daily_oracle_profit(frame, datetime_col=datetime_col, target_col=target_col)
-        return self._add_near_oracle_labels(candidates, oracle)
+        candidates = self._add_near_oracle_labels(candidates, oracle)
+        return self._add_price_best_replacement_labels(candidates)
 
     def _build_unlabeled_candidates(
         self,
@@ -230,6 +254,10 @@ class WindowDecisionSelector:
     ) -> pd.DataFrame:
         candidates = self._build_candidates(frame, pred_price, datetime_col, target_col=None)
         candidates["label_good_window"] = np.nan
+        candidates["label_beats_price_best"] = np.nan
+        candidates["target_delta_vs_price_best"] = np.nan
+        candidates["price_best_target_profit"] = np.nan
+        candidates = self._add_unlabeled_price_best_context(candidates)
         return candidates
 
     def _build_candidates(
@@ -303,10 +331,98 @@ class WindowDecisionSelector:
         output["oracle_discharge_start_gap"] = (output["td"].astype(int) - output["oracle_discharge_start"].astype(int)).abs()
         return output
 
-    def _fit_classifier(self, train_candidates: pd.DataFrame) -> tuple[BasePriceModel, list[str], pd.Series]:
+    def _add_price_best_replacement_labels(self, candidates: pd.DataFrame) -> pd.DataFrame:
+        """Add WS-B labels relative to the price-only rank-1 window.
+
+        ``near_oracle_window`` answers "is this candidate close to the theoretical
+        best true-price window?".  WS-B needs a more deployable label:
+        "does this candidate improve over the window that the 052 price backbone
+        would actually choose?".  This avoids training the selector to chase
+        oracle windows that are irrelevant when the current price-only choice is
+        already good enough.
+        """
+        if len(candidates) == 0:
+            return candidates
+        if "target_profit" not in candidates.columns:
+            raise KeyError("window_decision 构造 beats_price_best 标签需要 target_profit。")
+
+        output = self._add_unlabeled_price_best_context(candidates)
+        best = (
+            output.sort_values(["date", "price_pred_profit"], ascending=[True, False])
+            .groupby("date", sort=False)
+            .head(1)[["date", "target_profit", "tc", "td"]]
+            .rename(
+                columns={
+                    "target_profit": "price_best_target_profit",
+                    "tc": "price_best_charge_start",
+                    "td": "price_best_discharge_start",
+                }
+            )
+        )
+        output = output.drop(
+            columns=[
+                c
+                for c in ["price_best_target_profit", "price_best_charge_start", "price_best_discharge_start"]
+                if c in output.columns
+            ]
+        )
+        output = pd.merge(output, best, on="date", how="left")
+        output["target_delta_vs_price_best"] = (
+            output["target_profit"].astype(float) - output["price_best_target_profit"].astype(float)
+        )
+        margin = float(get_config(self.config, "window_decision.label.beat_price_best_margin", 100.0))
+        output["label_beats_price_best"] = (output["target_delta_vs_price_best"].astype(float) > margin).astype(int)
+        output["same_as_price_best_window"] = (
+            (output["tc"].astype(int) == output["price_best_charge_start"].astype(int))
+            & (output["td"].astype(int) == output["price_best_discharge_start"].astype(int))
+        ).astype(int)
+        return output
+
+    def _add_unlabeled_price_best_context(self, candidates: pd.DataFrame) -> pd.DataFrame:
+        if len(candidates) == 0:
+            return candidates
+        output = candidates.copy()
+        best = (
+            output.sort_values(["date", "price_pred_profit"], ascending=[True, False])
+            .groupby("date", sort=False)
+            .head(1)[["date", "price_pred_profit", "tc", "td"]]
+            .rename(
+                columns={
+                    "price_pred_profit": "price_best_pred_profit",
+                    "tc": "price_best_charge_start_by_pred",
+                    "td": "price_best_discharge_start_by_pred",
+                }
+            )
+        )
+        output = output.drop(
+            columns=[
+                c
+                for c in [
+                    "price_best_pred_profit",
+                    "price_best_charge_start_by_pred",
+                    "price_best_discharge_start_by_pred",
+                ]
+                if c in output.columns
+            ]
+        )
+        output = pd.merge(output, best, on="date", how="left")
+        output["pred_delta_vs_price_best"] = (
+            output["price_pred_profit"].astype(float) - output["price_best_pred_profit"].astype(float)
+        )
+        output["is_price_best_candidate"] = (
+            (output["tc"].astype(int) == output["price_best_charge_start_by_pred"].astype(int))
+            & (output["td"].astype(int) == output["price_best_discharge_start_by_pred"].astype(int))
+        ).astype(int)
+        return output
+
+    def _fit_classifier(
+        self,
+        train_candidates: pd.DataFrame,
+        label_col: str,
+    ) -> tuple[BasePriceModel, list[str], pd.Series]:
         feature_cols = self._window_feature_cols(train_candidates)
         X_train, fill_values = prepare_window_matrix(train_candidates, feature_cols)
-        y_train = train_candidates["label_good_window"].astype(float)
+        y_train = train_candidates[label_col].astype(float)
         model_cfg = namespace_to_dict(get_config(self.config, "window_decision.model", {})) or {}
         class_key = str(model_cfg.get("class_key", "extra_trees"))
         params = namespace_to_dict(model_cfg.get("params", {})) or {}
@@ -314,9 +430,31 @@ class WindowDecisionSelector:
         model.fit(X_train, y_train)
         return model, feature_cols, fill_values
 
-    def _predict_good_window_probability(
+    def _fit_delta_regressor(
+        self,
+        train_candidates: pd.DataFrame,
+        feature_cols: list[str],
+        fill_values: pd.Series,
+    ) -> BasePriceModel | None:
+        if self._label_target() != "beats_price_best":
+            return None
+        if "target_delta_vs_price_best" not in train_candidates.columns:
+            raise KeyError("WS-B 需要 target_delta_vs_price_best 训练收益差模型。")
+        X_train, _ = prepare_window_matrix(train_candidates, feature_cols, fill_values=fill_values)
+        y_train = train_candidates["target_delta_vs_price_best"].astype(float)
+        model_cfg = namespace_to_dict(get_config(self.config, "window_decision.delta_model", {})) or {}
+        if not model_cfg:
+            model_cfg = namespace_to_dict(get_config(self.config, "window_decision.model", {})) or {}
+        class_key = str(model_cfg.get("class_key", "extra_trees"))
+        params = namespace_to_dict(model_cfg.get("params", {})) or {}
+        model = ModelRegistry.create(class_key, "window_decision_delta", params=params)
+        model.fit(X_train, y_train)
+        return model
+
+    def _predict_window_signals(
         self,
         model: BasePriceModel,
+        delta_model: BasePriceModel | None,
         candidates: pd.DataFrame,
         feature_cols: list[str],
         fill_values: pd.Series,
@@ -324,9 +462,33 @@ class WindowDecisionSelector:
         output = candidates.copy()
         X, _ = prepare_window_matrix(output, feature_cols, fill_values=fill_values)
         pred = np.asarray(model.predict(X), dtype=float)
-        output["p_good_window_raw"] = pred
-        output["p_good_window"] = np.clip(pred, 0.0, 1.0)
+        prob_col = self._prob_col()
+        output[f"{prob_col}_raw"] = pred
+        output[prob_col] = np.clip(pred, 0.0, 1.0)
+        if self._label_target() == "near_oracle_window":
+            output["p_good_window_raw"] = output[f"{prob_col}_raw"]
+            output["p_good_window"] = output[prob_col]
+        if delta_model is not None:
+            output["pred_delta_vs_price_best"] = np.asarray(delta_model.predict(X), dtype=float)
         return output
+
+    def _evaluate_scoring_grid(
+        self,
+        valid_candidates: pd.DataFrame,
+        price_threshold: float,
+        base_mean_daily_profit: float,
+    ) -> pd.DataFrame:
+        if self._scoring_method() == "replace_if_beats_price_best":
+            return self._evaluate_replacement_grid(
+                valid_candidates=valid_candidates,
+                price_threshold=price_threshold,
+                base_mean_daily_profit=base_mean_daily_profit,
+            )
+        return self._evaluate_alpha_grid(
+            valid_candidates=valid_candidates,
+            price_threshold=price_threshold,
+            base_mean_daily_profit=base_mean_daily_profit,
+        )
 
     def _evaluate_alpha_grid(
         self,
@@ -337,7 +499,7 @@ class WindowDecisionSelector:
         rows = []
         for alpha in list(get_config(self.config, "window_decision.scoring.alpha_grid", [0.02, 0.05, 0.08, 0.10])):
             scored = valid_candidates.copy()
-            scored["window_decision_score"] = self._score_candidates(scored, alpha=float(alpha))
+            scored["window_decision_score"] = self._score_near_oracle_candidates(scored, alpha=float(alpha))
             daily = self._evaluate_scored_candidates(
                 scored,
                 score_col="window_decision_score",
@@ -346,6 +508,10 @@ class WindowDecisionSelector:
             rows.append(
                 {
                     "alpha": float(alpha),
+                    "score_weight": float(alpha),
+                    "probability_threshold": np.nan,
+                    "min_pred_delta": np.nan,
+                    "max_pred_profit_gap_to_best": np.nan,
                     "mean_daily_profit": float(daily["actual_profit"].mean()) if len(daily) else 0.0,
                     "total_profit": float(daily["actual_profit"].sum()) if len(daily) else 0.0,
                     "std_daily_profit": float(daily["actual_profit"].std(ddof=0)) if len(daily) else 0.0,
@@ -362,11 +528,103 @@ class WindowDecisionSelector:
             ascending=[False, True, True],
         ).reset_index(drop=True)
 
-    def _score_candidates(self, candidates: pd.DataFrame, alpha: float) -> np.ndarray:
+    def _evaluate_replacement_grid(
+        self,
+        valid_candidates: pd.DataFrame,
+        price_threshold: float,
+        base_mean_daily_profit: float,
+    ) -> pd.DataFrame:
+        rows = []
+        beta_grid = list(get_config(self.config, "window_decision.scoring.beta_grid", [0.25, 0.5, 0.75]))
+        prob_grid = list(get_config(self.config, "window_decision.scoring.probability_threshold_grid", [0.55, 0.60, 0.65]))
+        delta_grid = list(get_config(self.config, "window_decision.scoring.min_pred_delta_grid", [0.0, 100.0, 300.0]))
+        max_gap = float(get_config(self.config, "window_decision.scoring.max_pred_profit_gap_to_best", 2500.0))
+        for beta in beta_grid:
+            for prob_th in prob_grid:
+                for min_delta in delta_grid:
+                    scored = valid_candidates.copy()
+                    scored["window_decision_score"] = self._score_replacement_candidates(
+                        scored,
+                        beta=float(beta),
+                        probability_threshold=float(prob_th),
+                        min_pred_delta=float(min_delta),
+                        max_pred_profit_gap_to_best=max_gap,
+                    )
+                    daily = self._evaluate_scored_candidates(
+                        scored,
+                        score_col="window_decision_score",
+                        threshold=float(price_threshold),
+                    )
+                    rows.append(
+                        {
+                            "alpha": float(beta),
+                            "score_weight": float(beta),
+                            "probability_threshold": float(prob_th),
+                            "min_pred_delta": float(min_delta),
+                            "max_pred_profit_gap_to_best": float(max_gap),
+                            "mean_daily_profit": float(daily["actual_profit"].mean()) if len(daily) else 0.0,
+                            "total_profit": float(daily["actual_profit"].sum()) if len(daily) else 0.0,
+                            "std_daily_profit": float(daily["actual_profit"].std(ddof=0)) if len(daily) else 0.0,
+                            "trade_days": int(daily["traded"].sum()) if len(daily) else 0,
+                            "negative_profit_days": int(((daily["actual_profit"] < 0) & daily["traded"]).sum()) if len(daily) else 0,
+                            "total_days": int(len(daily)),
+                            "changed_window_days": int(daily["changed_from_price_best"].sum()) if len(daily) else 0,
+                            "gain_vs_base": (float(daily["actual_profit"].mean()) - float(base_mean_daily_profit)) if len(daily) else -float(base_mean_daily_profit),
+                        }
+                    )
+        report = pd.DataFrame(rows)
+        return report.sort_values(
+            ["mean_daily_profit", "negative_profit_days", "changed_window_days", "probability_threshold"],
+            ascending=[False, True, True, False],
+        ).reset_index(drop=True)
+
+    def _score_near_oracle_candidates(self, candidates: pd.DataFrame, alpha: float) -> np.ndarray:
         score = candidates["price_pred_profit"].to_numpy(dtype=float) * (
             1.0 + float(alpha) * candidates["p_good_window"].to_numpy(dtype=float)
         )
         return np.asarray(score, dtype=float)
+
+    def _score_replacement_candidates(
+        self,
+        candidates: pd.DataFrame,
+        beta: float,
+        probability_threshold: float,
+        min_pred_delta: float,
+        max_pred_profit_gap_to_best: float,
+    ) -> np.ndarray:
+        """Score candidates by conservative replacement over price-only rank-1.
+
+        The rank-1 price candidate is always kept as fallback.  Other candidates
+        can only compete if:
+        - the classifier says they are likely to beat rank-1;
+        - the delta regressor predicts enough positive improvement;
+        - the original price model does not rank them too far below rank-1.
+        """
+        base_score = candidates["price_pred_profit"].to_numpy(dtype=float)
+        score = np.full(len(candidates), -1.0e18, dtype=float)
+        is_best = candidates.get("is_price_best_candidate", pd.Series(0, index=candidates.index)).astype(int).to_numpy() == 1
+        prob = candidates[self._prob_col()].to_numpy(dtype=float)
+        pred_delta = candidates.get("pred_delta_vs_price_best", pd.Series(0.0, index=candidates.index)).to_numpy(dtype=float)
+        pred_gap = candidates.get("price_pred_profit_gap_to_best", pd.Series(0.0, index=candidates.index)).to_numpy(dtype=float)
+        eligible = (
+            (prob >= float(probability_threshold))
+            & (pred_delta >= float(min_pred_delta))
+            & (pred_gap <= float(max_pred_profit_gap_to_best))
+        )
+        score[is_best] = base_score[is_best]
+        score[~is_best & eligible] = base_score[~is_best & eligible] + float(beta) * pred_delta[~is_best & eligible]
+        return score
+
+    def _score_candidates_from_row(self, candidates: pd.DataFrame, row: pd.Series) -> np.ndarray:
+        if self._scoring_method() == "replace_if_beats_price_best":
+            return self._score_replacement_candidates(
+                candidates,
+                beta=float(row["score_weight"]),
+                probability_threshold=float(row["probability_threshold"]),
+                min_pred_delta=float(row["min_pred_delta"]),
+                max_pred_profit_gap_to_best=float(row["max_pred_profit_gap_to_best"]),
+            )
+        return self._score_near_oracle_candidates(candidates, alpha=float(row["score_weight"]))
 
     def _evaluate_scored_candidates(
         self,
@@ -393,6 +651,9 @@ class WindowDecisionSelector:
                         int(selected["tc"]) != int(price_best["tc"]) or int(selected["td"]) != int(price_best["td"])
                     ),
                     "p_good_window": float(selected.get("p_good_window", np.nan)),
+                    "p_beats_price_best": float(selected.get("p_beats_price_best", np.nan)),
+                    "pred_delta_vs_price_best": float(selected.get("pred_delta_vs_price_best", np.nan)),
+                    "target_delta_vs_price_best": float(selected.get("target_delta_vs_price_best", np.nan)),
                     "price_pred_profit": float(selected["price_pred_profit"]),
                     "window_decision_score": pred_profit,
                     "target_profit": float(selected.get("target_profit", np.nan)),
@@ -426,6 +687,9 @@ class WindowDecisionSelector:
         excluded = {
             "date",
             "target_profit",
+            "price_best_target_profit",
+            "target_delta_vs_price_best",
+            "label_beats_price_best",
             "best_oracle_profit",
             "target_profit_gap_to_oracle",
             "label_good_window",
@@ -433,6 +697,11 @@ class WindowDecisionSelector:
             "oracle_discharge_start",
             "oracle_charge_start_gap",
             "oracle_discharge_start_gap",
+            "price_best_charge_start",
+            "price_best_discharge_start",
+            "p_beats_price_best",
+            "p_beats_price_best_raw",
+            "pred_delta_vs_price_best",
             "p_good_window",
             "p_good_window_raw",
             "window_decision_score",
@@ -454,7 +723,13 @@ class WindowDecisionSelector:
             "price_pred_profit",
             "p_good_window",
             "p_good_window_raw",
+            "p_beats_price_best",
+            "p_beats_price_best_raw",
+            "pred_delta_vs_price_best",
             "target_profit",
+            "price_best_target_profit",
+            "target_delta_vs_price_best",
+            "label_beats_price_best",
             "best_oracle_profit",
             "target_profit_gap_to_oracle",
             "label_good_window",
@@ -467,9 +742,41 @@ class WindowDecisionSelector:
             "gap_slots",
             "price_pred_profit_gap_to_best",
             "price_pred_profit_ratio_to_best",
+            "price_best_pred_profit",
+            "same_as_price_best_window",
         ]
         cols = [c for c in preferred if c in candidates.columns]
         return candidates[cols].copy()
+
+    def _label_target(self) -> str:
+        return str(get_config(self.config, "window_decision.label.target", "near_oracle_window"))
+
+    def _label_col(self) -> str:
+        if self._label_target() == "beats_price_best":
+            return "label_beats_price_best"
+        return "label_good_window"
+
+    def _prob_col(self) -> str:
+        if self._label_target() == "beats_price_best":
+            return "p_beats_price_best"
+        return "p_good_window"
+
+    def _scoring_method(self) -> str:
+        method = str(get_config(self.config, "window_decision.scoring.method", "conservative_boost"))
+        if self._label_target() == "beats_price_best" and method == "conservative_boost":
+            return "replace_if_beats_price_best"
+        return method
+
+    @staticmethod
+    def _json_float(value: Any) -> float | None:
+        if value is None:
+            return None
+        try:
+            if pd.isna(value):
+                return None
+        except TypeError:
+            pass
+        return float(value)
 
     def _strategy_params(self) -> dict[str, Any]:
         strategy_params = namespace_to_dict(get_config(self.config, "backtest.strategy_params", {})) or {}

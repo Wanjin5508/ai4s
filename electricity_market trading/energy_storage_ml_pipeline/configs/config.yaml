@@ -671,15 +671,16 @@ daily_decision:
     period_disagreement_penalty: 0.90
 
 # ============================================================
-# 081 / WS-A 窗口候选分类器
+# 082 / WS-B 相对 price-only 的窗口替换模型
 # ============================================================
 window_decision:
-  # WS-A 不重训新的价格曲线，也不启用 v3 的收益回归 rerank。
-  # 它在 052 价格锚点生成的小候选窗口池上，学习“哪个候选更接近当日 oracle 窗口”。
-  # 最终只对 price_pred_profit 做小幅保守 boost；若验证集没有明确增益，则主 output.csv
-  # 自动回退到 price-only，另保留 output_window_decision.csv 供人工复盘。
+  # WS-B 不重训新的价格曲线，也不启用 v3 的大候选池收益回归 rerank。
+  # 它只回答一个更贴近线上收益的问题：
+  # “052 price-only 已经选出 rank1 窗口后，某个候选窗口是否值得替换它？”
+  # 若验证集没有明确增益，则主 output.csv 自动回退到 price-only，
+  # 另保留 output_window_decision.csv 供人工复盘。
   enabled: true
-  experiment: WS-A
+  experiment: WS-B
   mode: candidate_classifier
   base_backbone: blend_gbr_xgb_equal_052
 
@@ -694,11 +695,14 @@ window_decision:
     max_total_candidates: 20
 
   label:
-    # near-oracle label:
-    # target_profit >= best_oracle_profit - max(abs_tol, ratio_tol * abs(best_oracle_profit))。
-    # 这比直接回归 target_profit 更适合小样本窗口选择，因为我们关心的是排序是否接近最优，
-    # 不是每个候选收益的精确数值。
-    target: near_oracle_window
+    # WS-B label:
+    # target_delta_vs_price_best = candidate_target_profit - price_best_target_profit。
+    # label_beats_price_best = target_delta_vs_price_best > beat_price_best_margin。
+    # 这比 near_oracle_window 更贴近部署问题：不是追逐理论 oracle，而是判断
+    # 是否应该替换 052 当前会选出的窗口。
+    target: beats_price_best  # near_oracle_window / beats_price_best
+    beat_price_best_margin: 100.0
+    # 以下 near-oracle 参数仅用于兼容 WS-A 报告列；WS-B 主目标不使用它们。
     profit_tolerance_abs: 500.0
     profit_tolerance_ratio: 0.05
 
@@ -712,11 +716,30 @@ window_decision:
       random_state: 42
       n_jobs: -1
 
+  delta_model:
+    # 辅助回归 target_delta_vs_price_best，用于估计“替换 rank1 的收益差”。
+    # 分类概率负责过滤低置信候选，delta 只做保守加分，不允许完全推翻价格排序。
+    class_key: extra_trees
+    params:
+      n_estimators: 300
+      min_samples_leaf: 5
+      max_features: 0.85
+      bootstrap: false
+      random_state: 42
+      n_jobs: -1
+
   scoring:
-    # score = price_pred_profit * (1 + alpha * p_good_window)。
-    # alpha 只允许小幅扰动，避免分类器一旦不稳就推翻 052 价格锚点。
-    method: conservative_boost
-    alpha_grid: [0.02, 0.05, 0.08, 0.10]
+    # rank1 price-only 窗口永远作为 fallback。
+    # 非 rank1 候选必须同时满足：
+    # 1. p_beats_price_best >= probability_threshold；
+    # 2. pred_delta_vs_price_best >= min_pred_delta；
+    # 3. 原价格模型没有把它排得离 rank1 太远。
+    # 合格后 score = price_pred_profit + beta * pred_delta_vs_price_best。
+    method: replace_if_beats_price_best
+    beta_grid: [0.25, 0.50, 0.75, 1.00]
+    probability_threshold_grid: [0.55, 0.60, 0.65, 0.70]
+    min_pred_delta_grid: [0.0, 100.0, 300.0]
+    max_pred_profit_gap_to_best: 2500.0
 
   selection:
     min_validation_gain: 100.0

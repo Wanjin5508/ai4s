@@ -615,7 +615,7 @@ holiday_template_strategy:
   # 充放电窗口模板。093 证明“只按相似度覆盖”会伤害 052 锚点，因此
   # 本轮先按当前 price backbone 上的候选收益重评分，再通过 profit_gate
   # 与 price-only 当天原窗口比较；只有候选模板显著更好时才覆盖 power。
-  enabled: true
+  enabled: false
   experiment: HOL-S5G-profit-rescore-gated
   apply_to_main: true
   selection_mode: similar_day   # offset_day / segment_profile / similar_day
@@ -698,6 +698,69 @@ holiday_template_strategy:
     enabled: true
     min_profit_gain: 500.0
     min_profit_gain_ratio: 0.03
+
+# ============================================================
+# 098 / GSD-A：全局相似日信号诊断，不改提交
+# ============================================================
+global_similar_day:
+  # GSD-A 只生成相似日候选窗口、置信度和 gate 诊断报告，不覆盖 output.csv。
+  # 这是 e19 的第一步，用来判断全局相似日是否能提供稳定的窗口先验。
+  enabled: true
+  experiment: GSD-A-signal-only
+  mode: signal_only       # signal_only / candidate_gate
+  apply_to_main: false
+  export_candidate_submission: false
+  output_filename: output_global_similar_day.csv
+
+  similarity:
+    method: weighted_euclidean
+    top_k: 20
+    min_feature_count: 12
+    temperature: 1.0
+
+    # 日级相似特征只使用测试集可获得的边界条件、预测值和天气特征。
+    # 不使用真实价格，避免把相似日检索变成标签泄漏。
+    daily_features:
+      - column: net_load_pred
+        stats: [mean, max, min, range, ramp_abs_max, morning_mean, midday_mean, evening_mean, night_mean]
+        weight: 2.0
+      - column: bidding_space_pred
+        stats: [mean, max, min, range, ramp_abs_max, morning_mean, midday_mean, evening_mean, night_mean]
+        weight: 2.0
+      - column: 风光总加预测值
+        stats: [mean, max, min, range, ramp_abs_max, midday_mean, evening_mean]
+        weight: 1.5
+      - column: 风电预测值
+        stats: [mean, max, min, range, ramp_abs_max]
+        weight: 1.5
+      - column: 光伏预测值
+        stats: [mean, max, range, midday_mean]
+        weight: 1.3
+      - column: weather_renewable_wind_speed_weighted
+        stats: [mean, max, range, ramp_abs_max]
+        weight: 1.0
+      - column: weather_renewable_pv_ghi_weighted
+        stats: [mean, max, range, midday_mean]
+        weight: 1.0
+      - column: weather_load_t2m_c_weighted
+        stats: [mean, max, min, range, evening_mean, night_mean]
+        weight: 0.8
+
+  candidates:
+    # top-k 相似日只提供窗口先验；再围绕该先验在当前预测价格曲线上做局部搜索。
+    template_candidate_top_n: 5
+    local_search_radius: 8
+
+  gate:
+    # GSD-A 不会应用 gate 改写提交，但报告中会计算这些字段，便于判断
+    # 后续 GSD-B 是否有必要打开 candidate_gate。
+    min_profit_gain: 500.0
+    min_profit_gain_ratio: 0.03
+    min_agreement: 0.35
+    max_charge_entropy: 2.0
+    max_discharge_entropy: 2.0
+    max_negative_profit_rate: 0.20
+    min_candidate_margin: 200.0
 
 # ============================================================
 # 089 / CAL-A：日期 regime 诊断，不改变提交

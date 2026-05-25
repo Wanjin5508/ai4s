@@ -30,6 +30,7 @@ from src.energy_pipeline.analysis.calendar_regime_report import build_calendar_r
 from src.energy_pipeline.analysis.feature_selection_report import build_feature_selection_reports
 from src.energy_pipeline.data.pipeline import DataPipeline
 from src.energy_pipeline.models.registry import ModelRegistry, register_builtin_models
+from src.energy_pipeline.optimization.global_similar_day import GlobalSimilarDayStrategy
 from src.energy_pipeline.optimization.holiday_template import HolidayTemplateStrategy
 from src.energy_pipeline.optimization.strategy import FixedWindowDailySpreadStrategy
 from src.energy_pipeline.optimization.threshold_search import search_best_threshold
@@ -316,6 +317,10 @@ def run_profit_pipeline(config, algorithm: str) -> None:
     daily_decision_enabled = bool(get_config(config, "daily_decision.enabled", False))
     window_decision_enabled = bool(get_config(config, "window_decision.enabled", False))
     holiday_template_enabled = bool(get_config(config, "holiday_template_strategy.enabled", False))
+    global_similar_day_enabled = bool(get_config(config, "global_similar_day.enabled", False))
+    global_similar_day_apply_to_main = global_similar_day_enabled and bool(
+        get_config(config, "global_similar_day.apply_to_main", False)
+    )
     holiday_template_apply_to_main = holiday_template_enabled and bool(
         get_config(config, "holiday_template_strategy.apply_to_main", True)
     )
@@ -323,6 +328,8 @@ def run_profit_pipeline(config, algorithm: str) -> None:
         raise ValueError("daily_decision 与 window_decision 不应同时启用；请一次只跑一个策略层实验。")
     if holiday_template_enabled and (daily_decision_enabled or window_decision_enabled or do_window):
         raise ValueError("holiday_template_strategy 当前只支持 v2_price_only，且不应与 daily/window 决策层同时启用。")
+    if global_similar_day_apply_to_main and (daily_decision_enabled or window_decision_enabled or do_window or holiday_template_enabled):
+        raise ValueError("global_similar_day.apply_to_main=true 时不应与 daily/window/holiday/v3 策略层同时启用。")
 
     price_only_submission = export_price_and_price_only_submission(
         config=config,
@@ -333,7 +340,13 @@ def run_profit_pipeline(config, algorithm: str) -> None:
         price_filename="sklearn_baseline_output.csv",
         submission_filename=(
             "output_price_only.csv"
-            if (do_window or daily_decision_enabled or window_decision_enabled or holiday_template_apply_to_main)
+            if (
+                do_window
+                or daily_decision_enabled
+                or window_decision_enabled
+                or holiday_template_apply_to_main
+                or global_similar_day_apply_to_main
+            )
             else "output.csv"
         ),
     )
@@ -520,6 +533,49 @@ def run_profit_pipeline(config, algorithm: str) -> None:
             holiday_result.summary["overridden_days"],
             holiday_result.summary["changed_power_rows"],
             holiday_result.summary["apply_to_main"],
+        )
+
+    if global_similar_day_enabled:
+        experiment = str(get_config(config, "global_similar_day.experiment", "GSD-A"))
+        logger.info("运行 %s global_similar_day，相似日只生成候选窗口和置信度信号...", experiment)
+        global_result = GlobalSimilarDayStrategy(config).fit_generate(
+            train_frame=full_bundle.train_frame,
+            test_frame=full_bundle.test_frame,
+            base_submission=price_only_submission,
+        )
+        exporter.export_dataframe(
+            global_result.daily_signals,
+            "reports",
+            "global_similar_day_daily_signals.csv",
+        )
+        exporter.export_dataframe(
+            global_result.candidate_report,
+            "reports",
+            "global_similar_day_candidates.csv",
+        )
+        exporter.export_dataframe(
+            global_result.gate_report,
+            "reports",
+            "global_similar_day_gate_report.csv",
+        )
+        exporter.export_json(
+            global_result.summary,
+            "reports",
+            "global_similar_day_summary.json",
+        )
+        if global_result.candidate_submission is not None:
+            output_filename = str(
+                get_config(config, "global_similar_day.output_filename", "output_global_similar_day.csv")
+            )
+            exporter.export_power_submission(global_result.candidate_submission, output_filename)
+            if global_similar_day_apply_to_main:
+                exporter.export_power_submission(global_result.candidate_submission, "output.csv")
+        logger.info(
+            "global_similar_day 完成: test_days=%s, candidate_rows=%s, replace_days=%s, apply_to_main=%s",
+            global_result.summary["test_days"],
+            global_result.summary["candidate_rows"],
+            global_result.summary["replace_days"],
+            global_result.summary["apply_to_main"],
         )
 
     strategy_exports = run_strategy_experiment_exports(

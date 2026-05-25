@@ -191,6 +191,7 @@ class ExperimentExporter:
         daily_decision_enabled = get_config(self.config, "daily_decision.enabled", False)
         window_decision_enabled = get_config(self.config, "window_decision.enabled", False)
         holiday_template_enabled = get_config(self.config, "holiday_template_strategy.enabled", False)
+        global_similar_day_enabled = get_config(self.config, "global_similar_day.enabled", False)
         lines = [
             "# Experiment Log",
             "",
@@ -203,6 +204,7 @@ class ExperimentExporter:
             f"- daily_decision.enabled: `{daily_decision_enabled}`",
             f"- window_decision.enabled: `{window_decision_enabled}`",
             f"- holiday_template_strategy.enabled: `{holiday_template_enabled}`",
+            f"- global_similar_day.enabled: `{global_similar_day_enabled}`",
             f"- 配置快照: `config.yaml`",
             "",
             "## 导出文件",

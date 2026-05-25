@@ -413,6 +413,10 @@ class WindowDecisionSelector:
             (output["tc"].astype(int) == output["price_best_charge_start_by_pred"].astype(int))
             & (output["td"].astype(int) == output["price_best_discharge_start_by_pred"].astype(int))
         ).astype(int)
+        # 训练候选在带真实收益标签时会生成 same_as_price_best_window；
+        # 测试候选没有 target_profit，但这个字段本质上只表示是否为预测收益 rank1，
+        # 因此可由同一组预测窗口位置安全构造，避免 train/test window 特征列不一致。
+        output["same_as_price_best_window"] = output["is_price_best_candidate"].astype(int)
         return output
 
     def _fit_classifier(

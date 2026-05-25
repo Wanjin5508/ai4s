@@ -188,6 +188,8 @@ class ExperimentExporter:
         final_mode = get_config(self.config, "profit_pipeline.final_mode", "unknown")
         weather_enabled = get_config(self.config, "weather.enabled", False)
         risk_enabled = get_config(self.config, "risk_control.enabled", False)
+        daily_decision_enabled = get_config(self.config, "daily_decision.enabled", False)
+        window_decision_enabled = get_config(self.config, "window_decision.enabled", False)
         lines = [
             "# Experiment Log",
             "",
@@ -197,6 +199,8 @@ class ExperimentExporter:
             f"- final_mode: `{final_mode}`",
             f"- weather.enabled: `{weather_enabled}`",
             f"- risk_control.enabled: `{risk_enabled}`",
+            f"- daily_decision.enabled: `{daily_decision_enabled}`",
+            f"- window_decision.enabled: `{window_decision_enabled}`",
             f"- 配置快照: `config.yaml`",
             "",
             "## 导出文件",
@@ -299,13 +303,21 @@ class ExperimentExporter:
         self._append_experiment_log(f"- duplicate check `{filename}`: {message}")
 
     def _iter_historical_submission_files(self, current_filename: str) -> list[Path]:
-        """列出历史提交 CSV，排除当前 experiment 目录和刚写出的 legacy 文件。"""
+        """列出历史提交 CSV，排除当前 experiment 目录和刚写出的 legacy 文件。
+
+        只扫描 `output*.csv`。实验归档目录里还会保存 reports/predictions 等辅助 CSV，
+        其中 window candidates 可能很大；把它们纳入去重检查既无业务意义，也会让
+        duplicate report 变得臃肿。
+        """
         files: list[Path] = []
         if not self.submission_dir.exists():
             return files
 
+        submission_pattern = re.compile(r"^output.*\.csv$")
         for path in self.submission_dir.rglob("*.csv"):
             if not path.is_file():
+                continue
+            if not submission_pattern.match(path.name):
                 continue
             if self.experiment_dir in path.parents:
                 continue

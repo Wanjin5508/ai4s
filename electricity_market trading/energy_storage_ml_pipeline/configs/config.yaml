@@ -303,6 +303,10 @@ profit_pipeline:
 
   price_selection:
     select_by: mean_daily_profit  # mean_daily_profit / rmse / mae
+    # 081 / WS-A 是策略选择层实验，价格 backbone 必须固定在 052 线上锚点；
+    # 否则如果验证集偶然选择单模型，窗口层效果会和价格层变化混在一起。
+    # 其它价格模型调参实验可设为空字符串恢复自动选择。
+    force_candidate_name: blend_gbr_xgb_equal_052
     tie_break:
       # 多个候选在验证集收益非常接近时，不直接相信最高的几个收益点。
       # 容忍区间采用 OR 逻辑：max(abs, ratio * best_profit)。
@@ -600,11 +604,9 @@ daily_decision:
   # “052 price-only 策略会失误的日子”。
   # 079 改为 strategy-aware label：用 OOF 价格策略在训练日上的真实收益
   # model_actual_profit 构造 label_trade，更贴近 daily gate 的实际用途。
-  # 当前配置只在 052 price-only 策略输出前增加日级 trade gate：
-  # 1. price backbone 仍固定为 blend_gbr_xgb_equal_052；
-  # 2. DailyDecisionMLP 只决定是否过滤低置信交易日；
-  # 3. 不改变 052 已验证有效的充放电窗口选择。
-  enabled: true
+  # 080 后结论：日级 trade gate 没有改变提交，下一步转向窗口/策略选择层 WS-A。
+  # 该块默认关闭，仅用于复现 077-080。
+  enabled: false
   experiment: DL-D1c
   mode: trade_gate  # trade_gate / period_gate / candidate_score
   base_backbone: blend_gbr_xgb_equal_052
@@ -667,6 +669,59 @@ daily_decision:
     p_trade_power: 1.0
     period_agreement_bonus: 1.05
     period_disagreement_penalty: 0.90
+
+# ============================================================
+# 081 / WS-A 窗口候选分类器
+# ============================================================
+window_decision:
+  # WS-A 不重训新的价格曲线，也不启用 v3 的收益回归 rerank。
+  # 它在 052 价格锚点生成的小候选窗口池上，学习“哪个候选更接近当日 oracle 窗口”。
+  # 最终只对 price_pred_profit 做小幅保守 boost；若验证集没有明确增益，则主 output.csv
+  # 自动回退到 price-only，另保留 output_window_decision.csv 供人工复盘。
+  enabled: true
+  experiment: WS-A
+  mode: candidate_classifier
+  base_backbone: blend_gbr_xgb_equal_052
+
+  candidates:
+    # 使用 OOF 价格预测构造训练候选，和验证/测试的 out-of-sample 状态更一致。
+    # 这是 WS-A 和早期 in-sample rerank 最大的区别。
+    use_oof_train_candidates: true
+    # 先只在 price_spread top20 内做重排，避免多路召回把候选空间放得过大。
+    topk_per_day: 20
+    recall_methods: [price_spread]
+    topk_per_method: 20
+    max_total_candidates: 20
+
+  label:
+    # near-oracle label:
+    # target_profit >= best_oracle_profit - max(abs_tol, ratio_tol * abs(best_oracle_profit))。
+    # 这比直接回归 target_profit 更适合小样本窗口选择，因为我们关心的是排序是否接近最优，
+    # 不是每个候选收益的精确数值。
+    target: near_oracle_window
+    profit_tolerance_abs: 500.0
+    profit_tolerance_ratio: 0.05
+
+  model:
+    class_key: extra_trees
+    params:
+      n_estimators: 300
+      min_samples_leaf: 3
+      max_features: 0.85
+      bootstrap: false
+      random_state: 42
+      n_jobs: -1
+
+  scoring:
+    # score = price_pred_profit * (1 + alpha * p_good_window)。
+    # alpha 只允许小幅扰动，避免分类器一旦不稳就推翻 052 价格锚点。
+    method: conservative_boost
+    alpha_grid: [0.02, 0.05, 0.08, 0.10]
+
+  selection:
+    min_validation_gain: 100.0
+    max_negative_day_increase: 0
+    max_trade_day_increase: 0
 
 # ============================================================
 # 策略层 A/B/C 实验。默认关闭，不影响 v2_price_only 主流程复现。

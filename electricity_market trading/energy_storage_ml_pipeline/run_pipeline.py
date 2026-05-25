@@ -37,6 +37,7 @@ from src.energy_pipeline.training.daily_decision import DailyDecisionGate
 from src.energy_pipeline.training.evaluator import Evaluator
 from src.energy_pipeline.training.profit_selection import ProfitPriceSelector
 from src.energy_pipeline.training.trainer import Trainer
+from src.energy_pipeline.training.window_decision import WindowDecisionSelector
 from src.energy_pipeline.utils.config_utils import get_config, get_model_cfg_by_name, namespace_to_dict
 from src.energy_pipeline.utils.logging import get_logger
 
@@ -311,6 +312,10 @@ def run_profit_pipeline(config, algorithm: str) -> None:
     )
 
     daily_decision_enabled = bool(get_config(config, "daily_decision.enabled", False))
+    window_decision_enabled = bool(get_config(config, "window_decision.enabled", False))
+    if daily_decision_enabled and window_decision_enabled:
+        raise ValueError("daily_decision 与 window_decision 不应同时启用；请一次只跑一个策略层实验。")
+
     price_only_submission = export_price_and_price_only_submission(
         config=config,
         exporter=exporter,
@@ -318,7 +323,7 @@ def run_profit_pipeline(config, algorithm: str) -> None:
         test_pred=refit_price.test_prediction,
         threshold=best_price.best_threshold,
         price_filename="sklearn_baseline_output.csv",
-        submission_filename="output_price_only.csv" if (do_window or daily_decision_enabled) else "output.csv",
+        submission_filename="output_price_only.csv" if (do_window or daily_decision_enabled or window_decision_enabled) else "output.csv",
     )
 
     if daily_decision_enabled and do_window:
@@ -383,6 +388,73 @@ def run_profit_pipeline(config, algorithm: str) -> None:
             daily_decision_result.applied_to_main,
             daily_decision_result.best_threshold,
             daily_decision_result.selected_threshold,
+        )
+
+    if window_decision_enabled and do_window:
+        logger.warning("window_decision 当前只接入 v2_price_only；v3/v3.1 模式下暂不改写最终提交。")
+    elif window_decision_enabled:
+        logger.info("运行 081 / WS-A window_decision candidate classifier...")
+        use_oof_price = bool(get_config(config, "window_decision.candidates.use_oof_train_candidates", True))
+        if use_oof_price:
+            logger.info("window_decision 使用 OOF 价格预测构造训练候选，避免候选分类器学习 in-sample 价格曲线。")
+            decision_train_price = price_selector.predict_oof_candidate(best_price, dataset)
+            full_oof_bundle = SimpleNamespace(
+                train_frame=full_bundle.train_frame,
+                X_train=full_bundle.X_train,
+                y_train=full_bundle.y_train,
+                datetime_col=datetime_col,
+            )
+            decision_full_train_price = price_selector.predict_oof_candidate(best_price, full_oof_bundle)
+        else:
+            logger.info("window_decision 使用 in-sample 价格预测构造训练候选。")
+            decision_train_price = price_result.train_predictions[best_price.name]
+            decision_full_train_price = refit_price.train_prediction
+
+        window_decision_result = WindowDecisionSelector(config).fit_select_apply(
+            dataset=dataset,
+            train_price_pred=decision_train_price,
+            valid_price_pred=price_result.valid_predictions[best_price.name],
+            full_bundle=full_bundle,
+            full_train_price_pred=decision_full_train_price,
+            test_price_pred=refit_price.test_prediction,
+            price_threshold=best_price.best_threshold,
+            price_only_submission=price_only_submission,
+            base_valid_mean_daily_profit=best_price.mean_daily_profit,
+            base_valid_trade_days=best_price.trade_days,
+            base_valid_negative_days=best_price.negative_profit_days,
+        )
+        exporter.export_dataframe(
+            window_decision_result.train_candidates,
+            "reports",
+            "window_decision_train_candidates.csv",
+        )
+        exporter.export_dataframe(
+            window_decision_result.valid_candidates,
+            "reports",
+            "window_decision_valid_candidates.csv",
+        )
+        exporter.export_dataframe(
+            window_decision_result.test_candidates,
+            "reports",
+            "window_decision_test_candidates.csv",
+        )
+        exporter.export_dataframe(
+            window_decision_result.selection_report,
+            "reports",
+            "window_decision_selection.csv",
+        )
+        exporter.export_json(
+            window_decision_result.summary,
+            "reports",
+            "window_decision_summary.json",
+        )
+        exporter.export_power_submission(window_decision_result.candidate_submission, "output_window_decision.csv")
+        exporter.export_power_submission(window_decision_result.final_submission, "output.csv")
+        logger.info(
+            "window_decision 完成: applied_to_main=%s, best_alpha=%.3f, selected_alpha=%s",
+            window_decision_result.applied_to_main,
+            window_decision_result.best_alpha,
+            window_decision_result.selected_alpha,
         )
 
     strategy_exports = run_strategy_experiment_exports(

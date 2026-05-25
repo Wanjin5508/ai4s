@@ -188,7 +188,22 @@ class ProfitPriceSelector:
             self._attach_cv_scores(candidates, cv_report)
 
         candidates = self._sort_candidates(candidates)
-        best = candidates[0]
+        force_candidate_name = str(
+            get_config(self.config, "profit_pipeline.price_selection.force_candidate_name", "")
+        ).strip()
+        if force_candidate_name:
+            by_name = {candidate.name: candidate for candidate in candidates}
+            if force_candidate_name not in by_name:
+                raise KeyError(
+                    "profit_pipeline.price_selection.force_candidate_name="
+                    f"{force_candidate_name} 未出现在价格候选中，请检查模型和 custom_blends 开关。"
+                )
+            forced = by_name[force_candidate_name]
+            candidates = [forced] + [candidate for candidate in candidates if candidate.name != force_candidate_name]
+            best = forced
+            self.logger.info("按配置固定价格 backbone: %s", force_candidate_name)
+        else:
+            best = candidates[0]
 
         self.logger.info("最佳价格 backbone: %s", best.name)
         self.logger.info("组成模型: %s, 权重: %s", best.model_names, best.weights)

@@ -26,6 +26,7 @@ import numpy as np
 import pandas as pd
 
 from src.energy_pipeline.config import load_config
+from src.energy_pipeline.analysis.calendar_regime_report import build_calendar_regime_reports
 from src.energy_pipeline.analysis.feature_selection_report import build_feature_selection_reports
 from src.energy_pipeline.data.pipeline import DataPipeline
 from src.energy_pipeline.models.registry import ModelRegistry, register_builtin_models
@@ -324,6 +325,16 @@ def run_profit_pipeline(config, algorithm: str) -> None:
         threshold=best_price.best_threshold,
         price_filename="sklearn_baseline_output.csv",
         submission_filename="output_price_only.csv" if (do_window or daily_decision_enabled or window_decision_enabled) else "output.csv",
+    )
+    export_calendar_regime_reports_if_enabled(
+        config=config,
+        exporter=exporter,
+        dataset=dataset,
+        valid_price_pred=price_result.valid_predictions[best_price.name],
+        full_bundle=full_bundle,
+        test_price_pred=refit_price.test_prediction,
+        price_threshold=float(best_price.best_threshold),
+        candidate_name=best_price.name,
     )
 
     if daily_decision_enabled and do_window:
@@ -638,6 +649,40 @@ def export_feature_selection_reports_if_enabled(config, exporter: ExperimentExpo
     exporter.export_dataframe(reports.quality, "reports", "feature_quality_report.csv")
     exporter.export_dataframe(reports.correlations, "reports", "feature_correlation_report.csv")
     exporter.export_dataframe(reports.group_summary, "reports", "feature_group_summary.csv")
+
+
+def export_calendar_regime_reports_if_enabled(
+    config,
+    exporter: ExperimentExporter,
+    dataset,
+    valid_price_pred,
+    full_bundle,
+    test_price_pred,
+    price_threshold: float,
+    candidate_name: str,
+) -> None:
+    """导出 CAL-A 日期 regime 诊断报告，不改变提交文件。
+
+    CAL-A 只使用日期可推导字段，例如 month/dayofweek/month_start。
+    它不引入官方节假日表，也不训练模型，目标是在进入日级 gate 前先判断
+    052 price-only 的收益和 regret 是否存在明显日期分层。
+    """
+    if not bool(get_config(config, "calendar_regime.enabled", False)):
+        return
+    reports = build_calendar_regime_reports(
+        config=config,
+        valid_frame=dataset.valid_frame,
+        valid_price_pred=valid_price_pred,
+        test_frame=full_bundle.test_frame,
+        test_price_pred=test_price_pred,
+        price_threshold=float(price_threshold),
+        candidate_name=str(candidate_name),
+    )
+    exporter.export_dataframe(reports.valid_daily, "reports", "calendar_regime_valid_daily.csv")
+    exporter.export_dataframe(reports.valid_group_report, "reports", "calendar_regime_valid_group_report.csv")
+    exporter.export_dataframe(reports.test_daily, "reports", "calendar_regime_test_daily.csv")
+    exporter.export_dataframe(reports.test_group_profile, "reports", "calendar_regime_test_group_profile.csv")
+    exporter.export_json(reports.summary, "reports", "calendar_regime_summary.json")
 
 
 def run_strategy_experiment_exports(

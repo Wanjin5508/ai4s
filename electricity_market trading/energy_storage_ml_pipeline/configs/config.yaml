@@ -595,6 +595,34 @@ risk_control:
   enabled: true
 
 # ============================================================
+# 089 / CAL-A：日期 regime 诊断，不改变提交
+# ============================================================
+calendar_regime:
+  # CAL-A 只导出 reports/calendar_regime_*.csv/json，不训练新模型，不改 output.csv。
+  # 当前只使用日期本身可推导的字段，避免引入官方节假日/调休表等外部数据。
+  # 目的：先判断 052 price-only 的收益、regret 和置信度是否存在明显日期分层；
+  # 若某些纯日期 regime 明显弱，再进入 CAL-B 的日级 gate。
+  enabled: true
+  experiment: CAL-A
+  pure_date_only: true
+  min_group_days: 2
+  top_n: 20
+  group_cols:
+    - month
+    - dayofweek
+    - is_weekend
+    - is_month_start
+    - is_month_end
+    - week_of_month
+    - day_bucket_7d
+    - days_from_year_start_bucket
+  composite_groups:
+    - [month, dayofweek]
+    - [month, is_weekend]
+    - [week_of_month, dayofweek]
+    - [day_bucket_7d, is_weekend]
+
+# ============================================================
 # e16 深度学习日级决策建模
 # ============================================================
 daily_decision:
@@ -685,7 +713,7 @@ window_decision:
   # 仍在很小范围内时，才允许小权重修正 price_pred_profit。
   # 若验证集没有明确增益，则主 output.csv 自动回退到 price-only，
   # 另保留 output_window_decision.csv 供人工复盘。
-  enabled: true
+  enabled: false
   experiment: LOW-C
   mode: candidate_classifier
   base_backbone: blend_gbr_xgb_equal_052

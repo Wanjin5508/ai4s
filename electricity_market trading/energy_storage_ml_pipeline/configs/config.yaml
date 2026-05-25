@@ -608,14 +608,14 @@ risk_control:
   enabled: true
 
 # ============================================================
-# 091 / HOL-T-A：节假日模板策略层覆盖
+# 092 / HOL-T-B：只覆盖元旦 3 天 + 春节 7 天核心假期
 # ============================================================
 holiday_template_strategy:
   # 不用 ML/DL 预测元旦/春节价格，而是在 2025 对应真实价格区间上搜索
   # 充放电窗口模板，再平移到 2026 测试集节假日日期。该模块只覆盖 power，
   # 不修改价格模型，也不新增日期模型特征。
   enabled: true
-  experiment: HOL-T-A
+  experiment: HOL-T-B
   apply_to_main: true
   template_mode: offset_day      # offset_day / segment_profile
   fallback_mode: segment_profile # 训练日不完整时使用该段平均 profile 模板
@@ -626,20 +626,16 @@ holiday_template_strategy:
       description: 元旦假期；2025-01-01 不完整时用 1/2-1/3 平均模板回填首日
       train_range: [2025-01-01, 2025-01-03]
       test_range: [2026-01-01, 2026-01-03]
-    - name: spring_festival_core
-      description: 春节核心假期，工厂停工强，按假期日偏移平移
-      train_range: [2025-01-28, 2025-02-04]
-      test_range: [2026-02-16, 2026-02-23]
-    - name: spring_student_vacation
-      description: 春节后学生放假段；2/23 已被春节核心段覆盖，因此从 2/24 起
-      train_range: [2025-02-05, 2025-02-12]
-      test_range: [2026-02-24, 2026-02-28]
+    - name: spring_festival_core_7d
+      description: 春节 7 天核心假期；去掉 091 中泛化风险更高的春节后段
+      train_range: [2025-01-28, 2025-02-03]
+      test_range: [2026-02-16, 2026-02-22]
 
 # ============================================================
 # 089 / CAL-A：日期 regime 诊断，不改变提交
 # ============================================================
 calendar_regime:
-  # HOL-T-A 不需要导出纯日期 regime 诊断；保留该块仅用于复现实验 089/090。
+  # HOL-T-B 不需要导出纯日期 regime 诊断；保留该块仅用于复现实验 089/090。
   # 当前只使用日期本身可推导的字段，避免引入官方节假日/调休表等外部数据。
   enabled: false
   experiment: CAL-A

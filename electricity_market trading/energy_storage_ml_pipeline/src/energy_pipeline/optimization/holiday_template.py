@@ -7,6 +7,9 @@ because the load regime differs from normal weekdays/weekends.  The safer
 experiment is to search a simple charge/discharge template on the matching
 2025 real-price holiday segment and copy that template to the corresponding
 2026 test dates.
+
+HOL-T-A / HOL-T-B 等变体不应改策略逻辑，而应通过 YAML 中的
+``holiday_template_strategy.segments`` 控制覆盖范围，保证节假日模板实验可复现。
 """
 
 from __future__ import annotations

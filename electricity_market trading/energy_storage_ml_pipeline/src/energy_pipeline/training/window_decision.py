@@ -32,6 +32,7 @@ from ..optimization.window_rerank import (
     make_submission_from_window_candidates,
     prepare_window_matrix,
 )
+from .price_regime import PriceRegimeFeatureBuilder
 from ..utils.config_utils import get_config, namespace_to_dict
 from ..utils.logging import get_logger
 
@@ -87,15 +88,17 @@ class WindowDecisionSelector:
         """Train window decision model, select scoring params on validation, apply to test."""
         self._validate_mode()
         label_col = self._label_col()
+        regime_builder = PriceRegimeFeatureBuilder(self.config)
+        regime_valid = regime_builder.add_validation_features(dataset)
 
         train_candidates = self._build_labeled_candidates(
-            frame=dataset.train_frame,
+            frame=regime_valid.train_frame,
             pred_price=train_price_pred,
             datetime_col=dataset.datetime_col,
             target_col=dataset.target_col,
         )
         valid_candidates = self._build_labeled_candidates(
-            frame=dataset.valid_frame,
+            frame=regime_valid.eval_frame,
             pred_price=valid_price_pred,
             datetime_col=dataset.datetime_col,
             target_col=dataset.target_col,
@@ -140,14 +143,15 @@ class WindowDecisionSelector:
             applied_to_main,
         )
 
+        regime_full = regime_builder.add_full_features(full_bundle)
         full_train_candidates = self._build_labeled_candidates(
-            frame=full_bundle.train_frame,
+            frame=regime_full.train_frame,
             pred_price=full_train_price_pred,
             datetime_col=self.config.data.datetime_col,
             target_col=self.config.data.target_col,
         )
         test_candidates = self._build_unlabeled_candidates(
-            frame=full_bundle.test_frame,
+            frame=regime_full.eval_frame,
             pred_price=test_price_pred,
             datetime_col=self.config.data.datetime_col,
         )
@@ -207,6 +211,8 @@ class WindowDecisionSelector:
             "test_days": int(test_candidates["date"].nunique()),
             "train_label_positive_rate": float(train_candidates[label_col].mean()),
             "valid_label_positive_rate": float(valid_candidates[label_col].mean()),
+            "price_regime_validation": regime_valid.report,
+            "price_regime_full": regime_full.report,
         }
 
         return WindowDecisionResult(
@@ -703,6 +709,11 @@ class WindowDecisionSelector:
             "oracle_discharge_start_gap",
             "price_best_charge_start",
             "price_best_discharge_start",
+            "price_best_charge_start_by_pred",
+            "price_best_discharge_start_by_pred",
+            "price_best_pred_profit",
+            "is_price_best_candidate",
+            "same_as_price_best_window",
             "p_beats_price_best",
             "p_beats_price_best_raw",
             "pred_delta_vs_price_best",
@@ -748,6 +759,16 @@ class WindowDecisionSelector:
             "price_pred_profit_ratio_to_best",
             "price_best_pred_profit",
             "same_as_price_best_window",
+            "charge_price_regime_low_prob_mean",
+            "charge_price_regime_low_prob_max",
+            "charge_price_regime_negative_prob_mean",
+            "charge_price_regime_negative_prob_max",
+            "discharge_price_regime_high_prob_mean",
+            "discharge_price_regime_high_prob_max",
+            "discharge_price_regime_spike_prob_mean",
+            "discharge_price_regime_spike_prob_max",
+            "diff_price_regime_low_prob_mean",
+            "diff_price_regime_high_prob_mean",
         ]
         cols = [c for c in preferred if c in candidates.columns]
         return candidates[cols].copy()

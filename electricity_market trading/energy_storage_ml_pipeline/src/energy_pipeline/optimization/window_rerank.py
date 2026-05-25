@@ -240,7 +240,14 @@ def get_window_curve_cols(df: pd.DataFrame) -> list[str]:
         and c not in cols
         and pd.api.types.is_numeric_dtype(df[c])
     ]
-    return cols + weather_cols + aux_price_cols
+    price_regime_cols = [
+        c
+        for c in df.columns
+        if c.startswith("price_regime_")
+        and c not in cols
+        and pd.api.types.is_numeric_dtype(df[c])
+    ]
+    return cols + weather_cols + aux_price_cols + price_regime_cols
 
 
 def build_one_day_candidates(

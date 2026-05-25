@@ -608,15 +608,15 @@ risk_control:
   enabled: true
 
 # ============================================================
-# 093 / HOL-S1：节假日相似日模板检索，加权 z-score 欧氏距离
+# 094 / HOL-S5G：节假日 profit_rescore + 收益 gate
 # ============================================================
 holiday_template_strategy:
   # 不用 ML/DL 预测元旦/春节价格，而是在 2025 对应真实价格区间上搜索
-  # 充放电窗口模板。HOL-S 系列不再按日期偏移硬复制，而是用测试日的
-  # 供需/气象特征在历史节假日模板池中检索相似日。该模块只覆盖 power，
-  # 不修改价格模型，也不新增日期模型特征。
+  # 充放电窗口模板。093 证明“只按相似度覆盖”会伤害 052 锚点，因此
+  # 本轮先按当前 price backbone 上的候选收益重评分，再通过 profit_gate
+  # 与 price-only 当天原窗口比较；只有候选模板显著更好时才覆盖 power。
   enabled: true
-  experiment: HOL-S1-weighted-euclidean
+  experiment: HOL-S5G-profit-rescore-gated
   apply_to_main: true
   selection_mode: similar_day   # offset_day / segment_profile / similar_day
   template_mode: offset_day      # offset_day / segment_profile
@@ -638,8 +638,8 @@ holiday_template_strategy:
     # HOL-S2: zscore_euclidean
     # HOL-S3: weighted_manhattan
     # HOL-S4: dtw_curve
-    # HOL-S5: profit_rescore
-    method: weighted_euclidean
+    # HOL-S5G: profit_rescore + profit_gate
+    method: profit_rescore
     min_feature_count: 6
 
     # 低维日级相似特征。缺失列会自动跳过，避免天气配置变化导致实验不可运行。
@@ -688,7 +688,16 @@ holiday_template_strategy:
 
     profit_rescore:
       # score = candidate_predicted_profit - lambda_distance * distance
+      # 093 中距离最小模板经常不是收益最优模板；这里用较小距离惩罚，
+      # 让收益排序主导，仅在相似度差距极大时才惩罚候选。
       lambda_distance: 500.0
+
+  profit_gate:
+    # gate 比 rescore 更关键：即使某个节假日模板在模板池内最优，只要它
+    # 没有显著超过 052 price-only 当前日窗口，就不覆盖原策略。
+    enabled: true
+    min_profit_gain: 500.0
+    min_profit_gain_ratio: 0.03
 
 # ============================================================
 # 089 / CAL-A：日期 regime 诊断，不改变提交

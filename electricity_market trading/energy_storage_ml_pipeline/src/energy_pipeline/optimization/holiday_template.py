@@ -50,6 +50,14 @@ class HolidayTemplateStrategy:
       market/weather features, retrieve the most similar historical holiday
       template, and optionally rescore templates by predicted test-day profit.
 
+    For ``profit_rescore`` experiments, the candidate template is still a
+    strategy-layer override.  A configurable profit gate can compare the
+    template's predicted test-day profit with the original price-only window.
+    If the template does not improve the current backbone by a sufficient
+    margin, the original window is kept.  This protects the 052 anchor from
+    being overwritten by a holiday template that is similar in weather/load
+    space but worse for the actual arbitrage objective.
+
     ``offset_day`` is the default because it matches the idea of translating
     holiday-day patterns, while ``segment_profile`` is used as fallback for
     incomplete train days such as 2025-01-01.
@@ -159,6 +167,47 @@ class HolidayTemplateStrategy:
                     )
                     continue
 
+                base_predicted_profit = self._base_predicted_profit(output, test_date)
+                candidate_predicted_profit = self._to_finite_float(
+                    template.get("candidate_predicted_profit", np.nan),
+                    default=np.nan,
+                )
+                if not np.isfinite(candidate_predicted_profit):
+                    candidate_predicted_profit = self._candidate_predicted_profit(output, test_date, template)
+                profit_gate = self._profit_gate_decision(
+                    base_predicted_profit=float(base_predicted_profit),
+                    candidate_predicted_profit=float(candidate_predicted_profit),
+                )
+                template = template | {
+                    "base_predicted_profit": float(base_predicted_profit),
+                    "candidate_predicted_profit": float(candidate_predicted_profit),
+                    "profit_gate_enabled": bool(profit_gate["enabled"]),
+                    "profit_gate_pass": bool(profit_gate["pass"]),
+                    "profit_gate_required_gain": float(profit_gate["required_gain"]),
+                    "profit_gate_margin": float(profit_gate["margin"]),
+                }
+                if not profit_gate["pass"]:
+                    before_power = output.loc[day_mask, "power"].to_numpy(copy=True)
+                    day_records.append(
+                        self._day_record(
+                            segment=segment,
+                            offset=offset,
+                            test_date=test_date,
+                            train_date=template.get("train_date"),
+                            template=template,
+                            changed_rows=0,
+                            base_nonzero_rows=int(np.sum(before_power != 0)),
+                            applied=False,
+                            note=(
+                                "profit_gate_skip: "
+                                f"candidate={float(candidate_predicted_profit):.6f}, "
+                                f"base={float(base_predicted_profit):.6f}, "
+                                f"required_gain={float(profit_gate['required_gain']):.6f}"
+                            ),
+                        )
+                    )
+                    continue
+
                 before_power = output.loc[day_mask, "power"].to_numpy(copy=True)
                 power = self._power_from_template(template)
                 changed_rows = int(np.sum(before_power != power))
@@ -196,6 +245,14 @@ class HolidayTemplateStrategy:
             "overridden_days": int(day_report["applied"].sum()) if len(day_report) else 0,
             "changed_power_rows": int(total_changed_rows),
             "apply_to_main": bool(get_config(self.config, "holiday_template_strategy.apply_to_main", True)),
+            "profit_gate_enabled": bool(
+                get_config(self.config, "holiday_template_strategy.profit_gate.enabled", False)
+            ),
+            "profit_gate_skipped_days": int(
+                ((day_report.get("profit_gate_enabled", False) == True) & (day_report.get("applied", False) == False)).sum()
+            )
+            if len(day_report)
+            else 0,
         }
         return HolidayTemplateResult(
             submission=output,
@@ -408,7 +465,12 @@ class HolidayTemplateStrategy:
             "similarity_method": template.get("similarity_method", ""),
             "similarity_distance": float(template.get("similarity_distance", np.nan)),
             "similarity_score": float(template.get("similarity_score", np.nan)),
+            "base_predicted_profit": float(template.get("base_predicted_profit", np.nan)),
             "candidate_predicted_profit": float(template.get("candidate_predicted_profit", np.nan)),
+            "profit_gate_enabled": bool(template.get("profit_gate_enabled", False)),
+            "profit_gate_pass": bool(template.get("profit_gate_pass", True)),
+            "profit_gate_required_gain": float(template.get("profit_gate_required_gain", 0.0)),
+            "profit_gate_margin": float(template.get("profit_gate_margin", np.nan)),
             "feature_count": int(template.get("feature_count", 0)),
             "charge_start": charge_start,
             "discharge_start": discharge_start,
@@ -495,6 +557,7 @@ class HolidayTemplateStrategy:
         candidate_records: list[dict[str, Any]] = []
         best_template: dict[str, Any] | None = None
         best_score = -np.inf
+        base_predicted_profit = self._base_predicted_profit(base_submission, test_date)
         for template in template_pool:
             train_date = template.get("train_date")
             if train_date not in train_z.index:
@@ -511,6 +574,10 @@ class HolidayTemplateStrategy:
                 score = float(predicted_profit) - lambda_distance * float(distance)
             else:
                 score = -float(distance)
+            gate = self._profit_gate_decision(
+                base_predicted_profit=float(base_predicted_profit),
+                candidate_predicted_profit=float(predicted_profit),
+            )
 
             record = {
                 "segment": segment["name"],
@@ -519,7 +586,11 @@ class HolidayTemplateStrategy:
                 "candidate_train_date": str(train_date),
                 "method": self.similarity_method,
                 "distance": float(distance),
+                "base_predicted_profit": float(base_predicted_profit),
                 "candidate_predicted_profit": float(predicted_profit),
+                "predicted_profit_gain": float(predicted_profit - base_predicted_profit),
+                "profit_gate_required_gain": float(gate["required_gain"]),
+                "profit_gate_pass": bool(gate["pass"]),
                 "score": float(score),
                 "charge_start": int(template["charge_start"]),
                 "discharge_start": int(template["discharge_start"]),
@@ -537,6 +608,7 @@ class HolidayTemplateStrategy:
                     "similarity_method": self.similarity_method,
                     "similarity_distance": float(distance),
                     "similarity_score": float(score),
+                    "base_predicted_profit": float(base_predicted_profit),
                     "candidate_predicted_profit": float(predicted_profit),
                     "feature_count": int(len(feature_cols)),
                 }
@@ -697,6 +769,45 @@ class HolidayTemplateStrategy:
         price = pd.to_numeric(day["实时价格"], errors="coerce").to_numpy(dtype=float)
         power = self._power_from_template(template)
         return float(np.sum(price * power))
+
+    def _base_predicted_profit(self, base_submission: pd.DataFrame, test_date: date) -> float:
+        day = base_submission[base_submission["date_tmp"] == test_date]
+        if len(day) != self.points_per_day:
+            return 0.0
+        price = pd.to_numeric(day["实时价格"], errors="coerce").to_numpy(dtype=float)
+        power = pd.to_numeric(day["power"], errors="coerce").fillna(0.0).to_numpy(dtype=float)
+        return float(np.sum(price * power))
+
+    def _profit_gate_decision(self, base_predicted_profit: float, candidate_predicted_profit: float) -> dict[str, Any]:
+        enabled = bool(get_config(self.config, "holiday_template_strategy.profit_gate.enabled", False))
+        margin = float(candidate_predicted_profit) - float(base_predicted_profit)
+        if not enabled:
+            return {
+                "enabled": False,
+                "pass": True,
+                "required_gain": 0.0,
+                "margin": margin,
+            }
+
+        min_profit_gain = float(get_config(self.config, "holiday_template_strategy.profit_gate.min_profit_gain", 0.0))
+        min_profit_gain_ratio = float(
+            get_config(self.config, "holiday_template_strategy.profit_gate.min_profit_gain_ratio", 0.0)
+        )
+        required_gain = max(min_profit_gain, abs(float(base_predicted_profit)) * min_profit_gain_ratio)
+        return {
+            "enabled": True,
+            "pass": bool(margin >= required_gain),
+            "required_gain": float(required_gain),
+            "margin": margin,
+        }
+
+    @staticmethod
+    def _to_finite_float(value: Any, default: float = 0.0) -> float:
+        try:
+            output = float(value)
+        except (TypeError, ValueError):
+            return float(default)
+        return output if np.isfinite(output) else float(default)
 
     @staticmethod
     def _date_range(value) -> list[date]:

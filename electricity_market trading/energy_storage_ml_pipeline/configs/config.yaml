@@ -275,7 +275,7 @@ profit_pipeline:
   # - v2_price_only: v2，按验证集套利收益选择价格模型/融合模型，只导出 price-only
   # - v3_window_rerank: v3，在 v2 backbone 上增加 pure window rerank
   # - v3_1_hybrid_rerank: v3.1，增加 residual hybrid rerank，并自动选择主提交
-  algorithm: v3_window_rerank
+  algorithm: v2_price_only
   final_mode: auto  # auto / price_only / window_rerank / hybrid_residual
 
   # A. rolling / walk-forward validation。默认关闭以节省训练时间；正式提交前建议打开做稳定性重排。
@@ -1075,6 +1075,42 @@ window_decision:
     min_validation_gain: 100.0
     max_negative_day_increase: 0
     max_trade_day_increase: 0
+
+# ============================================================
+# 102 / WU-A：窗口均值 + 窗口排名价值模型
+# ============================================================
+window_utility:
+  # 不再让模型只学习单点 A，而是学习“以当前 slot 为起点的未来 8 点窗口均价”
+  # 和“该窗口在当天的相对高低排名”。这更贴近充放电窗口收益：
+  # profit(tc, td) = power_abs * 8 * (discharge_window_mean(td) - charge_window_mean(tc)).
+  enabled: true
+  experiment: WU-A
+  apply_to_main: false
+  base_backbone: blend_gbr_xgb_equal_052
+
+  mean_model:
+    class_key: extra_trees
+    params:
+      n_estimators: 500
+      min_samples_leaf: 3
+      max_features: 0.85
+      bootstrap: false
+      random_state: 42
+      n_jobs: -1
+
+  rank_model:
+    class_key: extra_trees
+    params:
+      n_estimators: 500
+      min_samples_leaf: 3
+      max_features: 0.85
+      bootstrap: false
+      random_state: 43
+      n_jobs: -1
+
+  # 只对 WU 输出候选做验证集选择，不改变 052 主输出。
+  # alpha 越大，窗口均值模型对 052 price-only 的干预越强。
+  blend_alpha_grid: [0.10, 0.20, 0.30, 0.40, 0.50]
 
 # ============================================================
 # 策略层 A/B/C 实验。默认关闭，不影响 v2_price_only 主流程复现。

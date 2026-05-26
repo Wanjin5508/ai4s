@@ -35,6 +35,7 @@ from src.energy_pipeline.optimization.holiday_template import HolidayTemplateStr
 from src.energy_pipeline.optimization.strategy import FixedWindowDailySpreadStrategy
 from src.energy_pipeline.optimization.threshold_search import search_best_threshold
 from src.energy_pipeline.optimization.window_rerank import WindowRerankSelector
+from src.energy_pipeline.optimization.window_utility import WindowUtilitySelector
 from src.energy_pipeline.reporting.exporter import ExperimentExporter
 from src.energy_pipeline.training.daily_decision import DailyDecisionGate
 from src.energy_pipeline.training.evaluator import Evaluator
@@ -332,6 +333,10 @@ def run_profit_pipeline(config, algorithm: str) -> None:
 
     daily_decision_enabled = bool(get_config(config, "daily_decision.enabled", False))
     window_decision_enabled = bool(get_config(config, "window_decision.enabled", False))
+    window_utility_enabled = bool(get_config(config, "window_utility.enabled", False))
+    window_utility_apply_to_main = window_utility_enabled and bool(
+        get_config(config, "window_utility.apply_to_main", False)
+    )
     holiday_template_enabled = bool(get_config(config, "holiday_template_strategy.enabled", False))
     global_similar_day_enabled = bool(get_config(config, "global_similar_day.enabled", False))
     global_similar_day_apply_to_main = global_similar_day_enabled and bool(
@@ -342,6 +347,15 @@ def run_profit_pipeline(config, algorithm: str) -> None:
     )
     if daily_decision_enabled and window_decision_enabled:
         raise ValueError("daily_decision 与 window_decision 不应同时启用；请一次只跑一个策略层实验。")
+    if window_utility_enabled and do_window:
+        raise ValueError("window_utility 当前只支持 v2_price_only；请关闭 v3/v3.1 后再运行 WU-A。")
+    if window_utility_apply_to_main and (
+        daily_decision_enabled
+        or window_decision_enabled
+        or holiday_template_apply_to_main
+        or global_similar_day_apply_to_main
+    ):
+        raise ValueError("window_utility.apply_to_main=true 时不应与其他会改写 output.csv 的策略层同时启用。")
     if holiday_template_enabled and (daily_decision_enabled or window_decision_enabled or do_window):
         raise ValueError("holiday_template_strategy 当前只支持 v2_price_only，且不应与 daily/window 决策层同时启用。")
     if global_similar_day_apply_to_main and (daily_decision_enabled or window_decision_enabled or do_window or holiday_template_enabled):
@@ -360,6 +374,7 @@ def run_profit_pipeline(config, algorithm: str) -> None:
                 do_window
                 or daily_decision_enabled
                 or window_decision_enabled
+                or window_utility_apply_to_main
                 or holiday_template_apply_to_main
                 or global_similar_day_apply_to_main
             )
@@ -507,6 +522,52 @@ def run_profit_pipeline(config, algorithm: str) -> None:
             window_decision_result.applied_to_main,
             window_decision_result.best_alpha,
             window_decision_result.selected_alpha,
+        )
+
+    if window_utility_enabled:
+        experiment = str(get_config(config, "window_utility.experiment", "WU-A"))
+        logger.info("运行 %s window_utility 窗口均值/排序策略实验...", experiment)
+        utility_result = WindowUtilitySelector(config).fit_select_apply(
+            dataset=dataset,
+            full_bundle=full_bundle,
+            valid_price_pred=price_result.valid_predictions[best_price.name],
+            full_train_price_pred=refit_price.train_prediction,
+            test_price_pred=refit_price.test_prediction,
+            price_threshold=best_price.best_threshold,
+            base_candidate_name=best_price.name,
+        )
+        exporter.export_dataframe(
+            utility_result.validation_summary,
+            "reports",
+            "window_utility_validation_summary.csv",
+        )
+        exporter.export_dataframe(
+            utility_result.valid_daily,
+            "reports",
+            "window_utility_valid_daily.csv",
+        )
+        exporter.export_dataframe(
+            utility_result.test_daily,
+            "reports",
+            "window_utility_test_daily.csv",
+        )
+        exporter.export_json(
+            utility_result.summary,
+            "reports",
+            "window_utility_summary.json",
+        )
+        for filename, submission in utility_result.submissions.items():
+            exporter.export_power_submission(submission, filename)
+        if window_utility_apply_to_main:
+            best_filename = utility_result.summary["exported_files"][0] if utility_result.summary["exported_files"] else ""
+            if not best_filename:
+                raise RuntimeError("window_utility.apply_to_main=true，但没有生成候选提交。")
+            exporter.export_power_submission(utility_result.submissions[best_filename], "output.csv")
+        logger.info(
+            "window_utility 完成: best=%s, delta_vs_base=%.3f, exported=%s",
+            utility_result.summary["best_method"],
+            utility_result.summary["best_delta_vs_base"],
+            utility_result.summary["exported_files"],
         )
 
     if holiday_template_enabled:

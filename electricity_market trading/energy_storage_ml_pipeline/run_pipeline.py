@@ -183,6 +183,22 @@ def run_profit_pipeline(config, algorithm: str) -> None:
         config.window_rerank.enable_hybrid_residual = False
     elif algorithm == "v3_1_hybrid_rerank":
         config.window_rerank.enable_hybrid_residual = True
+    if do_window:
+        enabled_window_models = [
+            getattr(model_cfg, "name", "<unnamed>")
+            for model_cfg in getattr(config, "window_models", [])
+            if bool(getattr(model_cfg, "enabled", False))
+        ]
+        if not enabled_window_models:
+            raise RuntimeError(
+                f"{algorithm} 需要至少启用一个 window_models；否则不会真正训练窗口 rerank。"
+            )
+        logger.info(
+            "window rerank 生效: algorithm=%s, hybrid_residual=%s, window_models=%s",
+            algorithm,
+            bool(get_config(config, "window_rerank.enable_hybrid_residual", False)),
+            enabled_window_models,
+        )
 
     window_selection = None
     train_candidates = None

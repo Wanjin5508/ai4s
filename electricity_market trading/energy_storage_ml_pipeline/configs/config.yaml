@@ -700,15 +700,15 @@ holiday_template_strategy:
     min_profit_gain_ratio: 0.03
 
 # ============================================================
-# 096 / GSD-A2：全局相似日作为 052 窗口可信度诊断，不改提交
+# 097 / GSD-GATE-A：全局相似日置信度风险过滤，不改主提交
 # ============================================================
 global_similar_day:
-  # 095 证明：在同一条预测价格曲线上，任何相似日候选窗口都很难超过
-  # price-only 全局搜索窗口。GSD-A2 不再尝试直接替换窗口，而是用相似日
-  # 历史真实价格形态评估 052 当前窗口的可信度和潜在误差风险。
+  # 096 证明：相似日候选直接替换窗口的共识仍偏弱，但相似日真实价格形态
+  # 能识别少数 052 当前窗口的高冲突风险日。GSD-GATE-A 不改主 output.csv，
+  # 只额外导出 skip-trade 候选，用来验证“猜不准的天少操作”是否有效。
   enabled: true
-  experiment: GSD-A2-confidence-diagnostic
-  mode: confidence_diagnostic  # signal_only / confidence_diagnostic / candidate_gate
+  experiment: GSD-GATE-A-risk-skip
+  mode: confidence_risk_gate  # signal_only / confidence_diagnostic / confidence_risk_gate / candidate_gate
   apply_to_main: false
   export_candidate_submission: false
   output_filename: output_global_similar_day.csv
@@ -777,6 +777,34 @@ global_similar_day:
       profit_ratio: 0.35
       regret: 0.15
       negative_rate: 0.10
+
+  risk_gate:
+    # 风险过滤只导出候选文件，不自动覆盖主 output.csv。
+    # action=skip_day 表示将被选中日期的 power 全部置 0。
+    # severe3 更保守：只跳过同时出现 high_similar_regret 和 high_negative_rate
+    # 的日期；severe5 放宽为 high_similar_regret 前 5 天。
+    enabled: true
+    export_submissions: true
+    variants:
+      - name: gsd_skip_severe3_regret_negative
+        enabled: true
+        output_filename: output_gsd_skip_severe3.csv
+        action: skip_day
+        high_conflict_only: true
+        require_reasons: [high_similar_regret, high_negative_rate]
+        sort_by: similar_day_confidence_score
+        ascending: true
+        max_days: 3
+
+      - name: gsd_skip_severe5_regret
+        enabled: true
+        output_filename: output_gsd_skip_severe5.csv
+        action: skip_day
+        high_conflict_only: true
+        require_reasons: [high_similar_regret]
+        sort_by: similar_day_confidence_score
+        ascending: true
+        max_days: 5
 
 # ============================================================
 # 089 / CAL-A：日期 regime 诊断，不改变提交

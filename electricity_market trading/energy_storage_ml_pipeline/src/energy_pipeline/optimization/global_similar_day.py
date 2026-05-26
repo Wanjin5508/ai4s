@@ -30,7 +30,9 @@ class GlobalSimilarDayResult:
     gate_report: pd.DataFrame
     confidence_report: pd.DataFrame
     summary: dict[str, Any]
+    risk_gate_report: pd.DataFrame | None = None
     candidate_submission: pd.DataFrame | None = None
+    candidate_submissions: dict[str, pd.DataFrame] | None = None
 
 
 class GlobalSimilarDayStrategy:
@@ -168,6 +170,10 @@ class GlobalSimilarDayStrategy:
 
         gate_report = self._build_gate_report(candidate_report)
         confidence_report = self._build_confidence_report(daily_signals)
+        risk_gate_report, risk_gate_submissions = self._build_risk_gate_outputs(
+            base=base,
+            daily_signals=daily_signals,
+        )
         summary = {
             "enabled": True,
             "experiment": self.experiment,
@@ -191,6 +197,14 @@ class GlobalSimilarDayStrategy:
             "high_conflict_days": int(daily_signals["base_window_high_conflict"].sum())
             if "base_window_high_conflict" in daily_signals and len(daily_signals)
             else 0,
+            "risk_gate_enabled": bool(get_config(self.config, "global_similar_day.risk_gate.enabled", False)),
+            "risk_gate_variants": int(len(risk_gate_submissions)),
+            "risk_gate_changed_days": {
+                str(row["variant"]): int(row["changed_days"])
+                for _, row in risk_gate_report.iterrows()
+            }
+            if risk_gate_report is not None and not risk_gate_report.empty
+            else {},
         }
 
         return GlobalSimilarDayResult(
@@ -199,7 +213,9 @@ class GlobalSimilarDayStrategy:
             gate_report=gate_report,
             confidence_report=confidence_report,
             summary=summary,
+            risk_gate_report=risk_gate_report,
             candidate_submission=candidate_submission,
+            candidate_submissions=risk_gate_submissions,
         )
 
     def _prepare_frame(self, frame: pd.DataFrame, require_target: bool) -> pd.DataFrame:
@@ -626,6 +642,159 @@ class GlobalSimilarDayStrategy:
                 int(selected["discharge_start"]),
             )
         return output.drop(columns=["date_tmp"])
+
+    def _build_risk_gate_outputs(
+        self,
+        base: pd.DataFrame,
+        daily_signals: pd.DataFrame,
+    ) -> tuple[pd.DataFrame, dict[str, pd.DataFrame]]:
+        """Export conservative skip-trade candidates from similar-day risk.
+
+        097 / GSD-GATE-A deliberately does not replace windows.  It uses the
+        confidence diagnostics from 096 to answer a narrower question: on days
+        where historically similar days strongly disagree with the 052 window,
+        is it better to avoid trading than to trust the price-only curve?
+
+        Each configured variant selects risky days by interpretable rules, then
+        sets ``power=0`` for those days in an extra submission file.  The main
+        ``output.csv`` remains unchanged unless a later experiment explicitly
+        enables a main-output override.
+        """
+        if not bool(get_config(self.config, "global_similar_day.risk_gate.enabled", False)):
+            return pd.DataFrame(), {}
+        if daily_signals.empty:
+            return pd.DataFrame(), {}
+
+        raw_variants = get_config(self.config, "global_similar_day.risk_gate.variants", [])
+        variants = namespace_to_dict(raw_variants)
+        if not isinstance(variants, list) or not variants:
+            raise ValueError("global_similar_day.risk_gate.enabled=true 但 variants 为空。")
+
+        export_submissions = bool(
+            get_config(self.config, "global_similar_day.risk_gate.export_submissions", True)
+        )
+        report_records: list[dict[str, Any]] = []
+        submissions: dict[str, pd.DataFrame] = {}
+
+        for idx, variant in enumerate(variants, start=1):
+            if not isinstance(variant, dict):
+                raise ValueError(f"global_similar_day.risk_gate variant 必须是 dict: {variant}")
+            if not bool(variant.get("enabled", True)):
+                continue
+
+            name = str(variant.get("name", f"risk_gate_{idx}")).strip()
+            if not name:
+                raise ValueError("global_similar_day.risk_gate variant.name 不能为空。")
+            output_filename = str(variant.get("output_filename", f"output_{name}.csv")).strip()
+            if not output_filename:
+                raise ValueError(f"global_similar_day.risk_gate {name} 缺少 output_filename。")
+
+            selected_days = self._select_risk_gate_days(daily_signals, variant)
+            submission, changed_rows = self._apply_risk_gate_action(base, selected_days, variant)
+            report_records.append(
+                {
+                    "variant": name,
+                    "output_filename": output_filename,
+                    "action": str(variant.get("action", "skip_day")),
+                    "selected_days": "|".join(str(d) for d in selected_days),
+                    "changed_days": int(len(selected_days)),
+                    "changed_power_rows": int(changed_rows),
+                    "max_days": int(variant.get("max_days", 0) or 0),
+                    "require_reasons": "|".join(str(v) for v in variant.get("require_reasons", []) or []),
+                    "require_any_reasons": "|".join(str(v) for v in variant.get("require_any_reasons", []) or []),
+                    "max_confidence_score": variant.get("max_confidence_score", ""),
+                    "min_regret_ratio": variant.get("min_regret_ratio", ""),
+                    "min_negative_profit_rate": variant.get("min_negative_profit_rate", ""),
+                    "max_support_score": variant.get("max_support_score", ""),
+                }
+            )
+            if export_submissions:
+                submissions[output_filename] = submission
+
+        return pd.DataFrame(report_records), submissions
+
+    def _select_risk_gate_days(self, daily_signals: pd.DataFrame, variant: dict[str, Any]) -> list[date]:
+        work = daily_signals.copy()
+        if "date" not in work.columns:
+            return []
+        work["date_tmp"] = pd.to_datetime(work["date"]).dt.date
+
+        if bool(variant.get("high_conflict_only", True)) and "base_window_high_conflict" in work.columns:
+            work = work[work["base_window_high_conflict"].astype(bool)].copy()
+
+        explicit_dates = variant.get("dates", []) or []
+        if explicit_dates:
+            explicit_set = {pd.Timestamp(v).date() for v in explicit_dates}
+            work = work[work["date_tmp"].isin(explicit_set)].copy()
+
+        require_reasons = [str(v) for v in variant.get("require_reasons", []) or []]
+        if require_reasons:
+            work = work[
+                work["base_window_conflict_reasons"].fillna("").map(
+                    lambda value: all(reason in set(str(value).split("|")) for reason in require_reasons)
+                )
+            ].copy()
+
+        require_any = [str(v) for v in variant.get("require_any_reasons", []) or []]
+        if require_any:
+            work = work[
+                work["base_window_conflict_reasons"].fillna("").map(
+                    lambda value: any(reason in set(str(value).split("|")) for reason in require_any)
+                )
+            ].copy()
+
+        thresholds = [
+            ("similar_day_confidence_score", "max_confidence_score", "<="),
+            ("similar_base_window_regret_ratio", "min_regret_ratio", ">="),
+            ("similar_base_window_negative_rate", "min_negative_profit_rate", ">="),
+            ("base_window_support_score", "max_support_score", "<="),
+        ]
+        for col, key, op in thresholds:
+            if key not in variant or variant.get(key) is None or col not in work.columns:
+                continue
+            threshold = float(variant[key])
+            values = pd.to_numeric(work[col], errors="coerce")
+            if op == "<=":
+                work = work[values <= threshold].copy()
+            else:
+                work = work[values >= threshold].copy()
+
+        sort_by = str(variant.get("sort_by", "similar_day_confidence_score"))
+        if sort_by in work.columns:
+            ascending = bool(variant.get("ascending", True))
+            work = work.sort_values([sort_by, "date_tmp"], ascending=[ascending, True])
+        else:
+            work = work.sort_values("date_tmp")
+
+        max_days = int(variant.get("max_days", 0) or 0)
+        if max_days > 0:
+            work = work.head(max_days)
+        return list(work["date_tmp"])
+
+    def _apply_risk_gate_action(
+        self,
+        base: pd.DataFrame,
+        selected_days: list[date],
+        variant: dict[str, Any],
+    ) -> tuple[pd.DataFrame, int]:
+        output = base.copy()
+        if not selected_days:
+            return output.drop(columns=["date_tmp"]), 0
+
+        action = str(variant.get("action", "skip_day")).strip().lower()
+        mask = output["date_tmp"].isin(set(selected_days))
+        before_power = pd.to_numeric(output.loc[mask, "power"], errors="coerce").fillna(0.0)
+        if action == "skip_day":
+            output.loc[mask, "power"] = 0
+        elif action == "scale_power":
+            scale = float(variant.get("power_scale", 0.0))
+            output.loc[mask, "power"] = pd.to_numeric(output.loc[mask, "power"], errors="coerce").fillna(0.0) * scale
+        else:
+            raise ValueError(f"未知 global_similar_day.risk_gate action: {action}")
+
+        after_power = pd.to_numeric(output.loc[mask, "power"], errors="coerce").fillna(0.0)
+        changed_rows = int((before_power.to_numpy(dtype=float) != after_power.to_numpy(dtype=float)).sum())
+        return output.drop(columns=["date_tmp"]), changed_rows
 
     def _build_gate_report(self, candidate_report: pd.DataFrame) -> pd.DataFrame:
         if candidate_report.empty:

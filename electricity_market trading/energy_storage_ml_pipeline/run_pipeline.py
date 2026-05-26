@@ -563,11 +563,20 @@ def run_profit_pipeline(config, algorithm: str) -> None:
             "reports",
             "global_similar_day_confidence_report.csv",
         )
+        if global_result.risk_gate_report is not None and not global_result.risk_gate_report.empty:
+            exporter.export_dataframe(
+                global_result.risk_gate_report,
+                "reports",
+                "global_similar_day_risk_gate_report.csv",
+            )
         exporter.export_json(
             global_result.summary,
             "reports",
             "global_similar_day_summary.json",
         )
+        if global_result.candidate_submissions:
+            for output_filename, submission in global_result.candidate_submissions.items():
+                exporter.export_power_submission(submission, output_filename)
         if global_result.candidate_submission is not None:
             output_filename = str(
                 get_config(config, "global_similar_day.output_filename", "output_global_similar_day.csv")

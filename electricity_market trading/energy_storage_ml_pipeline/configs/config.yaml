@@ -700,13 +700,15 @@ holiday_template_strategy:
     min_profit_gain_ratio: 0.03
 
 # ============================================================
-# 099 / GSD-PROFILE-B：相似日价格曲线形态修正 + 损失 gate
+# 100 / WS-DELTA-A：窗口层 delta 选择实验
 # ============================================================
 global_similar_day:
+  # 097-099 已证明 GSD 不适合单独生成提交。100 把相似日 profile 作为
+  # window_decision 的辅助候选来源，因此这里关闭单独 GSD 导出。
   # 097 证明：把相似日高冲突信号直接解释为“整天不交易”会伤分。
   # 098 的 A05 仍低于 052，但降幅小于整天跳过。GSD-PROFILE-B 继续使用
   # alpha=0.05 的形态修正，但只保留在 052 原预测曲线上损失很小的窗口微调。
-  enabled: true
+  enabled: false
   experiment: GSD-PROFILE-B-gated-a05
   mode: price_profile_blend  # signal_only / confidence_diagnostic / confidence_risk_gate / price_profile_blend / candidate_gate
   apply_to_main: false
@@ -948,22 +950,15 @@ daily_decision:
     period_disagreement_penalty: 0.90
 
 # ============================================================
-# LOW-C：日内相对低价/高价概率作为窗口排序先验
+# 100 / WS-DELTA-A：候选窗口是否优于 052 rank1
 # ============================================================
 window_decision:
-  # LOW-C 不重训新的价格曲线，也不启用 v3 的大候选池收益回归 rerank。
-  # 它先用训练集真实价格构造“每天内部低分位/高分位”标签，再用 OOF 分类器生成
-  # price_regime_daily_*_prob 概率列。
-  # 与 LOW-B 不同，本轮不再依赖“是否替换 rank1”的分类概率，而是直接把
-  # daily_low/daily_high 概率构造成窗口排序先验：
-  #   regime_prior = charge_daily_low + discharge_daily_high
-  #                  - charge_daily_high - discharge_daily_low
-  # 只有当候选窗口的 regime_prior 明显好于 price-only rank1，且预测收益差距
-  # 仍在很小范围内时，才允许小权重修正 price_pred_profit。
-  # 若验证集没有明确增益，则主 output.csv 自动回退到 price-only，
-  # 另保留 output_window_decision.csv 供人工复盘。
-  enabled: false
-  experiment: LOW-C
+  # WS-DELTA-A 不再让 GSD/LOW-C 单独改提交，而是把多路窗口候选交给
+  # delta selector 判断“是否应该替换 052 price-only rank1 窗口”。
+  # 训练标签是 candidate_target_profit - price_best_target_profit，
+  # 部署时 rank1 永远是 fallback，只有分类概率和 delta 预测同时过门槛才替换。
+  enabled: true
+  experiment: WS-DELTA-A
   mode: candidate_classifier
   base_backbone: blend_gbr_xgb_equal_052
 
@@ -971,11 +966,33 @@ window_decision:
     # 使用 OOF 价格预测构造训练候选，和验证/测试的 out-of-sample 状态更一致。
     # 这是 WS-A 和早期 in-sample rerank 最大的区别。
     use_oof_train_candidates: true
-    # 先只在 price_spread top20 内做重排，避免多路召回把候选空间放得过大。
+    # 多路候选召回：
+    # - price_spread: 052 价格曲线 rank1/topk；
+    # - charge_low / discharge_high / rank_combo: 低充高放的局部近邻；
+    # - aux_price_gsd_profile_a05: 相似日 shape 只作为候选来源，不直接决策。
     topk_per_day: 20
-    recall_methods: [price_spread]
-    topk_per_method: 20
-    max_total_candidates: 20
+    recall_methods: [price_spread, charge_low, discharge_high, rank_combo]
+    topk_per_method: 12
+    max_total_candidates: 60
+    aux_price_recall:
+      enabled: true
+      cols: [aux_price_gsd_profile_a05]
+      topk_per_curve: 8
+
+  similar_day_profile:
+    # 为 window_decision 生成辅助价格曲线。训练侧会排除当天自身，
+    # 避免用当天真实价格形态构造当天候选。
+    enabled: true
+    top_k: 12
+    min_feature_count: 12
+    temperature: 0.6
+    min_profile_std: 1.0e-6
+    profile_z_clip: 3.0
+    variants:
+      - name: gsd_profile_a05
+        enabled: true
+        alpha: 0.05
+        column: aux_price_gsd_profile_a05
 
   price_regime_features:
     # 训练标签来自真实价格，但只在训练侧使用；验证/测试只接收模型预测概率，
@@ -1044,17 +1061,15 @@ window_decision:
 
   scoring:
     # rank1 price-only 窗口永远作为 fallback。
-    # LOW-C 不使用 p_beats_price_best / pred_delta_vs_price_best 做门控；
-    # 它只验证 daily_low/daily_high 能否作为“小权重窗口排序先验”修正局部窗口。
-    # 合格候选:
-    # 1. price_pred_profit_gap_to_best <= max_pred_profit_gap_to_best_grid；
-    # 2. regime_prior_score_norm - price_best_regime_prior_score_norm
-    #    >= min_regime_score_improvement_grid。
-    # score = price_pred_profit + lambda * regime_prior_improvement_vs_price_best。
-    method: price_regime_prior_boost
-    lambda_grid: [100.0, 300.0, 500.0, 800.0]
-    max_pred_profit_gap_to_best_grid: [100.0, 200.0, 300.0]
-    min_regime_score_improvement_grid: [0.02, 0.05, 0.08]
+    # 非 rank1 候选必须同时满足：
+    # 1. p_beats_price_best >= probability_threshold；
+    # 2. pred_delta_vs_price_best >= min_pred_delta；
+    # 3. price_pred_profit_gap_to_best <= max_pred_profit_gap_to_best。
+    method: replace_if_beats_price_best
+    beta_grid: [0.10, 0.25, 0.50]
+    probability_threshold_grid: [0.55, 0.60, 0.65, 0.70]
+    min_pred_delta_grid: [0.0, 100.0, 300.0, 500.0]
+    max_pred_profit_gap_to_best: 1000.0
 
   selection:
     min_validation_gain: 100.0

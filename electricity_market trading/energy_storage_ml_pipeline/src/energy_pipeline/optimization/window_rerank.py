@@ -132,6 +132,8 @@ def get_multirecall_candidates_by_pred_price(
     recall_methods: list[str] | None = None,
     topk_per_method: int | None = None,
     max_total_candidates: int | None = None,
+    extra_price_curves: dict[str, np.ndarray] | None = None,
+    extra_curve_topk: int | None = None,
 ) -> list[dict[str, Any]]:
     """多路召回合法窗口候选。
 
@@ -154,6 +156,7 @@ def get_multirecall_candidates_by_pred_price(
     )
     if len(all_df) == 0:
         return []
+    base_by_key = {(int(r["tc"]), int(r["td"])): r.to_dict() for _, r in all_df.iterrows()}
 
     selected: dict[tuple[int, int], dict[str, Any]] = {}
 
@@ -180,12 +183,44 @@ def get_multirecall_candidates_by_pred_price(
             raise ValueError(f"未知 window candidate recall method: {method}")
         add_rows(rows, method)
 
+    if extra_price_curves:
+        curve_topk = int(extra_curve_topk or topk_per_method or topk)
+        for curve_name, curve_values in extra_price_curves.items():
+            curve_prices = np.asarray(curve_values, dtype=float)
+            if len(curve_prices) != points_per_day or not np.isfinite(curve_prices).all():
+                continue
+            curve_df = enumerate_legal_window_records(
+                prices=curve_prices,
+                points_per_day=points_per_day,
+                charge_window_size=charge_window_size,
+                discharge_window_size=discharge_window_size,
+                power_abs=power_abs,
+            )
+            if len(curve_df) == 0:
+                continue
+            method = f"aux_{curve_name}"
+            for _, r in curve_df.sort_values("price_pred_profit", ascending=False).head(curve_topk).iterrows():
+                key = (int(r["tc"]), int(r["td"]))
+                base_rec = base_by_key.get(key)
+                if base_rec is None:
+                    continue
+                if key not in selected:
+                    selected[key] = dict(base_rec)
+                    selected[key]["recall_sources"] = set()
+                selected[key]["recall_sources"].add(method)
+                selected[key][f"{curve_name}_recall_profit"] = float(r["price_pred_profit"])
+
     records = list(selected.values())
+    all_recall_methods = list(recall_methods)
+    if extra_price_curves:
+        all_recall_methods.extend(f"aux_{curve_name}" for curve_name in extra_price_curves)
+
     for rec in records:
         sources = set(rec.pop("recall_sources"))
         rec["recall_source_count"] = int(len(sources))
-        for method in recall_methods:
-            rec[f"recall_from_{method}"] = int(method in sources)
+        for method in all_recall_methods:
+            safe_method = str(method).replace(":", "_").replace("/", "_")
+            rec[f"recall_from_{safe_method}"] = int(method in sources)
 
     records.sort(key=lambda x: float(x["price_pred_profit"]), reverse=True)
     return records[: int(max_total_candidates)]
@@ -264,6 +299,8 @@ def build_one_day_candidates(
     topk_per_method: int | None = None,
     max_total_candidates: int | None = None,
     window_curve_cols: list[str] | None = None,
+    aux_price_recall_cols: list[str] | None = None,
+    aux_price_topk_per_curve: int | None = None,
 ) -> pd.DataFrame:
     day_df = day_df.sort_values(datetime_col).reset_index(drop=True)
     pred_prices = np.asarray(pred_prices, dtype=float)
@@ -272,6 +309,15 @@ def build_one_day_candidates(
 
     if window_curve_cols is None:
         window_curve_cols = get_window_curve_cols(day_df)
+
+    arrays: dict[str, np.ndarray] = {"pred_price": pred_prices}
+    for col in window_curve_cols:
+        arrays[col] = day_df[col].values.astype(float)
+    aux_price_cols = [col for col in arrays if str(col).startswith("aux_price_")]
+    if aux_price_recall_cols:
+        allowed_aux = set(aux_price_recall_cols)
+        aux_price_cols = [col for col in aux_price_cols if col in allowed_aux]
+    extra_price_curves = {col: arrays[col] for col in aux_price_cols}
 
     candidates = get_multirecall_candidates_by_pred_price(
         prices=pred_prices,
@@ -283,14 +329,13 @@ def build_one_day_candidates(
         recall_methods=recall_methods,
         topk_per_method=topk_per_method,
         max_total_candidates=max_total_candidates,
+        extra_price_curves=extra_price_curves,
+        extra_curve_topk=aux_price_topk_per_curve,
     )
     if not candidates:
         return pd.DataFrame()
 
     best_price_profit = max(float(c["price_pred_profit"]) for c in candidates)
-    arrays: dict[str, np.ndarray] = {"pred_price": pred_prices}
-    for col in window_curve_cols:
-        arrays[col] = day_df[col].values.astype(float)
     risk_context_cols = [
         c
         for c in day_df.columns
@@ -387,6 +432,8 @@ def build_candidate_dataset(
     recall_methods: list[str] | None = None,
     topk_per_method: int | None = None,
     max_total_candidates: int | None = None,
+    aux_price_recall_cols: list[str] | None = None,
+    aux_price_topk_per_curve: int | None = None,
 ) -> pd.DataFrame:
     df = frame.copy().sort_values(datetime_col).reset_index(drop=True)
     pred_price = np.asarray(pred_price, dtype=float)
@@ -415,6 +462,8 @@ def build_candidate_dataset(
             topk_per_method=topk_per_method,
             max_total_candidates=max_total_candidates,
             window_curve_cols=window_curve_cols,
+            aux_price_recall_cols=aux_price_recall_cols,
+            aux_price_topk_per_curve=aux_price_topk_per_curve,
         )
         if len(cand) > 0:
             outputs.append(cand)

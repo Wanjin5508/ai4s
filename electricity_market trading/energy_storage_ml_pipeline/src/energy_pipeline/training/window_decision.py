@@ -96,15 +96,31 @@ class WindowDecisionSelector:
         label_col = self._label_col()
         regime_builder = PriceRegimeFeatureBuilder(self.config)
         regime_valid = regime_builder.add_validation_features(dataset)
+        valid_train_frame = self._add_similar_day_profile_aux_prices(
+            frame=regime_valid.train_frame,
+            pred_price=train_price_pred,
+            reference_frame=regime_valid.train_frame,
+            datetime_col=dataset.datetime_col,
+            target_col=dataset.target_col,
+            exclude_same_date=True,
+        )
+        valid_eval_frame = self._add_similar_day_profile_aux_prices(
+            frame=regime_valid.eval_frame,
+            pred_price=valid_price_pred,
+            reference_frame=regime_valid.train_frame,
+            datetime_col=dataset.datetime_col,
+            target_col=dataset.target_col,
+            exclude_same_date=False,
+        )
 
         train_candidates = self._build_labeled_candidates(
-            frame=regime_valid.train_frame,
+            frame=valid_train_frame,
             pred_price=train_price_pred,
             datetime_col=dataset.datetime_col,
             target_col=dataset.target_col,
         )
         valid_candidates = self._build_labeled_candidates(
-            frame=regime_valid.eval_frame,
+            frame=valid_eval_frame,
             pred_price=valid_price_pred,
             datetime_col=dataset.datetime_col,
             target_col=dataset.target_col,
@@ -150,14 +166,30 @@ class WindowDecisionSelector:
         )
 
         regime_full = regime_builder.add_full_features(full_bundle)
-        full_train_candidates = self._build_labeled_candidates(
+        full_train_frame = self._add_similar_day_profile_aux_prices(
             frame=regime_full.train_frame,
+            pred_price=full_train_price_pred,
+            reference_frame=regime_full.train_frame,
+            datetime_col=self.config.data.datetime_col,
+            target_col=self.config.data.target_col,
+            exclude_same_date=True,
+        )
+        full_test_frame = self._add_similar_day_profile_aux_prices(
+            frame=regime_full.eval_frame,
+            pred_price=test_price_pred,
+            reference_frame=regime_full.train_frame,
+            datetime_col=self.config.data.datetime_col,
+            target_col=self.config.data.target_col,
+            exclude_same_date=False,
+        )
+        full_train_candidates = self._build_labeled_candidates(
+            frame=full_train_frame,
             pred_price=full_train_price_pred,
             datetime_col=self.config.data.datetime_col,
             target_col=self.config.data.target_col,
         )
         test_candidates = self._build_unlabeled_candidates(
-            frame=regime_full.eval_frame,
+            frame=full_test_frame,
             pred_price=test_price_pred,
             datetime_col=self.config.data.datetime_col,
         )
@@ -285,6 +317,13 @@ class WindowDecisionSelector:
         methods = list(get_config(self.config, "window_decision.candidates.recall_methods", ["price_spread"]))
         topk_per_method = int(get_config(self.config, "window_decision.candidates.topk_per_method", topk))
         max_total = int(get_config(self.config, "window_decision.candidates.max_total_candidates", topk))
+        aux_recall_enabled = bool(get_config(self.config, "window_decision.candidates.aux_price_recall.enabled", False))
+        aux_recall_cols = list(
+            get_config(self.config, "window_decision.candidates.aux_price_recall.cols", [])
+        )
+        aux_topk = int(
+            get_config(self.config, "window_decision.candidates.aux_price_recall.topk_per_curve", topk_per_method)
+        )
         return build_candidate_dataset(
             frame=frame,
             pred_price=pred_price,
@@ -298,6 +337,8 @@ class WindowDecisionSelector:
             recall_methods=methods,
             topk_per_method=topk_per_method,
             max_total_candidates=max_total,
+            aux_price_recall_cols=aux_recall_cols if aux_recall_enabled else None,
+            aux_price_topk_per_curve=aux_topk if aux_recall_enabled else None,
         )
 
     def _daily_oracle_profit(self, frame: pd.DataFrame, datetime_col: str, target_col: str) -> pd.DataFrame:
@@ -487,6 +528,286 @@ class WindowDecisionSelector:
         if col not in frame.columns:
             return pd.Series(0.0, index=frame.index, dtype=float)
         return pd.to_numeric(frame[col], errors="coerce").fillna(0.0).astype(float)
+
+    def _add_similar_day_profile_aux_prices(
+        self,
+        frame: pd.DataFrame,
+        pred_price: np.ndarray,
+        reference_frame: pd.DataFrame,
+        datetime_col: str,
+        target_col: str,
+        exclude_same_date: bool,
+    ) -> pd.DataFrame:
+        """Add similar-day profile price curves as ``aux_price_*`` columns.
+
+        WS-DELTA-A uses similar days differently from the failed GSD submission
+        experiments.  Here the similar-day shape is only an auxiliary recall
+        curve for candidate windows; it does not directly overwrite the final
+        strategy.  For training rows, the current day is excluded from the
+        reference pool so the auxiliary curve cannot copy its own true price
+        shape into the candidate generator.
+        """
+        if not bool(get_config(self.config, "window_decision.similar_day_profile.enabled", False)):
+            return frame
+        if target_col not in reference_frame.columns:
+            return frame
+
+        output = frame.copy().reset_index(drop=True)
+        pred_price = np.asarray(pred_price, dtype=float)
+        if len(output) != len(pred_price):
+            raise ValueError(
+                f"window_decision.similar_day_profile frame 长度 {len(output)} 与 pred_price 长度 {len(pred_price)} 不一致"
+            )
+        variants = self._similar_day_profile_variants()
+        for variant in variants:
+            if bool(variant.get("enabled", True)):
+                output[str(variant["column"])] = pred_price
+
+        specs = self._similar_day_profile_feature_specs()
+        reference_records = self._build_similar_day_reference_records(
+            reference_frame=reference_frame,
+            datetime_col=datetime_col,
+            target_col=target_col,
+            specs=specs,
+        )
+        if not reference_records:
+            return output
+
+        ref_matrix = pd.DataFrame({record["date"]: record["vector"] for record in reference_records}).T.astype(float)
+        ref_by_date = {record["date"]: record for record in reference_records}
+        feature_weights = self._similar_day_feature_weights(specs, ref_matrix.columns)
+
+        work = output.copy()
+        work[datetime_col] = pd.to_datetime(work[datetime_col])
+        work["date_tmp"] = work[datetime_col].dt.date
+        top_k = int(get_config(self.config, "window_decision.similar_day_profile.top_k", 12))
+        min_feature_count = int(get_config(self.config, "window_decision.similar_day_profile.min_feature_count", 12))
+        profile_z_clip = float(get_config(self.config, "window_decision.similar_day_profile.profile_z_clip", 3.0))
+        min_profile_std = float(get_config(self.config, "window_decision.similar_day_profile.min_profile_std", 1e-6))
+
+        for test_date, day in work.groupby("date_tmp", sort=True):
+            if len(day) != int(self.strategy_cfg["points_per_day"]):
+                continue
+            vector = self._similar_day_feature_vector(day, specs)
+            feature_cols = [col for col in ref_matrix.columns if col in vector.index]
+            feature_cols = [
+                col
+                for col in feature_cols
+                if ref_matrix[col].notna().sum() >= max(5, min(top_k, len(ref_matrix)))
+            ]
+            if len(feature_cols) < min_feature_count:
+                continue
+            ref_sub = ref_matrix[feature_cols].dropna(axis=0, how="any")
+            if exclude_same_date and test_date in ref_sub.index:
+                ref_sub = ref_sub.drop(index=test_date)
+            if len(ref_sub) == 0:
+                continue
+            topk = self._retrieve_similar_days(
+                train_matrix=ref_sub,
+                test_vector=vector[feature_cols].astype(float),
+                weights=feature_weights[feature_cols],
+                top_k=top_k,
+            )
+            if topk.empty:
+                continue
+            top_records = [ref_by_date[d] for d in topk["train_date"] if d in ref_by_date]
+            if not top_records:
+                continue
+            weights = self._normalize_weights(topk["similarity_weight"].to_numpy(dtype=float), len(top_records))
+            profile_z = self._weighted_similar_price_profile_z(top_records, weights, min_profile_std=min_profile_std)
+            if len(profile_z) != int(self.strategy_cfg["points_per_day"]):
+                continue
+            if profile_z_clip > 0:
+                profile_z = np.clip(profile_z, -profile_z_clip, profile_z_clip)
+
+            idx = day.index.to_numpy()
+            base_prices = pred_price[idx]
+            base_mean = float(np.mean(base_prices))
+            base_std = float(np.std(base_prices))
+            if not np.isfinite(base_std) or base_std < min_profile_std:
+                base_std = min_profile_std
+            profile_price = base_mean + base_std * profile_z
+            for variant in variants:
+                if not bool(variant.get("enabled", True)):
+                    continue
+                alpha = float(np.clip(float(variant.get("alpha", 0.05)), 0.0, 1.0))
+                col = str(variant["column"])
+                output.loc[idx, col] = (1.0 - alpha) * base_prices + alpha * profile_price
+
+        return output
+
+    def _similar_day_profile_variants(self) -> list[dict[str, Any]]:
+        raw_variants = get_config(self.config, "window_decision.similar_day_profile.variants", [])
+        variants = namespace_to_dict(raw_variants)
+        if not isinstance(variants, list) or not variants:
+            raise ValueError("window_decision.similar_day_profile.enabled=true 但 variants 为空。")
+        output = []
+        for variant in variants:
+            if not isinstance(variant, dict):
+                raise ValueError(f"window_decision.similar_day_profile variant 必须是 dict: {variant}")
+            name = str(variant.get("name", "")).strip()
+            if not name:
+                raise ValueError("window_decision.similar_day_profile variant.name 不能为空。")
+            column = str(variant.get("column", f"aux_price_{name}")).strip()
+            if not column.startswith("aux_price_"):
+                column = f"aux_price_{column}"
+            item = dict(variant)
+            item["column"] = column
+            output.append(item)
+        return output
+
+    def _similar_day_profile_feature_specs(self) -> list[dict[str, Any]]:
+        raw_specs = get_config(self.config, "window_decision.similar_day_profile.daily_features", None)
+        if raw_specs is None:
+            raw_specs = get_config(self.config, "global_similar_day.similarity.daily_features", [])
+        specs = namespace_to_dict(raw_specs)
+        if not isinstance(specs, list) or not specs:
+            raise ValueError("window_decision.similar_day_profile.daily_features 必须是非空 list。")
+        return specs
+
+    def _build_similar_day_reference_records(
+        self,
+        reference_frame: pd.DataFrame,
+        datetime_col: str,
+        target_col: str,
+        specs: list[dict[str, Any]],
+    ) -> list[dict[str, Any]]:
+        ref = reference_frame.copy()
+        ref[datetime_col] = pd.to_datetime(ref[datetime_col])
+        ref = ref.sort_values(datetime_col).reset_index(drop=True)
+        ref["date_tmp"] = ref[datetime_col].dt.date
+        records = []
+        for day_date, day in ref.groupby("date_tmp", sort=True):
+            if len(day) != int(self.strategy_cfg["points_per_day"]):
+                continue
+            prices = pd.to_numeric(day[target_col], errors="coerce").to_numpy(dtype=float)
+            if len(prices) != int(self.strategy_cfg["points_per_day"]) or not np.isfinite(prices).all():
+                continue
+            vector = self._similar_day_feature_vector(day, specs)
+            if len(vector) == 0:
+                continue
+            records.append({"date": day_date, "vector": vector, "prices": prices})
+        return records
+
+    def _similar_day_feature_vector(self, day: pd.DataFrame, specs: list[dict[str, Any]]) -> pd.Series:
+        values: dict[str, float] = {}
+        for spec in specs:
+            col = str(spec.get("column", "")).strip()
+            if not col or col not in day.columns:
+                continue
+            series = pd.to_numeric(day[col], errors="coerce")
+            if series.isna().all():
+                continue
+            stat_names = spec.get("stats", ["mean"])
+            if isinstance(stat_names, str):
+                stat_names = [stat_names]
+            for stat in stat_names:
+                stat_value = self._similar_day_daily_stat(series, str(stat))
+                if stat_value is None or not np.isfinite(stat_value):
+                    continue
+                values[f"{col}__{stat}"] = float(stat_value)
+        return pd.Series(values, dtype=float)
+
+    @staticmethod
+    def _similar_day_feature_weights(specs: list[dict[str, Any]], feature_cols) -> pd.Series:
+        weight_map = {}
+        for spec in specs:
+            col = str(spec.get("column", "")).strip()
+            stats = spec.get("stats", ["mean"])
+            if isinstance(stats, str):
+                stats = [stats]
+            for stat in stats:
+                weight_map[f"{col}__{stat}"] = float(spec.get("weight", 1.0))
+        return pd.Series({col: weight_map.get(col, 1.0) for col in feature_cols}, dtype=float)
+
+    def _retrieve_similar_days(
+        self,
+        train_matrix: pd.DataFrame,
+        test_vector: pd.Series,
+        weights: pd.Series,
+        top_k: int,
+    ) -> pd.DataFrame:
+        mean = train_matrix.mean(axis=0)
+        std = train_matrix.std(axis=0).replace(0.0, 1.0).fillna(1.0)
+        train_z = (train_matrix - mean) / std
+        test_z = (test_vector - mean) / std
+        weights = weights.reindex(train_z.columns).replace([np.inf, -np.inf], np.nan).fillna(1.0).clip(lower=0.0)
+        if float(weights.sum()) <= 0:
+            weights[:] = 1.0
+        distances = []
+        for train_date, row in train_z.iterrows():
+            diff = (row - test_z).astype(float).to_numpy(dtype=float)
+            w = weights.to_numpy(dtype=float)
+            distance = float(np.sqrt(float(np.sum(w * np.square(diff))) / max(float(np.sum(w)), 1e-12)))
+            distances.append((train_date, distance))
+        topk = pd.DataFrame(distances, columns=["train_date", "distance"]).sort_values("distance").head(int(top_k))
+        if topk.empty:
+            return topk
+        temperature = max(float(get_config(self.config, "window_decision.similar_day_profile.temperature", 0.6)), 1e-6)
+        min_distance = float(topk["distance"].min())
+        topk["similarity_weight"] = np.exp(-(topk["distance"].astype(float) - min_distance) / temperature)
+        topk["similarity_weight"] = topk["similarity_weight"] / max(float(topk["similarity_weight"].sum()), 1e-12)
+        return topk.reset_index(drop=True)
+
+    def _weighted_similar_price_profile_z(
+        self,
+        records: list[dict[str, Any]],
+        weights: np.ndarray,
+        min_profile_std: float,
+    ) -> np.ndarray:
+        profiles = []
+        for record in records:
+            prices = np.asarray(record["prices"], dtype=float)
+            std = float(np.std(prices))
+            if not np.isfinite(std) or std < min_profile_std:
+                std = min_profile_std
+            profiles.append((prices - float(np.mean(prices))) / std)
+        if not profiles:
+            return np.array([], dtype=float)
+        weights = self._normalize_weights(weights[: len(profiles)], len(profiles))
+        return np.average(np.vstack(profiles), axis=0, weights=weights)
+
+    @staticmethod
+    def _normalize_weights(weights: np.ndarray, expected_len: int) -> np.ndarray:
+        weights = np.asarray(weights, dtype=float)
+        if len(weights) != expected_len:
+            weights = np.ones(expected_len, dtype=float)
+        weights = np.where(np.isfinite(weights), weights, 0.0)
+        weight_sum = float(np.sum(weights))
+        if weight_sum <= 0:
+            return np.ones(expected_len, dtype=float) / max(expected_len, 1)
+        return weights / weight_sum
+
+    @staticmethod
+    def _similar_day_daily_stat(series: pd.Series, stat: str) -> float | None:
+        values = series.astype(float)
+        if stat == "mean":
+            return float(values.mean())
+        if stat == "max":
+            return float(values.max())
+        if stat == "min":
+            return float(values.min())
+        if stat == "std":
+            return float(values.std(ddof=0))
+        if stat == "range":
+            return float(values.max() - values.min())
+        if stat == "ramp_abs_max":
+            return float(values.diff().abs().max())
+        if stat == "ramp_mean_abs":
+            return float(values.diff().abs().mean())
+        if stat == "morning_mean":
+            return float(values.iloc[24:44].mean())
+        if stat == "midday_mean":
+            return float(values.iloc[44:64].mean())
+        if stat == "evening_mean":
+            return float(values.iloc[64:88].mean())
+        if stat == "night_mean":
+            return float(pd.concat([values.iloc[:24], values.iloc[88:]]).mean())
+        if stat == "argmax_slot":
+            return float(values.to_numpy(dtype=float).argmax())
+        if stat == "argmin_slot":
+            return float(values.to_numpy(dtype=float).argmin())
+        raise ValueError(f"未知 window_decision similar_day_profile daily stat: {stat}")
 
     def _fit_classifier(
         self,
@@ -965,7 +1286,18 @@ class WindowDecisionSelector:
             "diff_price_regime_daily_low_prob_mean",
             "diff_price_regime_daily_high_prob_mean",
         ]
-        cols = [c for c in preferred if c in candidates.columns]
+        dynamic = [
+            c
+            for c in candidates.columns
+            if str(c).startswith("recall_from_aux_price_")
+            or str(c).startswith("aux_price_")
+            or str(c).startswith("charge_aux_price_")
+            or str(c).startswith("discharge_aux_price_")
+            or str(c).startswith("diff_aux_price_")
+            or str(c).startswith("ratio_aux_price_")
+        ]
+        cols = [c for c in preferred + dynamic if c in candidates.columns]
+        cols = list(dict.fromkeys(cols))
         return candidates[cols].copy()
 
     def _label_target(self) -> str:

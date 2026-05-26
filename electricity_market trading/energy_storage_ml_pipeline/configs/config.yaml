@@ -700,15 +700,15 @@ holiday_template_strategy:
     min_profit_gain_ratio: 0.03
 
 # ============================================================
-# 097 / GSD-GATE-A：全局相似日置信度风险过滤，不改主提交
+# 098 / GSD-PROFILE-A：相似日价格曲线形态修正，不改主提交
 # ============================================================
 global_similar_day:
-  # 096 证明：相似日候选直接替换窗口的共识仍偏弱，但相似日真实价格形态
-  # 能识别少数 052 当前窗口的高冲突风险日。GSD-GATE-A 不改主 output.csv，
-  # 只额外导出 skip-trade 候选，用来验证“猜不准的天少操作”是否有效。
+  # 097 证明：把相似日高冲突信号直接解释为“整天不交易”会伤分。
+  # GSD-PROFILE-A 改为只使用 top-k 相似日真实价格的日内 shape，
+  # 小权重修正 052 预测价格曲线后重新搜索窗口。
   enabled: true
-  experiment: GSD-GATE-A-risk-skip
-  mode: confidence_risk_gate  # signal_only / confidence_diagnostic / confidence_risk_gate / candidate_gate
+  experiment: GSD-PROFILE-A
+  mode: price_profile_blend  # signal_only / confidence_diagnostic / confidence_risk_gate / price_profile_blend / candidate_gate
   apply_to_main: false
   export_candidate_submission: false
   output_filename: output_global_similar_day.csv
@@ -783,7 +783,7 @@ global_similar_day:
     # action=skip_day 表示将被选中日期的 power 全部置 0。
     # severe3 更保守：只跳过同时出现 high_similar_regret 和 high_negative_rate
     # 的日期；severe5 放宽为 high_similar_regret 前 5 天。
-    enabled: true
+    enabled: false
     export_submissions: true
     variants:
       - name: gsd_skip_severe3_regret_negative
@@ -805,6 +805,35 @@ global_similar_day:
         sort_by: similar_day_confidence_score
         ascending: true
         max_days: 5
+
+  profile_blend:
+    # 098 不再删掉整天交易，而是把相似历史日真实价格标准化为日内 shape：
+    #   similar_profile_z = weighted_mean((price - day_mean) / day_std)
+    # 再映射到当前 052 预测价格的均值和波动：
+    #   profile_price = ml_pred_mean + ml_pred_std * similar_profile_z
+    # 最终用小权重 alpha 融合：
+    #   final_price = (1 - alpha) * ml_pred + alpha * profile_price
+    # 这样只让相似日影响低价/高价相对位置，不直接引入历史绝对价格水平。
+    enabled: true
+    export_submissions: true
+    min_predicted_profit: 0.0
+    min_profile_std: 1.0e-6
+    profile_z_clip: 3.0
+    variants:
+      - name: gsd_profile_a05
+        enabled: true
+        alpha: 0.05
+        output_filename: output_gsd_profile_a05.csv
+
+      - name: gsd_profile_a10
+        enabled: true
+        alpha: 0.10
+        output_filename: output_gsd_profile_a10.csv
+
+      - name: gsd_profile_a15
+        enabled: true
+        alpha: 0.15
+        output_filename: output_gsd_profile_a15.csv
 
 # ============================================================
 # 089 / CAL-A：日期 regime 诊断，不改变提交

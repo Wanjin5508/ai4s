@@ -30,6 +30,7 @@ class GlobalSimilarDayResult:
     gate_report: pd.DataFrame
     confidence_report: pd.DataFrame
     summary: dict[str, Any]
+    profile_blend_report: pd.DataFrame | None = None
     risk_gate_report: pd.DataFrame | None = None
     candidate_submission: pd.DataFrame | None = None
     candidate_submissions: dict[str, pd.DataFrame] | None = None
@@ -98,6 +99,7 @@ class GlobalSimilarDayStrategy:
 
         daily_records: list[dict[str, Any]] = []
         candidate_records: list[dict[str, Any]] = []
+        profile_blend_records: list[dict[str, Any]] = []
         selected_by_date: dict[date, dict[str, Any]] = {}
 
         train_by_date = {record["date"]: record for record in train_daily.to_dict("records")}
@@ -145,6 +147,14 @@ class GlobalSimilarDayStrategy:
                 train_by_date=train_by_date,
                 base=base,
             )
+            profile_blend_records.extend(
+                self._build_profile_blend_records(
+                    signal=signal,
+                    topk=topk,
+                    train_by_date=train_by_date,
+                    base=base,
+                )
+            )
             candidates = self._annotate_candidate_gates(candidates)
             selected = self._select_candidate(candidates)
             selected_by_date[test_date] = selected
@@ -174,6 +184,15 @@ class GlobalSimilarDayStrategy:
             base=base,
             daily_signals=daily_signals,
         )
+        profile_blend_report = pd.DataFrame(profile_blend_records)
+        profile_blend_submissions = self._build_profile_blend_submissions(
+            base=base,
+            profile_blend_report=profile_blend_report,
+        )
+        profile_blend_report_for_export = profile_blend_report.drop(columns=["blended_price"], errors="ignore")
+        all_candidate_submissions = {}
+        all_candidate_submissions.update(profile_blend_submissions)
+        all_candidate_submissions.update(risk_gate_submissions)
         summary = {
             "enabled": True,
             "experiment": self.experiment,
@@ -205,6 +224,16 @@ class GlobalSimilarDayStrategy:
             }
             if risk_gate_report is not None and not risk_gate_report.empty
             else {},
+            "profile_blend_enabled": bool(get_config(self.config, "global_similar_day.profile_blend.enabled", False)),
+            "profile_blend_variants": int(profile_blend_report_for_export["variant"].nunique())
+            if not profile_blend_report_for_export.empty and "variant" in profile_blend_report_for_export
+            else 0,
+            "profile_blend_changed_days": {
+                str(variant): int(group["window_changed"].sum())
+                for variant, group in profile_blend_report_for_export.groupby("variant")
+            }
+            if not profile_blend_report_for_export.empty and "variant" in profile_blend_report_for_export
+            else {},
         }
 
         return GlobalSimilarDayResult(
@@ -213,9 +242,10 @@ class GlobalSimilarDayStrategy:
             gate_report=gate_report,
             confidence_report=confidence_report,
             summary=summary,
+            profile_blend_report=profile_blend_report_for_export,
             risk_gate_report=risk_gate_report,
             candidate_submission=candidate_submission,
-            candidate_submissions=risk_gate_submissions,
+            candidate_submissions=all_candidate_submissions,
         )
 
     def _prepare_frame(self, frame: pd.DataFrame, require_target: bool) -> pd.DataFrame:
@@ -642,6 +672,199 @@ class GlobalSimilarDayStrategy:
                 int(selected["discharge_start"]),
             )
         return output.drop(columns=["date_tmp"])
+
+    def _build_profile_blend_records(
+        self,
+        signal: dict[str, Any],
+        topk: pd.DataFrame,
+        train_by_date: dict[date, dict[str, Any]],
+        base: pd.DataFrame,
+    ) -> list[dict[str, Any]]:
+        """Blend the 052 prediction curve with similar-day intraday shape.
+
+        098 / GSD-PROFILE-A changes how similar days are used.  097 showed that
+        high-conflict similar-day signals should not be interpreted as "skip the
+        whole day".  This method instead extracts the normalized intraday price
+        shape from top-k historical similar days, maps that shape onto the mean
+        and volatility of the current ML prediction, then blends it back with a
+        small alpha.  The downstream window search still runs on a price curve,
+        so the experiment remains compatible with the existing price-only
+        interface while testing whether similar-day shape can improve window
+        placement.
+        """
+        if not bool(get_config(self.config, "global_similar_day.profile_blend.enabled", False)):
+            return []
+
+        test_date = pd.Timestamp(signal["date"]).date()
+        day = base[base["date_tmp"] == test_date]
+        if len(day) != self.points_per_day:
+            return []
+        base_prices = pd.to_numeric(day["实时价格"], errors="coerce").to_numpy(dtype=float)
+        if len(base_prices) != self.points_per_day or not np.isfinite(base_prices).all():
+            return []
+
+        top_records = [train_by_date[d] for d in topk["train_date"] if d in train_by_date]
+        if not top_records:
+            return []
+        weights = topk.loc[topk["train_date"].isin([r["date"] for r in top_records]), "similarity_weight"].to_numpy(
+            dtype=float
+        )
+        weights = self._normalize_weights(weights, len(top_records))
+
+        similar_profile_z, profile_std_mean = self._similar_price_profile_z(top_records, weights)
+        if len(similar_profile_z) != self.points_per_day:
+            return []
+
+        profile_z_clip = float(get_config(self.config, "global_similar_day.profile_blend.profile_z_clip", 3.0))
+        if profile_z_clip > 0:
+            similar_profile_z = np.clip(similar_profile_z, -profile_z_clip, profile_z_clip)
+
+        min_profile_std = float(get_config(self.config, "global_similar_day.profile_blend.min_profile_std", 1e-6))
+        base_mean = float(np.mean(base_prices))
+        base_std = float(np.std(base_prices))
+        if not np.isfinite(base_std) or base_std < min_profile_std:
+            base_std = min_profile_std
+        profile_price = base_mean + base_std * similar_profile_z
+        base_info = self._base_window_info(base, test_date)
+        base_power = self._power_from_slots(int(base_info["charge_start"]), int(base_info["discharge_start"]))
+        base_profit_on_base_curve = float(np.sum(base_prices * base_power))
+
+        variants = self._profile_blend_variants()
+        records: list[dict[str, Any]] = []
+        min_predicted_profit = float(
+            get_config(self.config, "global_similar_day.profile_blend.min_predicted_profit", 0.0)
+        )
+        for variant in variants:
+            if not bool(variant.get("enabled", True)):
+                continue
+            name = str(variant.get("name", "")).strip()
+            if not name:
+                raise ValueError("global_similar_day.profile_blend variant.name 不能为空。")
+            output_filename = str(variant.get("output_filename", f"output_{name}.csv")).strip()
+            alpha = float(variant.get("alpha", 0.05))
+            alpha = float(np.clip(alpha, 0.0, 1.0))
+            blended_price = (1.0 - alpha) * base_prices + alpha * profile_price
+            power, predicted_profit, charge_start, discharge_start = optimize_one_day_strategy(
+                blended_price,
+                points_per_day=self.points_per_day,
+                charge_window_size=self.charge_window_size,
+                discharge_window_size=self.discharge_window_size,
+                power_abs=self.power_abs,
+                min_predicted_profit=min_predicted_profit,
+            )
+            profile_profit_on_base_curve = float(np.sum(base_prices * power))
+            window_changed = bool(
+                int(charge_start) != int(base_info["charge_start"])
+                or int(discharge_start) != int(base_info["discharge_start"])
+            )
+            records.append(
+                {
+                    "variant": name,
+                    "output_filename": output_filename,
+                    "date": str(test_date),
+                    "alpha": alpha,
+                    "base_charge_start": int(base_info["charge_start"]),
+                    "base_discharge_start": int(base_info["discharge_start"]),
+                    "profile_charge_start": int(charge_start),
+                    "profile_discharge_start": int(discharge_start),
+                    "window_changed": window_changed,
+                    "base_predicted_profit": float(base_info["predicted_profit"]),
+                    "base_profit_on_base_curve": base_profit_on_base_curve,
+                    "profile_predicted_profit": float(predicted_profit),
+                    "profile_profit_on_base_curve": profile_profit_on_base_curve,
+                    "profile_profit_gain_on_base_curve": float(profile_profit_on_base_curve - base_profit_on_base_curve),
+                    "price_mae_vs_base": float(np.mean(np.abs(blended_price - base_prices))),
+                    "price_corr_vs_base": self._safe_corr(base_prices, blended_price),
+                    "profile_shape_std_mean": float(profile_std_mean),
+                    "similar_day_confidence_score": float(signal["similar_day_confidence_score"]),
+                    "base_window_support_score": float(signal["base_window_support_score"]),
+                    "similar_base_window_regret_ratio": float(signal["similar_base_window_regret_ratio"]),
+                    "similar_base_window_negative_rate": float(signal["similar_base_window_negative_rate"]),
+                    "base_window_high_conflict": bool(signal["base_window_high_conflict"]),
+                    "base_window_conflict_reasons": str(signal["base_window_conflict_reasons"]),
+                    "blended_price": blended_price.tolist(),
+                }
+            )
+        return records
+
+    def _profile_blend_variants(self) -> list[dict[str, Any]]:
+        raw_variants = get_config(self.config, "global_similar_day.profile_blend.variants", [])
+        variants = namespace_to_dict(raw_variants)
+        if not isinstance(variants, list) or not variants:
+            raise ValueError("global_similar_day.profile_blend.enabled=true 但 variants 为空。")
+        return variants
+
+    def _similar_price_profile_z(
+        self,
+        top_records: list[dict[str, Any]],
+        weights: np.ndarray,
+    ) -> tuple[np.ndarray, float]:
+        profiles = []
+        stds = []
+        min_profile_std = float(get_config(self.config, "global_similar_day.profile_blend.min_profile_std", 1e-6))
+        for record in top_records:
+            prices = np.asarray(record["prices"], dtype=float)
+            if len(prices) != self.points_per_day or not np.isfinite(prices).all():
+                continue
+            mean = float(np.mean(prices))
+            std = float(np.std(prices))
+            if not np.isfinite(std) or std < min_profile_std:
+                std = min_profile_std
+            profiles.append((prices - mean) / std)
+            stds.append(std)
+        if not profiles:
+            return np.array([], dtype=float), float("nan")
+        profiles_arr = np.vstack(profiles)
+        weights = self._normalize_weights(weights[: len(profiles)], len(profiles))
+        return np.average(profiles_arr, axis=0, weights=weights), float(np.average(stds, weights=weights))
+
+    def _build_profile_blend_submissions(
+        self,
+        base: pd.DataFrame,
+        profile_blend_report: pd.DataFrame,
+    ) -> dict[str, pd.DataFrame]:
+        if profile_blend_report.empty:
+            return {}
+        export_submissions = bool(
+            get_config(self.config, "global_similar_day.profile_blend.export_submissions", True)
+        )
+        if not export_submissions:
+            return {}
+
+        submissions: dict[str, pd.DataFrame] = {}
+        for output_filename, group in profile_blend_report.groupby("output_filename", sort=True):
+            output = base.copy()
+            for _, row in group.iterrows():
+                test_date = pd.Timestamp(row["date"]).date()
+                mask = output["date_tmp"] == test_date
+                output.loc[mask, "power"] = self._power_from_slots(
+                    int(row["profile_charge_start"]),
+                    int(row["profile_discharge_start"]),
+                )
+                prices = np.asarray(row["blended_price"], dtype=float)
+                if len(prices) == int(mask.sum()):
+                    output.loc[mask, "实时价格"] = prices
+            submissions[str(output_filename)] = output.drop(columns=["date_tmp"])
+        return submissions
+
+    @staticmethod
+    def _normalize_weights(weights: np.ndarray, expected_len: int) -> np.ndarray:
+        weights = np.asarray(weights, dtype=float)
+        if len(weights) != expected_len:
+            weights = np.ones(expected_len, dtype=float)
+        weights = np.where(np.isfinite(weights), weights, 0.0)
+        weight_sum = float(np.sum(weights))
+        if weight_sum <= 0:
+            return np.ones(expected_len, dtype=float) / max(expected_len, 1)
+        return weights / weight_sum
+
+    @staticmethod
+    def _safe_corr(a: np.ndarray, b: np.ndarray) -> float:
+        if len(a) != len(b) or len(a) == 0:
+            return float("nan")
+        if float(np.std(a)) <= 1e-12 or float(np.std(b)) <= 1e-12:
+            return float("nan")
+        return float(np.corrcoef(a, b)[0, 1])
 
     def _build_risk_gate_outputs(
         self,

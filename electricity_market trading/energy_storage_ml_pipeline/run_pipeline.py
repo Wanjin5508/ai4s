@@ -569,6 +569,12 @@ def run_profit_pipeline(config, algorithm: str) -> None:
                 "reports",
                 "global_similar_day_risk_gate_report.csv",
             )
+        if global_result.profile_blend_report is not None and not global_result.profile_blend_report.empty:
+            exporter.export_dataframe(
+                global_result.profile_blend_report,
+                "reports",
+                "global_similar_day_profile_blend_report.csv",
+            )
         exporter.export_json(
             global_result.summary,
             "reports",

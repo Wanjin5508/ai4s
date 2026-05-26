@@ -700,23 +700,25 @@ holiday_template_strategy:
     min_profit_gain_ratio: 0.03
 
 # ============================================================
-# 098 / GSD-A：全局相似日信号诊断，不改提交
+# 096 / GSD-A2：全局相似日作为 052 窗口可信度诊断，不改提交
 # ============================================================
 global_similar_day:
-  # GSD-A 只生成相似日候选窗口、置信度和 gate 诊断报告，不覆盖 output.csv。
-  # 这是 e19 的第一步，用来判断全局相似日是否能提供稳定的窗口先验。
+  # 095 证明：在同一条预测价格曲线上，任何相似日候选窗口都很难超过
+  # price-only 全局搜索窗口。GSD-A2 不再尝试直接替换窗口，而是用相似日
+  # 历史真实价格形态评估 052 当前窗口的可信度和潜在误差风险。
   enabled: true
-  experiment: GSD-A-signal-only
-  mode: signal_only       # signal_only / candidate_gate
+  experiment: GSD-A2-confidence-diagnostic
+  mode: confidence_diagnostic  # signal_only / confidence_diagnostic / candidate_gate
   apply_to_main: false
   export_candidate_submission: false
   output_filename: output_global_similar_day.csv
 
   similarity:
     method: weighted_euclidean
-    top_k: 20
+    # 095 的 top20 窗口一致性过低；A2 收紧为 top12，并提高近邻权重。
+    top_k: 12
     min_feature_count: 12
-    temperature: 1.0
+    temperature: 0.6
 
     # 日级相似特征只使用测试集可获得的边界条件、预测值和天气特征。
     # 不使用真实价格，避免把相似日检索变成标签泄漏。
@@ -752,8 +754,7 @@ global_similar_day:
     local_search_radius: 8
 
   gate:
-    # GSD-A 不会应用 gate 改写提交，但报告中会计算这些字段，便于判断
-    # 后续 GSD-B 是否有必要打开 candidate_gate。
+    # A2 仍不改写提交；这些字段保留用于和上一轮候选 gate 报告兼容。
     min_profit_gain: 500.0
     min_profit_gain_ratio: 0.03
     min_agreement: 0.35
@@ -761,6 +762,21 @@ global_similar_day:
     max_discharge_entropy: 2.0
     max_negative_profit_rate: 0.20
     min_candidate_margin: 200.0
+
+  confidence:
+    # 用相似日历史真实价格评估 052 当前窗口：
+    # - support: 当前充/放电窗口是否落在相似日 oracle 低/高价窗口分布内；
+    # - profit_ratio/regret: 把当前窗口平移到相似日真实价格上是否接近 oracle；
+    # - adjusted_expected_profit: 对 price-only 预测收益做保守折减，只用于报告。
+    penalty_strength: 0.50
+    min_support_score: 0.25
+    max_regret_ratio: 0.50
+    max_negative_profit_rate: 0.10
+    score_weights:
+      support: 0.40
+      profit_ratio: 0.35
+      regret: 0.15
+      negative_rate: 0.10
 
 # ============================================================
 # 089 / CAL-A：日期 regime 诊断，不改变提交

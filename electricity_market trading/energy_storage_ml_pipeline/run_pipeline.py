@@ -558,6 +558,11 @@ def run_profit_pipeline(config, algorithm: str) -> None:
             "reports",
             "global_similar_day_gate_report.csv",
         )
+        exporter.export_dataframe(
+            global_result.confidence_report,
+            "reports",
+            "global_similar_day_confidence_report.csv",
+        )
         exporter.export_json(
             global_result.summary,
             "reports",

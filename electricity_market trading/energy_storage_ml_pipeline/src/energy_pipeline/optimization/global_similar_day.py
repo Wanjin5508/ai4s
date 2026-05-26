@@ -28,6 +28,7 @@ class GlobalSimilarDayResult:
     daily_signals: pd.DataFrame
     candidate_report: pd.DataFrame
     gate_report: pd.DataFrame
+    confidence_report: pd.DataFrame
     summary: dict[str, Any]
     candidate_submission: pd.DataFrame | None = None
 
@@ -166,6 +167,7 @@ class GlobalSimilarDayStrategy:
             candidate_submission = None
 
         gate_report = self._build_gate_report(candidate_report)
+        confidence_report = self._build_confidence_report(daily_signals)
         summary = {
             "enabled": True,
             "experiment": self.experiment,
@@ -183,12 +185,19 @@ class GlobalSimilarDayStrategy:
             "mean_selected_predicted_profit_gain": float(daily_signals["selected_predicted_profit_gain"].mean())
             if "selected_predicted_profit_gain" in daily_signals and len(daily_signals)
             else None,
+            "mean_confidence_score": float(daily_signals["similar_day_confidence_score"].mean())
+            if "similar_day_confidence_score" in daily_signals and len(daily_signals)
+            else None,
+            "high_conflict_days": int(daily_signals["base_window_high_conflict"].sum())
+            if "base_window_high_conflict" in daily_signals and len(daily_signals)
+            else 0,
         }
 
         return GlobalSimilarDayResult(
             daily_signals=daily_signals,
             candidate_report=candidate_report,
             gate_report=gate_report,
+            confidence_report=confidence_report,
             summary=summary,
             candidate_submission=candidate_submission,
         )
@@ -240,6 +249,7 @@ class GlobalSimilarDayStrategy:
                 {
                     "date": train_date,
                     "vector": vector,
+                    "prices": prices,
                     "oracle_profit": float(np.sum(prices * power)),
                     "charge_start": int(charge_start),
                     "discharge_start": int(discharge_start),
@@ -373,6 +383,11 @@ class GlobalSimilarDayStrategy:
         discharge_starts = np.asarray([int(r["discharge_start"]) for r in top_records], dtype=int)
         oracle_profits = np.asarray([float(r["oracle_profit"]) for r in top_records], dtype=float)
         base_info = self._base_window_info(base, test_date)
+        confidence = self._base_window_confidence_metrics(
+            top_records=top_records,
+            weights=weights,
+            base_info=base_info,
+        )
 
         charge_mode, charge_agreement = self._weighted_mode(charge_starts, weights)
         discharge_mode, discharge_agreement = self._weighted_mode(discharge_starts, weights)
@@ -399,6 +414,7 @@ class GlobalSimilarDayStrategy:
             "base_charge_start": int(base_info["charge_start"]),
             "base_discharge_start": int(base_info["discharge_start"]),
             "base_predicted_profit": float(base_info["predicted_profit"]),
+            **confidence,
         }
 
     def _build_candidates_for_day(
@@ -523,6 +539,10 @@ class GlobalSimilarDayStrategy:
             "charge_slot_entropy": float(signal["charge_slot_entropy"]),
             "discharge_slot_entropy": float(signal["discharge_slot_entropy"]),
             "similar_negative_profit_rate": float(signal["similar_negative_profit_rate"]),
+            "base_window_support_score": float(signal["base_window_support_score"]),
+            "similar_day_confidence_score": float(signal["similar_day_confidence_score"]),
+            "adjusted_expected_profit": float(signal["adjusted_expected_profit"]),
+            "base_window_high_conflict": bool(signal["base_window_high_conflict"]),
         }
 
     def _annotate_candidate_gates(self, candidates: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -627,6 +647,45 @@ class GlobalSimilarDayStrategy:
             discharge_slot_entropy=("discharge_slot_entropy", "first"),
         ).reset_index()
 
+    def _build_confidence_report(self, daily_signals: pd.DataFrame) -> pd.DataFrame:
+        if daily_signals.empty:
+            return pd.DataFrame()
+        cols = [
+            "date",
+            "topk_train_dates",
+            "base_charge_start",
+            "base_discharge_start",
+            "base_predicted_profit",
+            "similar_base_window_profit_mean",
+            "similar_base_window_profit_std",
+            "similar_base_window_profit_min",
+            "similar_base_window_profit_p25",
+            "similar_base_window_profit_ratio",
+            "similar_base_window_regret_mean",
+            "similar_base_window_regret_ratio",
+            "similar_base_window_negative_rate",
+            "similar_oracle_profit_mean",
+            "similar_oracle_profit_std",
+            "base_charge_window_support",
+            "base_discharge_window_support",
+            "base_window_support_score",
+            "base_charge_start_distance_mean",
+            "base_discharge_start_distance_mean",
+            "topk_window_agreement",
+            "charge_slot_entropy",
+            "discharge_slot_entropy",
+            "similar_day_confidence_score",
+            "adjusted_expected_profit",
+            "adjusted_profit_delta",
+            "base_window_high_conflict",
+            "base_window_conflict_reasons",
+            "distance_min",
+            "distance_mean",
+            "feature_count",
+        ]
+        available = [col for col in cols if col in daily_signals.columns]
+        return daily_signals[available].copy()
+
     def _base_window_info(self, base: pd.DataFrame, test_date: date) -> dict[str, Any]:
         day = base[base["date_tmp"] == test_date]
         if len(day) != self.points_per_day:
@@ -640,6 +699,157 @@ class GlobalSimilarDayStrategy:
             "discharge_start": int(discharge[0]) if len(discharge) else -1,
             "predicted_profit": float(np.sum(prices * power)),
         }
+
+    def _base_window_confidence_metrics(
+        self,
+        top_records: list[dict[str, Any]],
+        weights: np.ndarray,
+        base_info: dict[str, Any],
+    ) -> dict[str, Any]:
+        """Evaluate current price-only window under historical similar days.
+
+        The price-only window is already optimal on the current prediction
+        curve, so evaluating alternative windows on that same curve cannot
+        reveal much.  This diagnostic asks a different question: if we apply
+        the current base window to historically similar days, did it make money
+        and did it overlap with their true low/high price windows?
+        """
+        if not top_records:
+            return self._empty_confidence_metrics(base_info, note="no_top_records")
+
+        charge_start = int(base_info["charge_start"])
+        discharge_start = int(base_info["discharge_start"])
+        base_power = self._power_from_slots(charge_start, discharge_start)
+        oracle_profits = np.asarray([float(r["oracle_profit"]) for r in top_records], dtype=float)
+        base_window_profits = np.asarray(
+            [float(np.sum(np.asarray(r["prices"], dtype=float) * base_power)) for r in top_records],
+            dtype=float,
+        )
+        train_charge_starts = np.asarray([int(r["charge_start"]) for r in top_records], dtype=int)
+        train_discharge_starts = np.asarray([int(r["discharge_start"]) for r in top_records], dtype=int)
+
+        charge_distribution = self._slot_distribution(train_charge_starts, weights, self.charge_window_size)
+        discharge_distribution = self._slot_distribution(train_discharge_starts, weights, self.discharge_window_size)
+        charge_support = self._window_support(charge_distribution, charge_start, self.charge_window_size)
+        discharge_support = self._window_support(discharge_distribution, discharge_start, self.discharge_window_size)
+        support_score = float(0.5 * (charge_support + discharge_support))
+
+        oracle_mean = float(np.average(oracle_profits, weights=weights))
+        base_mean = float(np.average(base_window_profits, weights=weights))
+        base_std = float(np.sqrt(np.average((base_window_profits - base_mean) ** 2, weights=weights)))
+        regret_mean = float(np.average(oracle_profits - base_window_profits, weights=weights))
+        profit_ratio = base_mean / max(abs(oracle_mean), 1e-6)
+        regret_ratio = max(0.0, regret_mean) / max(abs(oracle_mean), 1e-6)
+        negative_rate = float(np.average((base_window_profits <= 0).astype(float), weights=weights))
+
+        charge_distance = float(np.average(np.abs(train_charge_starts - charge_start), weights=weights))
+        discharge_distance = float(np.average(np.abs(train_discharge_starts - discharge_start), weights=weights))
+        confidence_score = self._similar_day_confidence_score(
+            support_score=support_score,
+            profit_ratio=profit_ratio,
+            regret_ratio=regret_ratio,
+            negative_rate=negative_rate,
+        )
+
+        penalty_strength = float(get_config(self.config, "global_similar_day.confidence.penalty_strength", 0.5))
+        penalty = min(1.0, max(0.0, 1.0 - confidence_score))
+        adjusted_expected_profit = float(base_info["predicted_profit"]) * max(0.0, 1.0 - penalty_strength * penalty)
+
+        min_support = float(get_config(self.config, "global_similar_day.confidence.min_support_score", 0.25))
+        max_regret_ratio = float(get_config(self.config, "global_similar_day.confidence.max_regret_ratio", 0.50))
+        max_negative_rate = float(get_config(self.config, "global_similar_day.confidence.max_negative_profit_rate", 0.10))
+        reasons = []
+        if support_score < min_support:
+            reasons.append("low_window_support")
+        if regret_ratio > max_regret_ratio:
+            reasons.append("high_similar_regret")
+        if negative_rate > max_negative_rate:
+            reasons.append("high_negative_rate")
+
+        return {
+            "similar_base_window_profit_mean": base_mean,
+            "similar_base_window_profit_std": base_std,
+            "similar_base_window_profit_min": float(np.min(base_window_profits)),
+            "similar_base_window_profit_p25": float(np.quantile(base_window_profits, 0.25)),
+            "similar_base_window_profit_ratio": float(profit_ratio),
+            "similar_base_window_regret_mean": regret_mean,
+            "similar_base_window_regret_ratio": float(regret_ratio),
+            "similar_base_window_negative_rate": negative_rate,
+            "base_charge_window_support": float(charge_support),
+            "base_discharge_window_support": float(discharge_support),
+            "base_window_support_score": support_score,
+            "base_charge_start_distance_mean": charge_distance,
+            "base_discharge_start_distance_mean": discharge_distance,
+            "similar_day_confidence_score": float(confidence_score),
+            "adjusted_expected_profit": adjusted_expected_profit,
+            "adjusted_profit_delta": float(adjusted_expected_profit - float(base_info["predicted_profit"])),
+            "base_window_high_conflict": bool(reasons),
+            "base_window_conflict_reasons": "|".join(reasons),
+        }
+
+    def _similar_day_confidence_score(
+        self,
+        support_score: float,
+        profit_ratio: float,
+        regret_ratio: float,
+        negative_rate: float,
+    ) -> float:
+        weights = namespace_to_dict(get_config(self.config, "global_similar_day.confidence.score_weights", {})) or {}
+        support_weight = float(weights.get("support", 0.40))
+        profit_weight = float(weights.get("profit_ratio", 0.35))
+        regret_weight = float(weights.get("regret", 0.15))
+        negative_weight = float(weights.get("negative_rate", 0.10))
+        total = max(support_weight + profit_weight + regret_weight + negative_weight, 1e-12)
+        profit_score = float(np.clip(profit_ratio, 0.0, 1.0))
+        regret_score = float(np.clip(1.0 - regret_ratio, 0.0, 1.0))
+        negative_score = float(np.clip(1.0 - negative_rate, 0.0, 1.0))
+        score = (
+            support_weight * float(np.clip(support_score, 0.0, 1.0))
+            + profit_weight * profit_score
+            + regret_weight * regret_score
+            + negative_weight * negative_score
+        ) / total
+        return float(np.clip(score, 0.0, 1.0))
+
+    def _empty_confidence_metrics(self, base_info: dict[str, Any], note: str) -> dict[str, Any]:
+        return {
+            "similar_base_window_profit_mean": np.nan,
+            "similar_base_window_profit_std": np.nan,
+            "similar_base_window_profit_min": np.nan,
+            "similar_base_window_profit_p25": np.nan,
+            "similar_base_window_profit_ratio": np.nan,
+            "similar_base_window_regret_mean": np.nan,
+            "similar_base_window_regret_ratio": np.nan,
+            "similar_base_window_negative_rate": np.nan,
+            "base_charge_window_support": np.nan,
+            "base_discharge_window_support": np.nan,
+            "base_window_support_score": np.nan,
+            "base_charge_start_distance_mean": np.nan,
+            "base_discharge_start_distance_mean": np.nan,
+            "similar_day_confidence_score": 0.0,
+            "adjusted_expected_profit": float(base_info["predicted_profit"]),
+            "adjusted_profit_delta": 0.0,
+            "base_window_high_conflict": True,
+            "base_window_conflict_reasons": note,
+        }
+
+    def _slot_distribution(self, starts: np.ndarray, weights: np.ndarray, window_size: int) -> np.ndarray:
+        distribution = np.zeros(self.points_per_day, dtype=float)
+        for start, weight in zip(starts, weights):
+            start = int(start)
+            if start < 0 or start + window_size > self.points_per_day:
+                continue
+            distribution[start : start + window_size] += float(weight) / max(window_size, 1)
+        total = float(distribution.sum())
+        if total > 0:
+            distribution /= total
+        return distribution
+
+    def _window_support(self, distribution: np.ndarray, start: int, window_size: int) -> float:
+        start = int(start)
+        if start < 0 or start + window_size > self.points_per_day:
+            return 0.0
+        return float(np.sum(distribution[start : start + window_size]))
 
     def _local_search_around_mode(
         self,
@@ -708,6 +918,24 @@ class GlobalSimilarDayStrategy:
             "base_charge_start": int(base_info["charge_start"]),
             "base_discharge_start": int(base_info["discharge_start"]),
             "base_predicted_profit": float(base_info["predicted_profit"]),
+            "similar_base_window_profit_mean": np.nan,
+            "similar_base_window_profit_std": np.nan,
+            "similar_base_window_profit_min": np.nan,
+            "similar_base_window_profit_p25": np.nan,
+            "similar_base_window_profit_ratio": np.nan,
+            "similar_base_window_regret_mean": np.nan,
+            "similar_base_window_regret_ratio": np.nan,
+            "similar_base_window_negative_rate": np.nan,
+            "base_charge_window_support": np.nan,
+            "base_discharge_window_support": np.nan,
+            "base_window_support_score": np.nan,
+            "base_charge_start_distance_mean": np.nan,
+            "base_discharge_start_distance_mean": np.nan,
+            "similar_day_confidence_score": 0.0,
+            "adjusted_expected_profit": float(base_info["predicted_profit"]),
+            "adjusted_profit_delta": 0.0,
+            "base_window_high_conflict": True,
+            "base_window_conflict_reasons": note,
             "selected_source": "base_price_only",
             "selected_charge_start": int(base_info["charge_start"]),
             "selected_discharge_start": int(base_info["discharge_start"]),
@@ -780,4 +1008,3 @@ class GlobalSimilarDayStrategy:
         if slot < 0:
             return -1.0
         return float(slot) / 4.0
-

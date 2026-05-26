@@ -1083,7 +1083,7 @@ window_utility:
   # 不再让模型只学习单点 A，而是学习“以当前 slot 为起点的未来 8 点窗口均价”
   # 和“该窗口在当天的相对高低排名”。这更贴近充放电窗口收益：
   # profit(tc, td) = power_abs * 8 * (discharge_window_mean(td) - charge_window_mean(tc)).
-  enabled: true
+  enabled: false
   experiment: WU-A
   apply_to_main: false
   base_backbone: blend_gbr_xgb_equal_052
@@ -1111,6 +1111,49 @@ window_utility:
   # 只对 WU 输出候选做验证集选择，不改变 052 主输出。
   # alpha 越大，窗口均值模型对 052 price-only 的干预越强。
   blend_alpha_grid: [0.10, 0.20, 0.30, 0.40, 0.50]
+
+# ============================================================
+# 103 / WQ-A：窗口低/高分位数价值模型
+# ============================================================
+window_quantile:
+  # WQ-A 不再让一个模型同时学习窗口均值，而是分别学习：
+  # - 充电侧：未来 8 点窗口均价的低分位，用来寻找低价窗口；
+  # - 放电侧：未来 8 点窗口均价的高分位，用来寻找高价窗口。
+  # score(tc, td) = power_abs * 8 * (discharge_q75(td) - charge_q25(tc)).
+  enabled: true
+  experiment: WQ-A
+  apply_to_main: false
+  base_backbone: blend_gbr_xgb_equal_052
+  charge_quantile: 0.25
+  discharge_quantile: 0.75
+
+  charge_model:
+    class_key: gradient_boosting
+    params:
+      loss: quantile
+      alpha: 0.25
+      n_estimators: 220
+      learning_rate: 0.035
+      max_depth: 3
+      min_samples_leaf: 20
+      subsample: 0.85
+      random_state: 42
+
+  discharge_model:
+    class_key: gradient_boosting
+    params:
+      loss: quantile
+      alpha: 0.75
+      n_estimators: 220
+      learning_rate: 0.035
+      max_depth: 3
+      min_samples_leaf: 20
+      subsample: 0.85
+      random_state: 43
+
+  # alpha 越大，分位数窗口模型对 052 price-only 窗口的干预越强。
+  # 103 先以小到中等权重验证信号，不直接覆盖主 output.csv。
+  blend_alpha_grid: [0.05, 0.10, 0.15, 0.20, 0.30]
 
 # ============================================================
 # 策略层 A/B/C 实验。默认关闭，不影响 v2_price_only 主流程复现。

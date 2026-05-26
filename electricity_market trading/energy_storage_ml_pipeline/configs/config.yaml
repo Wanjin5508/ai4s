@@ -700,14 +700,14 @@ holiday_template_strategy:
     min_profit_gain_ratio: 0.03
 
 # ============================================================
-# 098 / GSD-PROFILE-A：相似日价格曲线形态修正，不改主提交
+# 099 / GSD-PROFILE-B：相似日价格曲线形态修正 + 损失 gate
 # ============================================================
 global_similar_day:
   # 097 证明：把相似日高冲突信号直接解释为“整天不交易”会伤分。
-  # GSD-PROFILE-A 改为只使用 top-k 相似日真实价格的日内 shape，
-  # 小权重修正 052 预测价格曲线后重新搜索窗口。
+  # 098 的 A05 仍低于 052，但降幅小于整天跳过。GSD-PROFILE-B 继续使用
+  # alpha=0.05 的形态修正，但只保留在 052 原预测曲线上损失很小的窗口微调。
   enabled: true
-  experiment: GSD-PROFILE-A
+  experiment: GSD-PROFILE-B-gated-a05
   mode: price_profile_blend  # signal_only / confidence_diagnostic / confidence_risk_gate / price_profile_blend / candidate_gate
   apply_to_main: false
   export_candidate_submission: false
@@ -807,7 +807,7 @@ global_similar_day:
         max_days: 5
 
   profile_blend:
-    # 098 不再删掉整天交易，而是把相似历史日真实价格标准化为日内 shape：
+    # 099 不再删掉整天交易，而是把相似历史日真实价格标准化为日内 shape：
     #   similar_profile_z = weighted_mean((price - day_mean) / day_std)
     # 再映射到当前 052 预测价格的均值和波动：
     #   profile_price = ml_pred_mean + ml_pred_std * similar_profile_z
@@ -819,19 +819,29 @@ global_similar_day:
     min_predicted_profit: 0.0
     min_profile_std: 1.0e-6
     profile_z_clip: 3.0
+    gate:
+      # 098 A05 改动 13 天且线上 5340，说明无 gate 的 shape 修正仍有误伤。
+      # 099 只保留在 052 原预测曲线上损失不超过 10 的窗口移动，且最多 8 天。
+      enabled: true
+      max_base_curve_loss: 10.0
+      max_changed_days: 8
+      min_confidence_score: null
+      max_negative_profit_rate: null
+      max_regret_ratio: null
+
     variants:
-      - name: gsd_profile_a05
+      - name: gsd_profile_b05_gated
         enabled: true
         alpha: 0.05
-        output_filename: output_gsd_profile_a05.csv
+        output_filename: output_gsd_profile_b05_gated.csv
 
       - name: gsd_profile_a10
-        enabled: true
+        enabled: false
         alpha: 0.10
         output_filename: output_gsd_profile_a10.csv
 
       - name: gsd_profile_a15
-        enabled: true
+        enabled: false
         alpha: 0.15
         output_filename: output_gsd_profile_a15.csv
 

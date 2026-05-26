@@ -184,7 +184,7 @@ class GlobalSimilarDayStrategy:
             base=base,
             daily_signals=daily_signals,
         )
-        profile_blend_report = pd.DataFrame(profile_blend_records)
+        profile_blend_report = self._apply_profile_blend_gate(pd.DataFrame(profile_blend_records))
         profile_blend_submissions = self._build_profile_blend_submissions(
             base=base,
             profile_blend_report=profile_blend_report,
@@ -231,6 +231,13 @@ class GlobalSimilarDayStrategy:
             "profile_blend_changed_days": {
                 str(variant): int(group["window_changed"].sum())
                 for variant, group in profile_blend_report_for_export.groupby("variant")
+            }
+            if not profile_blend_report_for_export.empty and "variant" in profile_blend_report_for_export
+            else {},
+            "profile_blend_applied_days": {
+                str(variant): int(group["profile_apply"].sum())
+                for variant, group in profile_blend_report_for_export.groupby("variant")
+                if "profile_apply" in group
             }
             if not profile_blend_report_for_export.empty and "variant" in profile_blend_report_for_export
             else {},
@@ -818,6 +825,132 @@ class GlobalSimilarDayStrategy:
         weights = self._normalize_weights(weights[: len(profiles)], len(profiles))
         return np.average(profiles_arr, axis=0, weights=weights), float(np.average(stds, weights=weights))
 
+    def _apply_profile_blend_gate(self, profile_blend_report: pd.DataFrame) -> pd.DataFrame:
+        """Select profile-blend window changes that are least risky.
+
+        098 showed that raw profile blending can move windows on too many normal
+        days.  099 / GSD-PROFILE-B therefore keeps the same alpha idea but adds
+        a loss gate measured on the original 052 prediction curve.  Because the
+        052 window is optimal on that curve, any changed window usually has
+        non-positive gain there; the gate accepts only tiny losses and caps the
+        number of changed days per variant.
+        """
+        if profile_blend_report.empty:
+            return profile_blend_report
+
+        output = profile_blend_report.copy()
+        gate_enabled = bool(get_config(self.config, "global_similar_day.profile_blend.gate.enabled", False))
+        output["profile_gate_enabled"] = gate_enabled
+        if not gate_enabled:
+            output["profile_gate_pass"] = True
+            output["profile_apply"] = True
+            output["profile_gate_reason"] = "gate_disabled"
+            output["profile_gate_rank"] = np.nan
+            return output
+
+        max_base_curve_loss = float(
+            get_config(self.config, "global_similar_day.profile_blend.gate.max_base_curve_loss", 10.0)
+        )
+        max_changed_days = int(
+            get_config(self.config, "global_similar_day.profile_blend.gate.max_changed_days", 8)
+        )
+        min_confidence = get_config(self.config, "global_similar_day.profile_blend.gate.min_confidence_score", None)
+        max_negative_rate = get_config(
+            self.config,
+            "global_similar_day.profile_blend.gate.max_negative_profit_rate",
+            None,
+        )
+        max_regret_ratio = get_config(
+            self.config,
+            "global_similar_day.profile_blend.gate.max_regret_ratio",
+            None,
+        )
+
+        output["profile_gate_pass"] = False
+        output["profile_apply"] = False
+        output["profile_gate_reason"] = ""
+        output["profile_gate_rank"] = np.nan
+
+        for variant, group in output.groupby("variant", sort=True):
+            candidates = group.copy()
+            reasons = pd.Series("", index=candidates.index, dtype=object)
+
+            changed = candidates["window_changed"].astype(bool)
+            gain = pd.to_numeric(candidates["profile_profit_gain_on_base_curve"], errors="coerce")
+            pass_mask = changed & gain.ge(-max_base_curve_loss)
+            reasons.loc[~changed] = "unchanged_base"
+            reasons.loc[changed & ~gain.ge(-max_base_curve_loss)] = "base_curve_loss_too_large"
+
+            if min_confidence is not None:
+                confidence = pd.to_numeric(candidates["similar_day_confidence_score"], errors="coerce")
+                confidence_pass = confidence.ge(float(min_confidence))
+                pass_mask &= confidence_pass
+                reasons.loc[changed & ~confidence_pass] = self._append_reason(
+                    reasons.loc[changed & ~confidence_pass],
+                    "low_confidence",
+                )
+
+            if max_negative_rate is not None:
+                negative_rate = pd.to_numeric(candidates["similar_base_window_negative_rate"], errors="coerce")
+                negative_pass = negative_rate.le(float(max_negative_rate))
+                pass_mask &= negative_pass
+                reasons.loc[changed & ~negative_pass] = self._append_reason(
+                    reasons.loc[changed & ~negative_pass],
+                    "high_negative_rate",
+                )
+
+            if max_regret_ratio is not None:
+                regret_ratio = pd.to_numeric(candidates["similar_base_window_regret_ratio"], errors="coerce")
+                regret_pass = regret_ratio.le(float(max_regret_ratio))
+                pass_mask &= regret_pass
+                reasons.loc[changed & ~regret_pass] = self._append_reason(
+                    reasons.loc[changed & ~regret_pass],
+                    "high_regret_ratio",
+                )
+
+            candidate_idx = candidates.index[pass_mask]
+            ranked = candidates.loc[candidate_idx].sort_values(
+                ["profile_profit_gain_on_base_curve", "similar_day_confidence_score", "date"],
+                ascending=[False, False, True],
+            )
+            if max_changed_days > 0:
+                accepted_idx = list(ranked.head(max_changed_days).index)
+                rejected_by_cap = list(ranked.iloc[max_changed_days:].index)
+            else:
+                accepted_idx = list(ranked.index)
+                rejected_by_cap = []
+
+            output.loc[accepted_idx, "profile_gate_pass"] = True
+            output.loc[accepted_idx, "profile_apply"] = True
+            output.loc[accepted_idx, "profile_gate_reason"] = "pass"
+            if accepted_idx:
+                output.loc[accepted_idx, "profile_gate_rank"] = range(1, len(accepted_idx) + 1)
+
+            if rejected_by_cap:
+                output.loc[rejected_by_cap, "profile_gate_reason"] = self._append_reason(
+                    output.loc[rejected_by_cap, "profile_gate_reason"],
+                    "beyond_max_changed_days",
+                )
+
+            remaining_idx = group.index.difference(accepted_idx)
+            output.loc[remaining_idx, "profile_gate_reason"] = output.loc[
+                remaining_idx,
+                "profile_gate_reason",
+            ].where(
+                output.loc[remaining_idx, "profile_gate_reason"].astype(str).str.len() > 0,
+                reasons.loc[remaining_idx],
+            )
+            output.loc[remaining_idx, "profile_gate_reason"] = output.loc[
+                remaining_idx,
+                "profile_gate_reason",
+            ].replace("", "gate_rejected")
+
+        return output
+
+    @staticmethod
+    def _append_reason(existing: pd.Series, reason: str) -> pd.Series:
+        return existing.astype(str).map(lambda value: reason if value == "" else f"{value}|{reason}")
+
     def _build_profile_blend_submissions(
         self,
         base: pd.DataFrame,
@@ -835,6 +968,8 @@ class GlobalSimilarDayStrategy:
         for output_filename, group in profile_blend_report.groupby("output_filename", sort=True):
             output = base.copy()
             for _, row in group.iterrows():
+                if not bool(row.get("profile_apply", True)):
+                    continue
                 test_date = pd.Timestamp(row["date"]).date()
                 mask = output["date_tmp"] == test_date
                 output.loc[mask, "power"] = self._power_from_slots(

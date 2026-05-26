@@ -1120,7 +1120,7 @@ window_quantile:
   # - 充电侧：未来 8 点窗口均价的低分位，用来寻找低价窗口；
   # - 放电侧：未来 8 点窗口均价的高分位，用来寻找高价窗口。
   # score(tc, td) = power_abs * 8 * (discharge_q75(td) - charge_q25(tc)).
-  enabled: true
+  enabled: false
   experiment: WQ-A
   apply_to_main: false
   base_backbone: blend_gbr_xgb_equal_052
@@ -1154,6 +1154,35 @@ window_quantile:
   # alpha 越大，分位数窗口模型对 052 price-only 窗口的干预越强。
   # 103 先以小到中等权重验证信号，不直接覆盖主 output.csv。
   blend_alpha_grid: [0.05, 0.10, 0.15, 0.20, 0.30]
+
+# ============================================================
+# 104 / TEMPLATE-A：oracle 窗口模板约束实验
+# ============================================================
+window_template:
+  # 102/103 说明“自由移动窗口”的策略层模型容易误伤。
+  # TEMPLATE-A 先从训练集真实价格里抽取每日 oracle 充放电窗口，
+  # 再量化成少数高频模板。验证/测试只能在这些模板里选择，
+  # 或者在模板预测收益显著高于 052 price-only 时才替换。
+  enabled: true
+  experiment: TEMPLATE-A
+  apply_to_main: false
+  base_backbone: blend_gbr_xgb_equal_052
+
+  # 将 oracle 起始 slot 按 2 个 15 分钟点聚合，减少偶然的 1-slot 抖动。
+  slot_round: 2
+  min_support_days: 3
+  max_templates: 8
+  sort_by: support_then_profit  # support_then_profit / profit_then_support
+
+  include_template_only: true
+  include_gated_052: true
+  template_output_filename: output_window_template.csv
+  gated_output_filename: output_window_template_gated_052.csv
+
+  # template_only 用模板预测收益搜索交易阈值；gated_052 用模板相对 052
+  # 当天自由窗口的预测收益 margin 决定是否替换。
+  extra_threshold_grid: [500.0, 1000.0, 1500.0, 2000.0, 3000.0]
+  gate_margin_grid: [0.0, 250.0, 500.0, 750.0, 1000.0, 1500.0, 2000.0, 3000.0]
 
 # ============================================================
 # 策略层 A/B/C 实验。默认关闭，不影响 v2_price_only 主流程复现。

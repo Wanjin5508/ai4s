@@ -141,6 +141,13 @@ class DataPipeline:
         valid_part: pd.DataFrame,
         fold_name: str,
     ) -> DatasetBundle:
+        # M1/M2/M3 这类电力市场派生特征可能包含由训练分布拟合的阈值。
+        # 必须在每个验证折内只用 train_part 拟合，再应用到 valid_part，避免验证集
+        # 自身的供需分位数参与特征构造，造成隐性分布泄漏。
+        market_profile = self.feature_engineer.fit_market_derived_features(train_part)
+        train_part = self.feature_engineer.apply_market_derived_features(train_part, market_profile)
+        valid_part = self.feature_engineer.apply_market_derived_features(valid_part, market_profile)
+
         # ! 关键：验证阶段只能使用 train_part 拟合价格画像，不能使用 valid_part 的真实 A。
         profile_for_valid = self.feature_engineer.fit_price_profile(train_part)
         train_part = self.feature_engineer.apply_price_profile(train_part, profile_for_valid)
@@ -201,6 +208,9 @@ class DataPipeline:
         clean_train = self.weather.add_weather_features(clean_train)
         train_full = self.feature_engineer.build_basic_features(clean_train)
 
+        market_profile = self.feature_engineer.fit_market_derived_features(train_full)
+        train_full = self.feature_engineer.apply_market_derived_features(train_full, market_profile)
+
         # 全量重训阶段：可以使用所有训练集拟合价格画像。
         profile_full = self.feature_engineer.fit_price_profile(train_full)
         train_full = self.feature_engineer.apply_price_profile(train_full, profile_full)
@@ -210,6 +220,7 @@ class DataPipeline:
         clean_test = self.filter_complete_days(clean_test, dataset_name="test", policy="error")
         clean_test = self.weather.add_weather_features(clean_test)
         test_full = self.feature_engineer.build_basic_features(clean_test)
+        test_full = self.feature_engineer.apply_market_derived_features(test_full, market_profile)
         test_full = self.feature_engineer.apply_price_profile(test_full, profile_full)
 
         feature_cols = self.feature_engineer.get_model_features()

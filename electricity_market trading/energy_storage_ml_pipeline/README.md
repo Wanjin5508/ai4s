@@ -412,6 +412,7 @@ pandas
 scikit-learn
 pyyaml
 joblib
+colorlog>=6.8.2
 torch==2.8.0
 lightgbm
 catboost

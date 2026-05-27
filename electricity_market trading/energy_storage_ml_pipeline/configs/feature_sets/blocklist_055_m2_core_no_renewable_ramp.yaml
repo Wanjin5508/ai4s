@@ -1,0 +1,39 @@
+name: blocklist_055_m2_core_no_renewable_ramp
+description: >
+  055 / M2-core 实验。继承 F-S1a 的保守恒定列删除，并额外删除
+  wind_ramp_1h、pv_ramp_1h、renewable_ramp_1h。目的不是否定 ramp 特征，
+  而是验证 052 的收益是否主要来自净负荷/竞价空间 ramp 以及峰时段交互，
+  而不是风光分项 ramp。
+features:
+  # power_system: 恒为 0 的 physical/raw 差值。
+  - bidding_physical_minus_raw
+
+  # weather_base: 在训练和验证两侧都恒为 0 的饱和/极端天气特征。
+  - weather_ghi_cap_excess
+  - weather_ghi_over_cap_flag
+  - weather_t2m_hot_degree
+  - weather_wind100_speed_cap_excess
+  - weather_wind100_speed_over_cap_flag
+
+  # physical_cleaning: 当前数据中两侧都没有出现的负值/不一致 flag。
+  - 光伏预测值_daylight_negative_flag
+  - 光伏预测值_negative_flag
+  - 光伏预测值_negative_magnitude
+  - 光伏预测值_night_negative_flag
+  - 光伏预测值_night_negative_magnitude
+  - 水电预测值_negative_flag
+  - 水电预测值_negative_magnitude
+  - 系统负荷预测值_negative_flag
+  - 系统负荷预测值_negative_magnitude
+  - 非市场化机组预测值_negative_flag
+  - 非市场化机组预测值_negative_magnitude
+  - 风光总加_分项不一致_flag
+  - 风光总加预测值_negative_flag
+  - 风光总加预测值_negative_magnitude
+  - 风电预测值_negative_flag
+  - 风电预测值_negative_magnitude
+
+  # 055: remove renewable component ramp, keep net-load/bidding-space ramp.
+  - wind_ramp_1h
+  - pv_ramp_1h
+  - renewable_ramp_1h

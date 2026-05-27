@@ -188,7 +188,22 @@ class ProfitPriceSelector:
             self._attach_cv_scores(candidates, cv_report)
 
         candidates = self._sort_candidates(candidates)
-        best = candidates[0]
+        force_candidate_name = str(
+            get_config(self.config, "profit_pipeline.price_selection.force_candidate_name", "")
+        ).strip()
+        if force_candidate_name:
+            by_name = {candidate.name: candidate for candidate in candidates}
+            if force_candidate_name not in by_name:
+                raise KeyError(
+                    "profit_pipeline.price_selection.force_candidate_name="
+                    f"{force_candidate_name} 未出现在价格候选中，请检查模型和 custom_blends 开关。"
+                )
+            forced = by_name[force_candidate_name]
+            candidates = [forced] + [candidate for candidate in candidates if candidate.name != force_candidate_name]
+            best = forced
+            self.logger.info("按配置固定价格 backbone: %s", force_candidate_name)
+        else:
+            best = candidates[0]
 
         self.logger.info("最佳价格 backbone: %s", best.name)
         self.logger.info("组成模型: %s, 权重: %s", best.model_names, best.weights)
@@ -301,6 +316,105 @@ class ProfitPriceSelector:
             "已生成 OOF 训练预测: candidate=%s, folds=%s, rows=%s",
             candidate.name,
             len(folds),
+            len(pred),
+        )
+        return pred
+
+    def predict_oof_model(self, model_name: str, dataset: DatasetBundle) -> np.ndarray:
+        """为单个已配置模型生成训练集 OOF 预测。
+
+        这个接口主要给策略层辅助信号使用。例如 NH-v4 中，N-HiTS 不直接参与
+        price backbone 融合，而是作为 window rerank 的候选级置信度/排序信号。
+        若训练候选使用 in-sample N-HiTS 预测，rerank 会看到过于理想的深度模型
+        曲线；因此这里复用 blocked OOF，让训练候选上的辅助信号也接近
+        valid/test 的 out-of-sample 分布。
+        """
+        folds = self._build_oof_date_folds(dataset)
+        if not folds:
+            raise RuntimeError("无法生成 OOF fold，请检查 window_rerank.oof 配置和训练日期数量。")
+        pred = self._predict_oof_single_model(model_name, dataset, folds)
+        if not np.all(np.isfinite(pred)):
+            raise RuntimeError(f"{model_name} 的 OOF 预测包含非有限值。")
+        self.logger.info(
+            "已生成单模型 OOF 训练预测: model=%s, folds=%s, rows=%s",
+            model_name,
+            len(folds),
+            len(pred),
+        )
+        return pred
+
+    def predict_expanding_oof_model(self, model_name: str, dataset: DatasetBundle) -> np.ndarray:
+        """为依赖历史序列的模型生成时间安全的 expanding OOF 预测。
+
+        普通 blocked OOF 会用“除当前块外”的所有日期训练模型；对树模型这是
+        可接受的 out-of-sample 近似。但对 `nhits_history_price` 这类依赖历史 A
+        的模型，如果训练集中包含验证块之后的日期，模型预测验证块时保存的历史尾部
+        可能来自未来日期，形成时间方向泄漏。
+
+        expanding OOF 改为：
+        - 每个验证块只使用该块之前的日期训练；
+        - 前 `min_train_days` 天没有足够历史，仅用第一个 expanding 模型回填；
+        - 回填只影响训练候选早期样本，不使用未来验证/测试标签。
+        """
+        model_cfg = get_model_cfg_by_name(self.config, model_name, section="models")
+        params = namespace_to_dict(getattr(model_cfg, "params", {})) or {}
+        datetime_col = dataset.datetime_col
+        dates = pd.to_datetime(dataset.train_frame[datetime_col]).dt.date
+        unique_dates = np.array(sorted(dates.unique()))
+        n_folds = int(get_config(self.config, "window_rerank.deep_window_signals.expanding_oof.n_folds", 5))
+        min_train_days = int(get_config(self.config, "window_rerank.deep_window_signals.expanding_oof.min_train_days", 180))
+        min_train_days = max(1, min(min_train_days, max(1, len(unique_dates) - 1)))
+        valid_dates_all = unique_dates[min_train_days:]
+        if len(valid_dates_all) == 0:
+            raise RuntimeError(f"{model_name} expanding OOF 无可用验证日期。")
+
+        fold_dates = [arr for arr in np.array_split(valid_dates_all, max(1, n_folds)) if len(arr) > 0]
+        pred = np.full(len(dataset.X_train), np.nan, dtype=float)
+
+        first_model: BasePriceModel | None = None
+        for fold_idx, valid_dates in enumerate(fold_dates, start=1):
+            first_valid_date = valid_dates[0]
+            train_mask = dates < first_valid_date
+            valid_mask = dates.isin(set(valid_dates))
+            train_idx = np.where(train_mask.to_numpy())[0]
+            valid_idx = np.where(valid_mask.to_numpy())[0]
+            if len(train_idx) == 0 or len(valid_idx) == 0:
+                continue
+            self.logger.info(
+                "Expanding OOF 价格预测: model=%s fold=%s/%s train_rows=%s valid_rows=%s",
+                model_name,
+                fold_idx,
+                len(fold_dates),
+                len(train_idx),
+                len(valid_idx),
+            )
+            model = ModelRegistry.create(
+                model_cfg.class_key,
+                f"{model_name}_expanding_oof_{fold_idx}",
+                params=params,
+            )
+            model.fit(dataset.X_train.iloc[train_idx], dataset.y_train.iloc[train_idx])
+            pred[valid_idx] = np.asarray(model.predict(dataset.X_train.iloc[valid_idx]), dtype=float)
+            if first_model is None:
+                first_model = model
+
+        missing_idx = np.where(np.isnan(pred))[0]
+        if len(missing_idx) > 0:
+            if first_model is None:
+                raise RuntimeError(f"{model_name} expanding OOF 没有训练出任何 fold。")
+            self.logger.info(
+                "Expanding OOF 早期样本回填: model=%s rows=%s。该段位于 min_train_days 之前，仅用于训练候选特征。",
+                model_name,
+                len(missing_idx),
+            )
+            pred[missing_idx] = np.asarray(first_model.predict(dataset.X_train.iloc[missing_idx]), dtype=float)
+
+        if not np.all(np.isfinite(pred)):
+            raise RuntimeError(f"{model_name} 的 expanding OOF 预测包含非有限值。")
+        self.logger.info(
+            "已生成 expanding OOF 训练预测: model=%s, folds=%s, rows=%s",
+            model_name,
+            len(fold_dates),
             len(pred),
         )
         return pred
@@ -499,6 +613,59 @@ class ProfitPriceSelector:
             if not name or not model_names or not weights:
                 raise ValueError(f"custom_blends 配置不完整: {blend}")
             add_blend(name, model_names, weights)
+
+        auto_weight_blends = list(get_config(self.config, "profit_pipeline.price_selection.auto_weight_blends", []))
+        for blend_cfg in auto_weight_blends:
+            blend = namespace_to_dict(blend_cfg) or {}
+            if not bool(blend.get("enabled", False)):
+                continue
+            self._add_auto_weight_blend_candidates(blend, add_blend)
+
+    def _add_auto_weight_blend_candidates(self, blend: dict[str, Any], add_blend) -> None:
+        """按配置自动展开 ML/DL 融合权重候选。
+
+        深度模型小权重实验经常会因为权重过小而回退到原始 ML backbone。
+        这个配置项把“要扫描哪些 DL 权重”从代码中抽出来：先固定一组基础 ML
+        模型及其相对权重，再让目标模型在给定网格中占 1%、3%、5%、10%、
+        20%、30%、40%、50% 等比例。每个权重都会成为普通 blend candidate，继续
+        复用现有验证集收益排序、rolling stability 和导出逻辑。
+        """
+        name_prefix = str(blend.get("name_prefix") or blend.get("name") or "auto_weight_blend")
+        base_model_names = [str(name) for name in list(blend.get("base_model_names", []))]
+        target_model_name = str(blend.get("target_model_name", ""))
+        target_weight_grid = [float(value) for value in list(blend.get("target_weight_grid", []))]
+        if not name_prefix or not base_model_names or not target_model_name or not target_weight_grid:
+            raise ValueError(f"auto_weight_blends 配置不完整: {blend}")
+
+        base_weights = list(blend.get("base_weights", []))
+        if base_weights:
+            base_weights_arr = np.asarray(base_weights, dtype=float)
+            if len(base_weights_arr) != len(base_model_names):
+                raise ValueError(f"auto_weight_blends {name_prefix} 的 base_weights 数量与 base_model_names 不一致。")
+            if not np.all(np.isfinite(base_weights_arr)) or float(base_weights_arr.sum()) <= 0:
+                raise ValueError(f"auto_weight_blends {name_prefix} 的 base_weights 非法: {base_weights}")
+            base_weights_arr = base_weights_arr / base_weights_arr.sum()
+        else:
+            base_weights_arr = np.full(len(base_model_names), 1.0 / len(base_model_names), dtype=float)
+
+        for target_weight in target_weight_grid:
+            if not np.isfinite(target_weight) or target_weight < 0.0 or target_weight >= 1.0:
+                raise ValueError(
+                    f"auto_weight_blends {name_prefix} 的 target_weight 必须位于 [0, 1)，当前={target_weight}"
+                )
+            ml_total_weight = 1.0 - float(target_weight)
+            weights = (base_weights_arr * ml_total_weight).tolist() + [float(target_weight)]
+            model_names = base_model_names + [target_model_name]
+            candidate_name = f"{name_prefix}_dl{self._weight_label(target_weight)}"
+            add_blend(candidate_name, model_names, weights)
+
+    @staticmethod
+    def _weight_label(weight: float) -> str:
+        pct = int(round(float(weight) * 100))
+        if abs(float(weight) * 100 - pct) < 1e-9:
+            return f"{pct:03d}"
+        bps = int(round(float(weight) * 10000))
+        return f"{bps:04d}bp"
 
     def _score_candidates_on_rolling_cv(
         self,

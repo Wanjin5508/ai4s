@@ -1,0 +1,51 @@
+name: blocklist_constant_plus_interaction_ratio_038
+description: >
+  G2 分组级消融实验。以 040/F-S1a 的
+  blocklist_constant_both_splits_038 为基线，额外删除 feature_group=interaction_ratio
+  的比例、归一化和二阶交互特征。该实验验证高阶比例派生项是否引入共线性噪声。
+  保留基础物理预测量、竞价空间、联络线方向、price_profile、intraday_context、
+  intraday_rank 和天气特征。
+features:
+  # 040 / F-S1a: train 和 valid 两侧都恒定的 22 个特征。
+  - bidding_physical_minus_raw
+  - weather_ghi_cap_excess
+  - weather_ghi_over_cap_flag
+  - weather_t2m_hot_degree
+  - weather_wind100_speed_cap_excess
+  - weather_wind100_speed_over_cap_flag
+  - 光伏预测值_daylight_negative_flag
+  - 光伏预测值_negative_flag
+  - 光伏预测值_negative_magnitude
+  - 光伏预测值_night_negative_flag
+  - 光伏预测值_night_negative_magnitude
+  - 水电预测值_negative_flag
+  - 水电预测值_negative_magnitude
+  - 系统负荷预测值_negative_flag
+  - 系统负荷预测值_negative_magnitude
+  - 非市场化机组预测值_negative_flag
+  - 非市场化机组预测值_negative_magnitude
+  - 风光总加_分项不一致_flag
+  - 风光总加预测值_negative_flag
+  - 风光总加预测值_negative_magnitude
+  - 风电预测值_negative_flag
+  - 风电预测值_negative_magnitude
+
+  # G2: interaction_ratio 组。
+  - renewable_ratio
+  - bidding_space_load_ratio
+  - bidding_space_physical_load_ratio
+  - free_supply_load_ratio
+  - tie_load_ratio
+  - hydro_load_ratio
+  - non_market_load_ratio
+  - net_load_x_slot_sin
+  - net_load_x_slot_cos
+  - bidding_space_x_slot_sin
+  - bidding_space_x_slot_cos
+  - bidding_physical_x_slot_sin
+  - bidding_physical_x_slot_cos
+  - renewable_ratio_x_slot_sin
+  - renewable_ratio_x_slot_cos
+  - supply_gap_x_is_peak_hour
+  - bidding_space_x_is_peak_hour
+  - bidding_physical_x_is_peak_hour

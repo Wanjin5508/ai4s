@@ -160,6 +160,76 @@ feature_engineering:
     # 联络线相对攻略竞价空间的有符号比例，避免只看绝对加减量。
     include_tie_bidding_ratio: true
 
+  calendar_regime_features:
+    # 090 / CAL-FE-A 已验证为负向实验：纯日期 regime 相关性弱且 PSI 极高。
+    # 后续不再把日期序号、月内分段等字段交给 ML/DL 模型学习。
+    enabled: false
+    month_start_window_days: 3
+    month_end_window_days: 3
+    include_month_start_end: true
+    include_week_of_month: true
+    include_day_bucket_7d: true
+    include_days_from_year_start: true
+    include_composite_ids: true
+    include_peak_interactions: true
+
+  market_derived_features:
+    # M2-only / 052：电力市场派生特征总开关。本轮只验证日内 ramp 压力特征。
+    enabled: true
+
+    supply_regime:
+      # 供需紧张 regime 特征：用训练集分位数定义高净负荷、低新能源、高竞价空间。
+      enabled: false
+      high_quantile: 0.80
+      low_quantile: 0.20
+      extreme_high_quantile: 0.90
+      # 阈值必须只从 train_part / train_full 拟合，再应用到 valid/test，避免验证分布泄漏。
+      fit_on_train_only: true
+      include_quantile_features: true
+      include_flag_features: true
+      include_peak_interactions: true
+
+    ramp_pressure:
+      # M2-only：日内爬坡压力特征。ramp 只在日内计算，不跨日 diff。
+      enabled: true
+      ramp_1h_steps: 4
+      ramp_4h_steps: 16
+      include_abs_ramp: true
+      include_peak_interactions: true
+
+    weather_forecast_deviation:
+      # M3 使用；M2-only 必须关闭，保证实验只验证 ramp_pressure。
+      enabled: false
+
+# ============================================================
+# 特征精简 / 筛选
+# ============================================================
+feature_selection:
+  # 回退到 040/F-S1a 线上锚点：只删除 train/valid 两侧都恒定的 22 个特征。
+  # G1/G1.1/G2 均未超过 040，其中 G2 线上降至 5017，因此停止分组级删特征。
+  # 若需要复现 024/038 的完整 191 特征锚点，将 enabled 改回 false 即可。
+  # 打开后，FeatureEngineer 会在生成完整特征名之后应用 allowlist/blocklist/topK。
+  enabled: true
+  mode: blocklist  # none / allowlist / blocklist / topk
+  allowlist_path: configs/feature_sets/core_market_weather.yaml
+  blocklist_path: configs/feature_sets/blocklist_constant_both_splits_038.yaml
+  selected_features_path: configs/feature_sets/selected_stable_top60.yaml
+  top_k: 60
+
+  report:
+    # 第一阶段只生成静态诊断报告，不改变训练矩阵。
+    enabled: true
+    correlation_threshold: 0.98
+    near_zero_variance_threshold: 1.0e-8
+    max_missing_ratio: 0.2
+    psi_bins: 10
+
+  stability:
+    # 后续阶段使用，用于多模型重要性稳定性分析；当前先只保留配置入口。
+    enabled: false
+    models: [gbr_fast_current, extra_trees, catboost_price]
+    metrics: [val_profit, regret, rmse]
+
 split:
   validation_ratio: 0.2
   # 测试集是 2026-01-01 至 2026-02-28。主验证集用 2025 年 1-2 月，
@@ -246,26 +316,27 @@ profit_pipeline:
 
   price_selection:
     select_by: mean_daily_profit  # mean_daily_profit / rmse / mae
+    # 081 / WS-A 是策略选择层实验，价格 backbone 必须固定在 052 线上锚点；
+    # 否则如果验证集偶然选择单模型，窗口层效果会和价格层变化混在一起。
+    # 其它价格模型调参实验可设为空字符串恢复自动选择。
+    force_candidate_name: blend_gbr_xgb_equal_052
     tie_break:
       # 多个候选在验证集收益非常接近时，不直接相信最高的几个收益点。
       # 容忍区间采用 OR 逻辑：max(abs, ratio * best_profit)。
       # 当前设置约等于“100 元/天或 0.5% 以内视为近似打平”。
-      enabled: false
+      enabled: true
       profit_tie_tolerance_abs: 100.0
       profit_tie_tolerance_ratio: 0.005
       # 历史线上表现/人工经验优先级。越靠前越优先；为空则主要按
       # rolling stability 和模型简单性打破平局。
       preferred_candidates:
-        - blend_top2_70_30
+        - blend_gbr_xgb_equal_052
         - blend_top2_equal
-        - blend_gbr_nhits_95_05
-        - blend_gbr_nhits_90_10
+        - blend_top2_70_30
     include_blends: true
-    blend_candidates:
-      - blend_top2_equal
-      - blend_top2_70_30
-      - blend_top3_equal
-      - blend_top3_profit_weighted
+    # e16 / 077：回到 052 price backbone 锚点，后续由 daily_decision 做日级交易 gate。
+    # 动态 top2/top3 默认关闭，只使用显式 custom_blends，避免多模型动态排序放大验证集噪声。
+    blend_candidates: []
     # 显式预测层融合候选。默认关闭；当启用 dlinear/nhits 后，可用这里固定
     # 树模型 + 轻量时序模型的权重，避免只依赖 top2/top3 自动融合。
     custom_blends:
@@ -274,7 +345,48 @@ profit_pipeline:
         model_names: [gbr_fast_current, dlinear_price]
         weights: [0.8, 0.2]
 
-      # DLinear 小权重融合实验
+      # 076 的显式 052 锚点：原始 gbr_fast_current + 原始 xgboost_price。
+      - name: blend_gbr_xgb_equal_052
+        enabled: true
+        model_names: [gbr_fast_current, xgboost_price]
+        weights: [0.5, 0.5]
+
+      # 076 / ML-X1 已完成：保守 XGBoost 未超过 052，默认关闭。
+      - name: blend_gbr_xgb_x1_conservative_equal
+        enabled: false
+        model_names: [gbr_fast_current, xgboost_x1_conservative]
+        weights: [0.5, 0.5]
+
+      # 075 / ML-G1 已完成：调参 GBR 融合没有超过 052，默认关闭。
+      - name: blend_gbr_g1_120_d3_xgb_equal
+        enabled: false
+        model_names: [gbr_g1_120_d3, xgboost_price]
+        weights: [0.5, 0.5]
+      - name: blend_gbr_g1_160_d3_xgb_equal
+        enabled: false
+        model_names: [gbr_g1_160_d3, xgboost_price]
+        weights: [0.5, 0.5]
+      - name: blend_gbr_g1_240_d3_xgb_equal
+        enabled: false
+        model_names: [gbr_g1_240_d3, xgboost_price]
+        weights: [0.5, 0.5]
+      - name: blend_gbr_g1_160_d4_reg_xgb_equal
+        enabled: false
+        model_names: [gbr_g1_160_d4_reg, xgboost_price]
+        weights: [0.5, 0.5]
+
+      # 074 / ML-S0 已完成：safe_sklearn_voting 与 HGB 没有超过 052，默认关闭。
+      - name: blend_xgb_safe_voting_50_50
+        enabled: false
+        model_names: [xgboost_price, safe_sklearn_voting]
+        weights: [0.5, 0.5]
+      - name: blend_gbr_xgb_safe_voting_40_40_20
+        enabled: false
+        model_names: [gbr_fast_current, xgboost_price, safe_sklearn_voting]
+        weights: [0.4, 0.4, 0.2]
+
+      # 062 / DL-A 已完成：DLinear 小权重 residual 修正没有超过 052 锚点。
+      # 后续默认关闭，仅保留配置用于复现实验。
       - name: blend_gbr_dlinear_95_05
         enabled: false
         model_names: [gbr_fast_current, dlinear_price]
@@ -299,8 +411,21 @@ profit_pipeline:
         model_names: [gbr_fast_current, dlinear_price]
         weights: [0.85, 0.15]
 
-      # C 实验：N-HiTS + 低维天气预测层融合。DLinear 已在线上验证为负增益，
-      # 这里仅测试 N-HiTS 单模型及 5%/10% 小权重融合。
+      # 063 / NH-A 已完成：180 通道 N-HiTS 小权重融合线上负增益。
+      # 默认关闭，避免继续让高维 N-HiTS 主导选择。
+      - name: blend_top2_nhits_99_01
+        enabled: false
+        model_names: [gbr_fast_current, xgboost_price, nhits_price]
+        weights: [0.495, 0.495, 0.01]
+      - name: blend_top2_nhits_97_03
+        enabled: false
+        model_names: [gbr_fast_current, xgboost_price, nhits_price]
+        weights: [0.485, 0.485, 0.03]
+      - name: blend_top2_nhits_95_05
+        enabled: false
+        model_names: [gbr_fast_current, xgboost_price, nhits_price]
+        weights: [0.475, 0.475, 0.05]
+
       - name: blend_gbr_nhits_95_05
         enabled: false
         model_names: [gbr_fast_current, nhits_price]
@@ -313,10 +438,101 @@ profit_pipeline:
         enabled: false
         model_names: [gbr_fast_current, nhits_price]
         weights: [0.8, 0.2]
+
+      # 064 / NH-v1 已完成：只用历史 A 的 N-HiTS 没有超过 052 锚点。
+      - name: blend_top2_nhits_history_99_01
+        enabled: false
+        model_names: [gbr_fast_current, xgboost_price, nhits_history_price]
+        weights: [0.495, 0.495, 0.01]
+      - name: blend_top2_nhits_history_97_03
+        enabled: false
+        model_names: [gbr_fast_current, xgboost_price, nhits_history_price]
+        weights: [0.485, 0.485, 0.03]
+      - name: blend_top2_nhits_history_95_05
+        enabled: false
+        model_names: [gbr_fast_current, xgboost_price, nhits_history_price]
+        weights: [0.475, 0.475, 0.05]
+
+      # 065 / NH-v2 已完成：核心边界条件版 N-HiTS 仍未超过 052 锚点。
+      # NH-v4 开始不再让 N-HiTS 进入预测层融合，只作为 window 排序信号。
+      - name: blend_top2_nhits_core_99_01
+        enabled: false
+        model_names: [gbr_fast_current, xgboost_price, nhits_history_price]
+        weights: [0.495, 0.495, 0.01]
+      - name: blend_top2_nhits_core_97_03
+        enabled: false
+        model_names: [gbr_fast_current, xgboost_price, nhits_history_price]
+        weights: [0.485, 0.485, 0.03]
+      - name: blend_top2_nhits_core_95_05
+        enabled: false
+        model_names: [gbr_fast_current, xgboost_price, nhits_history_price]
+        weights: [0.475, 0.475, 0.05]
+
+      # 068 / NB-v1：低通道 N-BEATS history 小权重融合。
+      # N-BEATS 只使用历史 A，不吃 180 个工程特征；先以 1%/3%/5% 权重
+      # 测试它是否能提供不同于 gbr+xgboost 的日内形态修正。
+      - name: blend_top2_nbeats_history_99_01
+        enabled: false
+        model_names: [gbr_fast_current, xgboost_price, nbeats_history_price]
+        weights: [0.495, 0.495, 0.01]
+      - name: blend_top2_nbeats_history_97_03
+        enabled: false
+        model_names: [gbr_fast_current, xgboost_price, nbeats_history_price]
+        weights: [0.485, 0.485, 0.03]
+      - name: blend_top2_nbeats_history_95_05
+        enabled: false
+        model_names: [gbr_fast_current, xgboost_price, nbeats_history_price]
+        weights: [0.475, 0.475, 0.05]
+
+      # 069 / PT-v1：低通道 PatchTST history 小权重融合。
+      # 使用历史 A + 核心边界条件，经 patch token 建模日内形态；仍只以
+      # 1%/3%/5% 权重扰动当前最强 gbr+xgboost 锚点。070 开始改由
+      # auto_weight_blends 统一扫描权重，这里默认关闭以避免重复候选。
+      - name: blend_top2_patchtst_history_99_01
+        enabled: false
+        model_names: [gbr_fast_current, xgboost_price, patchtst_history_price]
+        weights: [0.495, 0.495, 0.01]
+      - name: blend_top2_patchtst_history_97_03
+        enabled: false
+        model_names: [gbr_fast_current, xgboost_price, patchtst_history_price]
+        weights: [0.485, 0.485, 0.03]
+      - name: blend_top2_patchtst_history_95_05
+        enabled: false
+        model_names: [gbr_fast_current, xgboost_price, patchtst_history_price]
+        weights: [0.475, 0.475, 0.05]
       - name: blend_gbr_dlinear_nhits_70_15_15
         enabled: false
         model_names: [gbr_fast_current, dlinear_price, nhits_price]
         weights: [0.7, 0.15, 0.15]
+
+    # 071 / LTSF-Linear-v1 已完成。073 测试纯 window rerank，因此关闭所有
+    # 自动深度融合候选，避免价格层变化影响策略层归因。
+    auto_weight_blends:
+      - name_prefix: blend_top2_linear_history_auto
+        enabled: false
+        base_model_names: [gbr_fast_current, xgboost_price]
+        base_weights: [0.5, 0.5]
+        target_model_name: linear_history_price
+        target_weight_grid: [0.01, 0.03, 0.05, 0.10, 0.20, 0.30, 0.40, 0.50]
+      - name_prefix: blend_top2_nlinear_history_auto
+        enabled: false
+        base_model_names: [gbr_fast_current, xgboost_price]
+        base_weights: [0.5, 0.5]
+        target_model_name: nlinear_history_price
+        target_weight_grid: [0.01, 0.03, 0.05, 0.10, 0.20, 0.30, 0.40, 0.50]
+      - name_prefix: blend_top2_dlinear_history_auto
+        enabled: false
+        base_model_names: [gbr_fast_current, xgboost_price]
+        base_weights: [0.5, 0.5]
+        target_model_name: dlinear_history_price
+        target_weight_grid: [0.01, 0.03, 0.05, 0.10, 0.20, 0.30, 0.40, 0.50]
+      # 070 / PT-weight-sweep 已完成；默认关闭，保留用于复现实验。
+      - name_prefix: blend_top2_patchtst_history_auto
+        enabled: false
+        base_model_names: [gbr_fast_current, xgboost_price]
+        base_weights: [0.5, 0.5]
+        target_model_name: patchtst_history_price
+        target_weight_grid: [0.01, 0.03, 0.05, 0.10, 0.20, 0.30, 0.40, 0.50]
     threshold_max_profit_ratio: 0.95
     threshold_num_linear: 45
     threshold_percentiles: [10, 20, 30, 40, 50, 60, 70, 80, 85, 90, 95]
@@ -335,7 +551,35 @@ window_rerank:
     topk_per_method: 40
     max_total_candidates: 100
 
-  enable_hybrid_residual: true
+  # 候选表完整特征会进入模型训练，但 submission 归档只保存紧凑诊断版。
+  # 067 中完整 window_valid_candidates.csv 达到 75MB，主要是 aux/weather/window
+  # 统计列过多；这里限制归档体积，不影响 rerank 使用的真实特征矩阵。
+  report:
+    train:
+      max_rows: 800
+      top_per_day: 2
+    valid:
+      max_rows: 600
+      top_per_day: 10
+
+  # 067 / NH-v4：N-HiTS 只作为窗口排序/置信度信号。
+  # 这些模型不会参与最终价格曲线融合；它们的预测曲线会以 aux_price_* 列进入
+  # window candidate 特征，生成“深度模型是否同意 ML 窗口”的候选级信号。
+  deep_window_signals:
+    enabled: false
+    model_names:
+      - nhits_history_price
+    # train candidates 使用 OOF 深度预测，避免 rerank 在 in-sample N-HiTS 曲线
+    # 上学习到过于理想的窗口排序。
+    use_oof_train_predictions: true
+    # 历史价格模型必须使用 expanding OOF，不能用普通 blocked OOF，否则训练块
+    # 可能包含验证块之后的价格历史。
+    oof_mode: expanding  # expanding / blocked
+    expanding_oof:
+      n_folds: 5
+      min_train_days: 180
+
+  enable_hybrid_residual: false
 
   # E. residual hybrid 细化：更细 alpha 搜索 + 残差分位数裁剪。
   # 先限制 residual 对 price-only 排序的干预强度；若跨验证集和线上均稳定，再扩大上限。
@@ -362,6 +606,583 @@ trade_gate:
 # 若低置信度交易日容易亏损，该 gate 会减少交易天数以控制回撤。
 risk_control:
   enabled: true
+
+# ============================================================
+# 094 / HOL-S5G：节假日 profit_rescore + 收益 gate
+# ============================================================
+holiday_template_strategy:
+  # 不用 ML/DL 预测元旦/春节价格，而是在 2025 对应真实价格区间上搜索
+  # 充放电窗口模板。093 证明“只按相似度覆盖”会伤害 052 锚点，因此
+  # 本轮先按当前 price backbone 上的候选收益重评分，再通过 profit_gate
+  # 与 price-only 当天原窗口比较；只有候选模板显著更好时才覆盖 power。
+  enabled: false
+  experiment: HOL-S5G-profit-rescore-gated
+  apply_to_main: true
+  selection_mode: similar_day   # offset_day / segment_profile / similar_day
+  template_mode: offset_day      # offset_day / segment_profile
+  fallback_mode: segment_profile # 训练日不完整时使用该段平均 profile 模板
+  overlap_policy: error          # error / later_overrides
+  output_filename: output_holiday_template.csv
+  segments:
+    - name: new_year
+      description: 元旦假期；2025-01-01 不完整时用 1/2-1/3 平均模板回填首日
+      train_range: [2025-01-01, 2025-01-03]
+      test_range: [2026-01-01, 2026-01-03]
+    - name: spring_festival_core_7d
+      description: 春节 7 天核心假期；去掉 091 中泛化风险更高的春节后段
+      train_range: [2025-01-28, 2025-02-03]
+      test_range: [2026-02-16, 2026-02-22]
+
+  similarity:
+    # HOL-S1: weighted_euclidean
+    # HOL-S2: zscore_euclidean
+    # HOL-S3: weighted_manhattan
+    # HOL-S4: dtw_curve
+    # HOL-S5G: profit_rescore + profit_gate
+    method: profit_rescore
+    min_feature_count: 6
+
+    # 低维日级相似特征。缺失列会自动跳过，避免天气配置变化导致实验不可运行。
+    # 权重体现业务优先级：供需/竞价空间 > 新能源预测 > 气象。
+    daily_features:
+      - column: net_load_pred
+        stats: [mean, max, min, range, ramp_abs_max]
+        weight: 2.0
+      - column: bidding_space_pred
+        stats: [mean, max, min, range, ramp_abs_max]
+        weight: 2.0
+      - column: 风光总加预测值
+        stats: [mean, max, min, range, ramp_abs_max]
+        weight: 1.5
+      - column: 风电预测值
+        stats: [mean, max, range, ramp_abs_max]
+        weight: 1.5
+      - column: 光伏预测值
+        stats: [mean, max, range]
+        weight: 1.3
+      - column: weather_renewable_wind_speed_weighted
+        stats: [mean, max, range]
+        weight: 1.0
+      - column: weather_renewable_pv_ghi_weighted
+        stats: [mean, max, range]
+        weight: 1.0
+      - column: weather_load_t2m_c_weighted
+        stats: [mean, max, min, range]
+        weight: 0.8
+
+    curve_features:
+      - column: net_load_pred
+        weight: 2.0
+      - column: bidding_space_pred
+        weight: 2.0
+      - column: 风光总加预测值
+        weight: 1.5
+      - column: weather_renewable_wind_speed_weighted
+        weight: 1.0
+      - column: weather_renewable_pv_ghi_weighted
+        weight: 1.0
+
+    dtw:
+      # 15 分钟曲线降采样到小时级，降低 DTW 对局部噪声和微小错位的敏感性。
+      downsample_step: 4
+
+    profit_rescore:
+      # score = candidate_predicted_profit - lambda_distance * distance
+      # 093 中距离最小模板经常不是收益最优模板；这里用较小距离惩罚，
+      # 让收益排序主导，仅在相似度差距极大时才惩罚候选。
+      lambda_distance: 500.0
+
+  profit_gate:
+    # gate 比 rescore 更关键：即使某个节假日模板在模板池内最优，只要它
+    # 没有显著超过 052 price-only 当前日窗口，就不覆盖原策略。
+    enabled: true
+    min_profit_gain: 500.0
+    min_profit_gain_ratio: 0.03
+
+# ============================================================
+# 100 / WS-DELTA-A：窗口层 delta 选择实验
+# ============================================================
+global_similar_day:
+  # 097-099 已证明 GSD 不适合单独生成提交。100 把相似日 profile 作为
+  # window_decision 的辅助候选来源，因此这里关闭单独 GSD 导出。
+  # 097 证明：把相似日高冲突信号直接解释为“整天不交易”会伤分。
+  # 098 的 A05 仍低于 052，但降幅小于整天跳过。GSD-PROFILE-B 继续使用
+  # alpha=0.05 的形态修正，但只保留在 052 原预测曲线上损失很小的窗口微调。
+  enabled: false
+  experiment: GSD-PROFILE-B-gated-a05
+  mode: price_profile_blend  # signal_only / confidence_diagnostic / confidence_risk_gate / price_profile_blend / candidate_gate
+  apply_to_main: false
+  export_candidate_submission: false
+  output_filename: output_global_similar_day.csv
+
+  similarity:
+    method: weighted_euclidean
+    # 095 的 top20 窗口一致性过低；A2 收紧为 top12，并提高近邻权重。
+    top_k: 12
+    min_feature_count: 12
+    temperature: 0.6
+
+    # 日级相似特征只使用测试集可获得的边界条件、预测值和天气特征。
+    # 不使用真实价格，避免把相似日检索变成标签泄漏。
+    daily_features:
+      - column: net_load_pred
+        stats: [mean, max, min, range, ramp_abs_max, morning_mean, midday_mean, evening_mean, night_mean]
+        weight: 2.0
+      - column: bidding_space_pred
+        stats: [mean, max, min, range, ramp_abs_max, morning_mean, midday_mean, evening_mean, night_mean]
+        weight: 2.0
+      - column: 风光总加预测值
+        stats: [mean, max, min, range, ramp_abs_max, midday_mean, evening_mean]
+        weight: 1.5
+      - column: 风电预测值
+        stats: [mean, max, min, range, ramp_abs_max]
+        weight: 1.5
+      - column: 光伏预测值
+        stats: [mean, max, range, midday_mean]
+        weight: 1.3
+      - column: weather_renewable_wind_speed_weighted
+        stats: [mean, max, range, ramp_abs_max]
+        weight: 1.0
+      - column: weather_renewable_pv_ghi_weighted
+        stats: [mean, max, range, midday_mean]
+        weight: 1.0
+      - column: weather_load_t2m_c_weighted
+        stats: [mean, max, min, range, evening_mean, night_mean]
+        weight: 0.8
+
+  candidates:
+    # top-k 相似日只提供窗口先验；再围绕该先验在当前预测价格曲线上做局部搜索。
+    template_candidate_top_n: 5
+    local_search_radius: 8
+
+  gate:
+    # A2 仍不改写提交；这些字段保留用于和上一轮候选 gate 报告兼容。
+    min_profit_gain: 500.0
+    min_profit_gain_ratio: 0.03
+    min_agreement: 0.35
+    max_charge_entropy: 2.0
+    max_discharge_entropy: 2.0
+    max_negative_profit_rate: 0.20
+    min_candidate_margin: 200.0
+
+  confidence:
+    # 用相似日历史真实价格评估 052 当前窗口：
+    # - support: 当前充/放电窗口是否落在相似日 oracle 低/高价窗口分布内；
+    # - profit_ratio/regret: 把当前窗口平移到相似日真实价格上是否接近 oracle；
+    # - adjusted_expected_profit: 对 price-only 预测收益做保守折减，只用于报告。
+    penalty_strength: 0.50
+    min_support_score: 0.25
+    max_regret_ratio: 0.50
+    max_negative_profit_rate: 0.10
+    score_weights:
+      support: 0.40
+      profit_ratio: 0.35
+      regret: 0.15
+      negative_rate: 0.10
+
+  risk_gate:
+    # 风险过滤只导出候选文件，不自动覆盖主 output.csv。
+    # action=skip_day 表示将被选中日期的 power 全部置 0。
+    # severe3 更保守：只跳过同时出现 high_similar_regret 和 high_negative_rate
+    # 的日期；severe5 放宽为 high_similar_regret 前 5 天。
+    enabled: false
+    export_submissions: true
+    variants:
+      - name: gsd_skip_severe3_regret_negative
+        enabled: true
+        output_filename: output_gsd_skip_severe3.csv
+        action: skip_day
+        high_conflict_only: true
+        require_reasons: [high_similar_regret, high_negative_rate]
+        sort_by: similar_day_confidence_score
+        ascending: true
+        max_days: 3
+
+      - name: gsd_skip_severe5_regret
+        enabled: true
+        output_filename: output_gsd_skip_severe5.csv
+        action: skip_day
+        high_conflict_only: true
+        require_reasons: [high_similar_regret]
+        sort_by: similar_day_confidence_score
+        ascending: true
+        max_days: 5
+
+  profile_blend:
+    # 099 不再删掉整天交易，而是把相似历史日真实价格标准化为日内 shape：
+    #   similar_profile_z = weighted_mean((price - day_mean) / day_std)
+    # 再映射到当前 052 预测价格的均值和波动：
+    #   profile_price = ml_pred_mean + ml_pred_std * similar_profile_z
+    # 最终用小权重 alpha 融合：
+    #   final_price = (1 - alpha) * ml_pred + alpha * profile_price
+    # 这样只让相似日影响低价/高价相对位置，不直接引入历史绝对价格水平。
+    enabled: true
+    export_submissions: true
+    min_predicted_profit: 0.0
+    min_profile_std: 1.0e-6
+    profile_z_clip: 3.0
+    gate:
+      # 098 A05 改动 13 天且线上 5340，说明无 gate 的 shape 修正仍有误伤。
+      # 099 只保留在 052 原预测曲线上损失不超过 10 的窗口移动，且最多 8 天。
+      enabled: true
+      max_base_curve_loss: 10.0
+      max_changed_days: 8
+      min_confidence_score: null
+      max_negative_profit_rate: null
+      max_regret_ratio: null
+
+    variants:
+      - name: gsd_profile_b05_gated
+        enabled: true
+        alpha: 0.05
+        output_filename: output_gsd_profile_b05_gated.csv
+
+      - name: gsd_profile_a10
+        enabled: false
+        alpha: 0.10
+        output_filename: output_gsd_profile_a10.csv
+
+      - name: gsd_profile_a15
+        enabled: false
+        alpha: 0.15
+        output_filename: output_gsd_profile_a15.csv
+
+# ============================================================
+# 089 / CAL-A：日期 regime 诊断，不改变提交
+# ============================================================
+calendar_regime:
+  # HOL-S 系列不需要导出纯日期 regime 诊断；保留该块仅用于复现实验 089/090。
+  # 当前只使用日期本身可推导的字段，避免引入官方节假日/调休表等外部数据。
+  enabled: false
+  experiment: CAL-A
+  pure_date_only: true
+  min_group_days: 2
+  top_n: 20
+  group_cols:
+    - month
+    - dayofweek
+    - is_weekend
+    - is_month_start
+    - is_month_end
+    - week_of_month
+    - day_bucket_7d
+    - days_from_year_start_bucket
+  composite_groups:
+    - [month, dayofweek]
+    - [month, is_weekend]
+    - [week_of_month, dayofweek]
+    - [day_bucket_7d, is_weekend]
+
+# ============================================================
+# e16 深度学习日级决策建模
+# ============================================================
+daily_decision:
+  # 079 / DL-D1c：不再让深度模型预测 96 点价格，而是学习“052 策略今天是否值得执行”。
+  # 077 使用 trade_profit_floor=500，训练正样本率达到 99%+；
+  # 078 使用 oracle_profit 分位数标签，但过滤的是“理论低价值日”，不等价于
+  # “052 price-only 策略会失误的日子”。
+  # 079 改为 strategy-aware label：用 OOF 价格策略在训练日上的真实收益
+  # model_actual_profit 构造 label_trade，更贴近 daily gate 的实际用途。
+  # 080 后结论：日级 trade gate 没有改变提交，下一步转向窗口/策略选择层 WS-A。
+  # 该块默认关闭，仅用于复现 077-080。
+  enabled: false
+  experiment: DL-D1c
+  mode: trade_gate  # trade_gate / period_gate / candidate_score
+  base_backbone: blend_gbr_xgb_equal_052
+  # 训练 daily gate 时，价格诊断特征必须尽量模拟 valid/test 的 out-of-sample 状态。
+  # true 会额外训练 OOF 价格模型，耗时更长，但能避免 in-sample 价格曲线让 gate
+  # 学到过于理想的 predicted_day_profit / top2_margin。
+  use_oof_train_price_predictions: true
+
+  label:
+    # 079 使用策略实际收益标签：
+    # label_trade = model_actual_profit > q30(model_actual_profit)。
+    # model_actual_profit 由 OOF 价格预测生成的 052 策略 power 与真实价格回算得到，
+    # 目标是识别“当前策略不值得执行”的日期，而不是理论 oracle 空间较小的日期。
+    target: model_actual_profit  # oracle_profit / model_actual_profit
+    trade_profit_floor: 500.0
+    use_profit_quantile: true
+    trade_profit_quantile: 0.30
+    period_bins: [0, 32, 64, 96]
+
+  features:
+    # 控制日级输入，不使用 96 * feature_dim 的高维序列展开。
+    include_boundary_daily_stats: true
+    include_price_diagnostics: true
+    include_weather_daily_stats: true
+    include_calendar: true
+    boundary_stats: [mean, min, max, std, range]
+    weather_stats: [mean, min, max]
+    max_feature_count_hint: 50
+
+  model:
+    class_key: daily_decision_mlp
+    hidden_sizes: [32, 16]
+    dropout: 0.10
+    # 日级样本只有数百天，CPU 足够且更稳定；如需测试 MPS/CUDA 可手动改为 auto。
+    device: cpu  # cpu / auto / cuda / mps
+    lr: 0.001
+    weight_decay: 0.0001
+    epochs: 200
+    batch_size: 32
+    early_stopping_patience: 20
+    random_state: 42
+
+  loss_weights:
+    trade: 0.50
+    charge_period: 0.25
+    discharge_period: 0.25
+    profit_aux: 0.10
+
+  selection:
+    threshold_grid: [0.25, 0.30, 0.35, 0.40, 0.45, 0.50, 0.55, 0.60, 0.65, 0.70, 0.75]
+    min_validation_gain: 100.0
+    max_trade_day_drop_ratio: 0.25
+
+  period_gate:
+    require_charge_agreement: false
+    require_discharge_agreement: false
+    min_period_prob: 0.40
+
+  candidate_score:
+    p_trade_power: 1.0
+    period_agreement_bonus: 1.05
+    period_disagreement_penalty: 0.90
+
+# ============================================================
+# 100 / WS-DELTA-A：候选窗口是否优于 052 rank1
+# ============================================================
+window_decision:
+  # WS-DELTA-A 不再让 GSD/LOW-C 单独改提交，而是把多路窗口候选交给
+  # delta selector 判断“是否应该替换 052 price-only rank1 窗口”。
+  # 训练标签是 candidate_target_profit - price_best_target_profit，
+  # 部署时 rank1 永远是 fallback，只有分类概率和 delta 预测同时过门槛才替换。
+  enabled: false
+  experiment: WS-DELTA-A
+  mode: candidate_classifier
+  base_backbone: blend_gbr_xgb_equal_052
+
+  candidates:
+    # 使用 OOF 价格预测构造训练候选，和验证/测试的 out-of-sample 状态更一致。
+    # 这是 WS-A 和早期 in-sample rerank 最大的区别。
+    use_oof_train_candidates: true
+    # 多路候选召回：
+    # - price_spread: 052 价格曲线 rank1/topk；
+    # - charge_low / discharge_high / rank_combo: 低充高放的局部近邻；
+    # - aux_price_gsd_profile_a05: 相似日 shape 只作为候选来源，不直接决策。
+    topk_per_day: 20
+    recall_methods: [price_spread, charge_low, discharge_high, rank_combo]
+    topk_per_method: 12
+    max_total_candidates: 60
+    aux_price_recall:
+      enabled: true
+      cols: [aux_price_gsd_profile_a05]
+      topk_per_curve: 8
+
+  similar_day_profile:
+    # 为 window_decision 生成辅助价格曲线。训练侧会排除当天自身，
+    # 避免用当天真实价格形态构造当天候选。
+    enabled: true
+    top_k: 12
+    min_feature_count: 12
+    temperature: 0.6
+    min_profile_std: 1.0e-6
+    profile_z_clip: 3.0
+    variants:
+      - name: gsd_profile_a05
+        enabled: true
+        alpha: 0.05
+        column: aux_price_gsd_profile_a05
+
+  price_regime_features:
+    # 训练标签来自真实价格，但只在训练侧使用；验证/测试只接收模型预测概率，
+    # 因此不会把真实价格标签泄漏进策略层。
+    enabled: true
+    use_oof_train_probabilities: true
+    oof_folds: 5
+    labels: [daily_low, daily_high]
+    # LOW-B 规则：
+    # - daily_low 标记每天内部价格最低的一段，用于辅助识别充电窗口；
+    # - daily_high 标记每天内部价格最高的一段，用于辅助识别放电窗口。
+    # 保留 LOW-A 的全局阈值参数是为了复现实验，但本轮 labels 不包含
+    # low/negative/high/spike，因此这些参数不会参与特征生成。
+    daily_low_quantile: 0.20
+    daily_high_quantile: 0.80
+    low_price_threshold: null
+    high_price_threshold: null
+    low_quantile: 0.15
+    high_quantile: 0.85
+    negative_threshold: 0.0
+    spike_abs_diff_threshold: null
+    spike_diff_quantile: 0.95
+    model:
+      class_key: extra_trees
+      params:
+        n_estimators: 300
+        min_samples_leaf: 5
+        max_features: 0.85
+        bootstrap: false
+        random_state: 42
+        n_jobs: -1
+
+  label:
+    # WS-B label:
+    # target_delta_vs_price_best = candidate_target_profit - price_best_target_profit。
+    # label_beats_price_best = target_delta_vs_price_best > beat_price_best_margin。
+    # 这比 near_oracle_window 更贴近部署问题：不是追逐理论 oracle，而是判断
+    # 是否应该替换 052 当前会选出的窗口。
+    target: beats_price_best  # near_oracle_window / beats_price_best
+    beat_price_best_margin: 100.0
+    # 以下 near-oracle 参数仅用于兼容 WS-A 报告列；WS-B 主目标不使用它们。
+    profit_tolerance_abs: 500.0
+    profit_tolerance_ratio: 0.05
+
+  model:
+    class_key: extra_trees
+    params:
+      n_estimators: 300
+      min_samples_leaf: 3
+      max_features: 0.85
+      bootstrap: false
+      random_state: 42
+      n_jobs: -1
+
+  delta_model:
+    # 辅助回归 target_delta_vs_price_best，用于估计“替换 rank1 的收益差”。
+    # 分类概率负责过滤低置信候选，delta 只做保守加分，不允许完全推翻价格排序。
+    class_key: extra_trees
+    params:
+      n_estimators: 300
+      min_samples_leaf: 5
+      max_features: 0.85
+      bootstrap: false
+      random_state: 42
+      n_jobs: -1
+
+  scoring:
+    # rank1 price-only 窗口永远作为 fallback。
+    # 非 rank1 候选必须同时满足：
+    # 1. p_beats_price_best >= probability_threshold；
+    # 2. pred_delta_vs_price_best >= min_pred_delta；
+    # 3. price_pred_profit_gap_to_best <= max_pred_profit_gap_to_best。
+    method: replace_if_beats_price_best
+    beta_grid: [0.10, 0.25, 0.50]
+    probability_threshold_grid: [0.55, 0.60, 0.65, 0.70]
+    min_pred_delta_grid: [0.0, 100.0, 300.0, 500.0]
+    max_pred_profit_gap_to_best: 1000.0
+
+  selection:
+    min_validation_gain: 100.0
+    max_negative_day_increase: 0
+    max_trade_day_increase: 0
+
+# ============================================================
+# 102 / WU-A：窗口均值 + 窗口排名价值模型
+# ============================================================
+window_utility:
+  # 不再让模型只学习单点 A，而是学习“以当前 slot 为起点的未来 8 点窗口均价”
+  # 和“该窗口在当天的相对高低排名”。这更贴近充放电窗口收益：
+  # profit(tc, td) = power_abs * 8 * (discharge_window_mean(td) - charge_window_mean(tc)).
+  enabled: false
+  experiment: WU-A
+  apply_to_main: false
+  base_backbone: blend_gbr_xgb_equal_052
+
+  mean_model:
+    class_key: extra_trees
+    params:
+      n_estimators: 500
+      min_samples_leaf: 3
+      max_features: 0.85
+      bootstrap: false
+      random_state: 42
+      n_jobs: -1
+
+  rank_model:
+    class_key: extra_trees
+    params:
+      n_estimators: 500
+      min_samples_leaf: 3
+      max_features: 0.85
+      bootstrap: false
+      random_state: 43
+      n_jobs: -1
+
+  # 只对 WU 输出候选做验证集选择，不改变 052 主输出。
+  # alpha 越大，窗口均值模型对 052 price-only 的干预越强。
+  blend_alpha_grid: [0.10, 0.20, 0.30, 0.40, 0.50]
+
+# ============================================================
+# 103 / WQ-A：窗口低/高分位数价值模型
+# ============================================================
+window_quantile:
+  # WQ-A 不再让一个模型同时学习窗口均值，而是分别学习：
+  # - 充电侧：未来 8 点窗口均价的低分位，用来寻找低价窗口；
+  # - 放电侧：未来 8 点窗口均价的高分位，用来寻找高价窗口。
+  # score(tc, td) = power_abs * 8 * (discharge_q75(td) - charge_q25(tc)).
+  enabled: false
+  experiment: WQ-A
+  apply_to_main: false
+  base_backbone: blend_gbr_xgb_equal_052
+  charge_quantile: 0.25
+  discharge_quantile: 0.75
+
+  charge_model:
+    class_key: gradient_boosting
+    params:
+      loss: quantile
+      alpha: 0.25
+      n_estimators: 220
+      learning_rate: 0.035
+      max_depth: 3
+      min_samples_leaf: 20
+      subsample: 0.85
+      random_state: 42
+
+  discharge_model:
+    class_key: gradient_boosting
+    params:
+      loss: quantile
+      alpha: 0.75
+      n_estimators: 220
+      learning_rate: 0.035
+      max_depth: 3
+      min_samples_leaf: 20
+      subsample: 0.85
+      random_state: 43
+
+  # alpha 越大，分位数窗口模型对 052 price-only 窗口的干预越强。
+  # 103 先以小到中等权重验证信号，不直接覆盖主 output.csv。
+  blend_alpha_grid: [0.05, 0.10, 0.15, 0.20, 0.30]
+
+# ============================================================
+# 104 / TEMPLATE-A：oracle 窗口模板约束实验
+# ============================================================
+window_template:
+  # 102/103 说明“自由移动窗口”的策略层模型容易误伤。
+  # TEMPLATE-A 先从训练集真实价格里抽取每日 oracle 充放电窗口，
+  # 再量化成少数高频模板。验证/测试只能在这些模板里选择，
+  # 或者在模板预测收益显著高于 052 price-only 时才替换。
+  enabled: true
+  experiment: TEMPLATE-A
+  apply_to_main: false
+  base_backbone: blend_gbr_xgb_equal_052
+
+  # 将 oracle 起始 slot 按 2 个 15 分钟点聚合，减少偶然的 1-slot 抖动。
+  slot_round: 2
+  min_support_days: 3
+  max_templates: 8
+  sort_by: support_then_profit  # support_then_profit / profit_then_support
+
+  include_template_only: true
+  include_gated_052: true
+  template_output_filename: output_window_template.csv
+  gated_output_filename: output_window_template_gated_052.csv
+
+  # template_only 用模板预测收益搜索交易阈值；gated_052 用模板相对 052
+  # 当天自由窗口的预测收益 margin 决定是否替换。
+  extra_threshold_grid: [500.0, 1000.0, 1500.0, 2000.0, 3000.0]
+  gate_margin_grid: [0.0, 250.0, 500.0, 750.0, 1000.0, 1500.0, 2000.0, 3000.0]
 
 # ============================================================
 # 策略层 A/B/C 实验。默认关闭，不影响 v2_price_only 主流程复现。
@@ -416,9 +1237,49 @@ models:
       max_depth: 3
       random_state: 42
 
+  # 075 / ML-G1：GBR 容量扫描。保留原始 gbr_fast_current 作为 052 锚点，
+  # 这些变体只和固定 xgboost_price 做显式融合，不参与动态 top2/top3。
+  - name: gbr_g1_120_d3
+    class_key: gradient_boosting
+    enabled: false
+    params:
+      n_estimators: 120
+      learning_rate: 0.04
+      max_depth: 3
+      random_state: 42
+
+  - name: gbr_g1_160_d3
+    class_key: gradient_boosting
+    enabled: false
+    params:
+      n_estimators: 160
+      learning_rate: 0.035
+      max_depth: 3
+      random_state: 42
+
+  - name: gbr_g1_240_d3
+    class_key: gradient_boosting
+    enabled: false
+    params:
+      n_estimators: 240
+      learning_rate: 0.025
+      max_depth: 3
+      random_state: 42
+
+  - name: gbr_g1_160_d4_reg
+    class_key: gradient_boosting
+    enabled: false
+    params:
+      n_estimators: 160
+      learning_rate: 0.03
+      max_depth: 4
+      min_samples_leaf: 20
+      subsample: 0.85
+      random_state: 42
+
   - name: gbr_strong
     class_key: gradient_boosting
-    enabled: true
+    enabled: false
     params:
       loss: squared_error
       n_estimators: 350
@@ -444,7 +1305,7 @@ models:
 
   - name: extra_trees
     class_key: extra_trees
-    enabled: true
+    enabled: false
     params:
       n_estimators: 450
       max_depth: null
@@ -504,7 +1365,7 @@ models:
   # 可选依赖模型。未安装对应库时请保持 enabled=false。
   - name: lightgbm_price
     class_key: lightgbm
-    enabled: true
+    enabled: false
     params:
       objective: regression
       n_estimators: 1200
@@ -523,7 +1384,7 @@ models:
 
   - name: catboost_price
     class_key: catboost
-    enabled: true
+    enabled: false
     params:
       loss_function: RMSE
       iterations: 700
@@ -553,6 +1414,25 @@ models:
       eval_metric: rmse
       verbosity: 0
 
+  - name: xgboost_x1_conservative
+    class_key: xgboost
+    enabled: false
+    params:
+      objective: reg:squarederror
+      n_estimators: 1200
+      learning_rate: 0.02
+      max_depth: 3
+      min_child_weight: 12
+      subsample: 0.85
+      colsample_bytree: 0.85
+      reg_alpha: 0.05
+      reg_lambda: 1.0
+      random_state: 42
+      n_jobs: -1
+      tree_method: hist
+      eval_metric: rmse
+      verbosity: 0
+
   # 轻量深度时序模型。默认关闭；启用时需要安装 torch。
   # 它们不改变 pipeline 接口，内部按一天 96 点重组成日级序列，并默认学习
   # A - price_profile_blend 的 residual，最后加回 profile。
@@ -561,6 +1441,15 @@ models:
     enabled: false
     params:
       points_per_day: 96
+      # DLinear 支持两种模式：
+      # - target_day：复现 062，用目标日 96 点已知特征预测目标日 residual；
+      # - lookback：用目标日前历史特征预测目标日 residual，更接近论文中的
+      #   seq_len -> pred_len 结构。
+      sequence_mode: lookback  # target_day / lookback
+      # lookback 模式下允许 1.0 / 2.0 / 3.0 / 3.5 天，分别对应
+      # seq_len=96 / 192 / 288 / 336 个 15 分钟点；pred_len 固定为 96。
+      seq_len_days: 1.0
+      validate_seq_len_options: true
       target_mode: residual_profile_blend  # absolute / residual_profile_blend
       residual_base_col: price_profile_blend
       device: auto  # auto / cpu / cuda / mps
@@ -572,7 +1461,11 @@ models:
       huber_delta: 1.0
       validation_fraction: 0.12
       early_stopping_patience: 8
-      moving_avg_kernel: 25
+      # DLinear 趋势项 moving average 平滑窗口。仅允许下列奇数取值：
+      # 9/13/17/25/33，对应约 2.25/3.25/4.25/6.25/8.25 小时。
+      moving_avg_kernel: 13
+      allowed_moving_avg_kernels: [9, 13, 17, 25, 33]
+      validate_moving_avg_kernel_options: true
       dropout: 0.05
       grad_clip: 1.0
       random_state: 42
@@ -593,8 +1486,185 @@ models:
       huber_delta: 1.0
       validation_fraction: 0.12
       early_stopping_patience: 15
-      hidden_size: 256
-      num_blocks: 3
+      # 063 / NH-A：一年小样本下先降低 N-HiTS 参数量，避免验证集收益过拟合。
+      hidden_size: 128
+      num_blocks: 2
+      num_layers: 2
+      dropout: 0.10
+      grad_clip: 1.0
+      random_state: 42
+
+  - name: linear_history_price
+    class_key: linear_history
+    enabled: false
+    params:
+      points_per_day: 96
+      # 071 / LTSF-Linear-v1：只用历史 A，先验证最小线性基线。
+      input_mode: target_history
+      seq_len_days: 3.0
+      validate_seq_len_options: true
+      device: auto  # auto / cpu / cuda / mps
+      epochs: 100
+      batch_size: 32
+      lr: 0.001
+      weight_decay: 0.0001
+      loss: huber
+      huber_delta: 1.0
+      validation_fraction: 0.12
+      early_stopping_patience: 15
+      dropout: 0.00
+      grad_clip: 1.0
+      random_state: 42
+
+  - name: nlinear_history_price
+    class_key: nlinear_history
+    enabled: false
+    params:
+      points_per_day: 96
+      # NLinear：减去历史窗口最后一个 A 后建模，再加回该状态。
+      input_mode: target_history
+      seq_len_days: 3.0
+      validate_seq_len_options: true
+      device: auto  # auto / cpu / cuda / mps
+      epochs: 100
+      batch_size: 32
+      lr: 0.001
+      weight_decay: 0.0001
+      loss: huber
+      huber_delta: 1.0
+      validation_fraction: 0.12
+      early_stopping_patience: 15
+      dropout: 0.00
+      grad_clip: 1.0
+      random_state: 42
+
+  - name: dlinear_history_price
+    class_key: dlinear_history
+    enabled: false
+    params:
+      points_per_day: 96
+      # DLinear：对历史 A 做 moving-average trend/seasonal 分解，再线性投影到未来 96 点。
+      input_mode: target_history
+      seq_len_days: 3.0
+      validate_seq_len_options: true
+      device: auto  # auto / cpu / cuda / mps
+      epochs: 100
+      batch_size: 32
+      lr: 0.001
+      weight_decay: 0.0001
+      loss: huber
+      huber_delta: 1.0
+      validation_fraction: 0.12
+      early_stopping_patience: 15
+      moving_avg_kernel: 13
+      allowed_moving_avg_kernels: [9, 13, 17, 25, 33]
+      validate_moving_avg_kernel_options: true
+      dropout: 0.05
+      grad_clip: 1.0
+      random_state: 42
+
+  - name: nhits_history_price
+    class_key: nhits_history
+    enabled: false
+    params:
+      points_per_day: 96
+      # 065 / NH-v2：历史价格 A + 核心边界条件。相比 NH-v1 增加少量
+      # 物理解释强的已知预测变量，但仍避免 180 通道工程特征。
+      input_mode: target_history_core_features  # target_history / target_history_core_features
+      # 增加核心边界条件后输入维度上升，先用 2 天窗口控制参数量。
+      seq_len_days: 2.0
+      exogenous_feature_cols:
+        - 系统负荷预测值
+        - 风光总加预测值
+        - 风电预测值
+        - 光伏预测值
+        - 水电预测值
+        - 联络线预测值
+        - 非市场化机组预测值
+        - net_load_pred
+        - bidding_space_pred
+        - slot_sin
+        - slot_cos
+        - is_peak_hour
+      validate_seq_len_options: true
+      device: auto  # auto / cpu / cuda / mps
+      epochs: 100
+      batch_size: 32
+      lr: 0.001
+      weight_decay: 0.0001
+      loss: huber
+      huber_delta: 1.0
+      validation_fraction: 0.12
+      early_stopping_patience: 15
+      hidden_size: 64
+      num_blocks: 2
+      num_layers: 2
+      dropout: 0.15
+      grad_clip: 1.0
+      random_state: 42
+
+  - name: nbeats_history_price
+    class_key: nbeats_history
+    enabled: false
+    params:
+      points_per_day: 96
+      # 068 / NB-v1：只用历史 A。N-HiTS 的核心边界条件版本没有带来线上增益，
+      # 所以 N-BEATS 第一轮先做低通道纯历史价格模型，避免小样本高维过拟合。
+      input_mode: target_history  # target_history / target_history_core_features
+      seq_len_days: 3.0
+      validate_seq_len_options: true
+      device: auto  # auto / cpu / cuda / mps
+      epochs: 100
+      batch_size: 32
+      lr: 0.001
+      weight_decay: 0.0001
+      loss: huber
+      huber_delta: 1.0
+      validation_fraction: 0.12
+      early_stopping_patience: 15
+      hidden_size: 96
+      num_blocks: 2
+      num_layers: 2
+      dropout: 0.10
+      grad_clip: 1.0
+      random_state: 42
+
+  - name: patchtst_history_price
+    class_key: patchtst_history
+    enabled: false
+    params:
+      points_per_day: 96
+      # 069 / PT-v1：低通道 PatchTST。第一版使用历史 A + 少量核心边界条件，
+      # 不使用全量工程特征，避免 Transformer 在一年小样本上吃进太多噪声。
+      input_mode: target_history_core_features  # target_history / target_history_core_features
+      seq_len_days: 3.0
+      exogenous_feature_cols:
+        - 系统负荷预测值
+        - 风光总加预测值
+        - 风电预测值
+        - 光伏预测值
+        - 水电预测值
+        - 联络线预测值
+        - 非市场化机组预测值
+        - net_load_pred
+        - bidding_space_pred
+        - slot_sin
+        - slot_cos
+        - is_peak_hour
+      validate_seq_len_options: true
+      device: auto  # auto / cpu / cuda / mps
+      epochs: 100
+      batch_size: 32
+      lr: 0.001
+      weight_decay: 0.0001
+      loss: huber
+      huber_delta: 1.0
+      validation_fraction: 0.12
+      early_stopping_patience: 15
+      patch_len: 8
+      stride: 4
+      d_model: 64
+      n_heads: 4
       num_layers: 2
       dropout: 0.10
       grad_clip: 1.0

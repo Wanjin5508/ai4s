@@ -16,6 +16,7 @@ from datetime import datetime
 from pathlib import Path
 import hashlib
 import json
+import re
 import shutil
 from typing import TYPE_CHECKING, Any
 
@@ -145,17 +146,28 @@ class ExperimentExporter:
         目录名格式：
         `experiment_001_20260519_142501`
 
-        其中序号来自当前 `outputs/submissions` 下已有 experiment_* 目录数量，
+        其中序号来自当前 `outputs/submissions` 下已有 experiment_* 最大编号加一，
         时间戳来自运行时刻。这样可以同时满足：
         - 人眼按实验次数排序；
         - 多次运行不会覆盖；
         - 复盘时能快速定位某次 output.csv 对应的配置。
         """
         self.submission_dir.mkdir(parents=True, exist_ok=True)
-        existing = [p for p in self.submission_dir.iterdir() if p.is_dir() and p.name.startswith("experiment_")]
-        trial_id = len(existing) + 1
+        existing_ids = []
+        pattern = re.compile(r"^experiment_(\d+)_")
+        for path in self.submission_dir.iterdir():
+            if not path.is_dir():
+                continue
+            match = pattern.match(path.name)
+            if match:
+                existing_ids.append(int(match.group(1)))
+        trial_id = max(existing_ids, default=0) + 1
         timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-        return self.submission_dir / f"experiment_{trial_id:03d}_{timestamp}"
+        while True:
+            experiment_dir = self.submission_dir / f"experiment_{trial_id:03d}_{timestamp}"
+            if not experiment_dir.exists():
+                return experiment_dir
+            trial_id += 1
 
     def _export_config_snapshot(self) -> None:
         """保存本次实验使用的配置。
@@ -176,6 +188,13 @@ class ExperimentExporter:
         final_mode = get_config(self.config, "profit_pipeline.final_mode", "unknown")
         weather_enabled = get_config(self.config, "weather.enabled", False)
         risk_enabled = get_config(self.config, "risk_control.enabled", False)
+        daily_decision_enabled = get_config(self.config, "daily_decision.enabled", False)
+        window_decision_enabled = get_config(self.config, "window_decision.enabled", False)
+        window_utility_enabled = get_config(self.config, "window_utility.enabled", False)
+        window_quantile_enabled = get_config(self.config, "window_quantile.enabled", False)
+        window_template_enabled = get_config(self.config, "window_template.enabled", False)
+        holiday_template_enabled = get_config(self.config, "holiday_template_strategy.enabled", False)
+        global_similar_day_enabled = get_config(self.config, "global_similar_day.enabled", False)
         lines = [
             "# Experiment Log",
             "",
@@ -185,6 +204,13 @@ class ExperimentExporter:
             f"- final_mode: `{final_mode}`",
             f"- weather.enabled: `{weather_enabled}`",
             f"- risk_control.enabled: `{risk_enabled}`",
+            f"- daily_decision.enabled: `{daily_decision_enabled}`",
+            f"- window_decision.enabled: `{window_decision_enabled}`",
+            f"- window_utility.enabled: `{window_utility_enabled}`",
+            f"- window_quantile.enabled: `{window_quantile_enabled}`",
+            f"- window_template.enabled: `{window_template_enabled}`",
+            f"- holiday_template_strategy.enabled: `{holiday_template_enabled}`",
+            f"- global_similar_day.enabled: `{global_similar_day_enabled}`",
             f"- 配置快照: `config.yaml`",
             "",
             "## 导出文件",
@@ -287,13 +313,21 @@ class ExperimentExporter:
         self._append_experiment_log(f"- duplicate check `{filename}`: {message}")
 
     def _iter_historical_submission_files(self, current_filename: str) -> list[Path]:
-        """列出历史提交 CSV，排除当前 experiment 目录和刚写出的 legacy 文件。"""
+        """列出历史提交 CSV，排除当前 experiment 目录和刚写出的 legacy 文件。
+
+        只扫描 `output*.csv`。实验归档目录里还会保存 reports/predictions 等辅助 CSV，
+        其中 window candidates 可能很大；把它们纳入去重检查既无业务意义，也会让
+        duplicate report 变得臃肿。
+        """
         files: list[Path] = []
         if not self.submission_dir.exists():
             return files
 
+        submission_pattern = re.compile(r"^output.*\.csv$")
         for path in self.submission_dir.rglob("*.csv"):
             if not path.is_file():
+                continue
+            if not submission_pattern.match(path.name):
                 continue
             if self.experiment_dir in path.parents:
                 continue

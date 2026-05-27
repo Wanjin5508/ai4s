@@ -20,21 +20,30 @@ from __future__ import annotations
 from dataclasses import asdict
 from pathlib import Path
 import re
+from types import SimpleNamespace
 
 import numpy as np
 import pandas as pd
 
 from src.energy_pipeline.config import load_config
+from src.energy_pipeline.analysis.calendar_regime_report import build_calendar_regime_reports
 from src.energy_pipeline.analysis.feature_selection_report import build_feature_selection_reports
 from src.energy_pipeline.data.pipeline import DataPipeline
-from src.energy_pipeline.models.registry import register_builtin_models
+from src.energy_pipeline.models.registry import ModelRegistry, register_builtin_models
+from src.energy_pipeline.optimization.global_similar_day import GlobalSimilarDayStrategy
+from src.energy_pipeline.optimization.holiday_template import HolidayTemplateStrategy
 from src.energy_pipeline.optimization.strategy import FixedWindowDailySpreadStrategy
 from src.energy_pipeline.optimization.threshold_search import search_best_threshold
+from src.energy_pipeline.optimization.window_quantile import WindowQuantileSelector
 from src.energy_pipeline.optimization.window_rerank import WindowRerankSelector
+from src.energy_pipeline.optimization.window_template import WindowTemplateSelector
+from src.energy_pipeline.optimization.window_utility import WindowUtilitySelector
 from src.energy_pipeline.reporting.exporter import ExperimentExporter
+from src.energy_pipeline.training.daily_decision import DailyDecisionGate
 from src.energy_pipeline.training.evaluator import Evaluator
 from src.energy_pipeline.training.profit_selection import ProfitPriceSelector
 from src.energy_pipeline.training.trainer import Trainer
+from src.energy_pipeline.training.window_decision import WindowDecisionSelector
 from src.energy_pipeline.utils.config_utils import get_config, get_model_cfg_by_name, namespace_to_dict
 from src.energy_pipeline.utils.logging import get_logger
 
@@ -177,6 +186,22 @@ def run_profit_pipeline(config, algorithm: str) -> None:
         config.window_rerank.enable_hybrid_residual = False
     elif algorithm == "v3_1_hybrid_rerank":
         config.window_rerank.enable_hybrid_residual = True
+    if do_window:
+        enabled_window_models = [
+            getattr(model_cfg, "name", "<unnamed>")
+            for model_cfg in getattr(config, "window_models", [])
+            if bool(getattr(model_cfg, "enabled", False))
+        ]
+        if not enabled_window_models:
+            raise RuntimeError(
+                f"{algorithm} 需要至少启用一个 window_models；否则不会真正训练窗口 rerank。"
+            )
+        logger.info(
+            "window rerank 生效: algorithm=%s, hybrid_residual=%s, window_models=%s",
+            algorithm,
+            bool(get_config(config, "window_rerank.enable_hybrid_residual", False)),
+            enabled_window_models,
+        )
 
     window_selection = None
     train_candidates = None
@@ -195,11 +220,51 @@ def run_profit_pipeline(config, algorithm: str) -> None:
             logger.info("使用 in-sample 价格预测生成 train window candidates。")
             train_price_for_window = price_result.train_predictions[best_price.name]
 
-        train_frame_for_window = dataset.train_frame.copy()
+        aux_window_models = get_window_aux_price_model_names(config)
+        aux_train_predictions: dict[str, np.ndarray] = {}
+        aux_valid_predictions: dict[str, np.ndarray] = {}
+        if aux_window_models:
+            logger.info("构建深度模型窗口辅助信号: %s", aux_window_models)
+            use_aux_oof = bool(get_config(config, "window_rerank.deep_window_signals.use_oof_train_predictions", True))
+            aux_oof_mode = str(get_config(config, "window_rerank.deep_window_signals.oof_mode", "expanding")).lower()
+            for model_name in aux_window_models:
+                if model_name not in price_result.valid_predictions:
+                    raise KeyError(f"deep_window_signals 模型未产生验证预测: {model_name}")
+                aux_valid_predictions[model_name] = price_result.valid_predictions[model_name]
+                if use_aux_oof:
+                    if aux_oof_mode == "expanding":
+                        aux_train_predictions[model_name] = price_selector.predict_expanding_oof_model(model_name, dataset)
+                    elif aux_oof_mode == "blocked":
+                        aux_train_predictions[model_name] = price_selector.predict_oof_model(model_name, dataset)
+                    else:
+                        raise ValueError(f"未知 deep_window_signals.oof_mode: {aux_oof_mode}")
+                else:
+                    if model_name not in price_result.train_predictions:
+                        raise KeyError(f"deep_window_signals 模型未产生训练预测: {model_name}")
+                    aux_train_predictions[model_name] = price_result.train_predictions[model_name]
+
+        train_frame_for_window = add_price_disagreement_context(
+            dataset.train_frame,
+            price_result.train_predictions,
+            best_price.model_names,
+            datetime_col,
+        )
+        train_frame_for_window = add_aux_price_signal_context(
+            train_frame_for_window,
+            aux_train_predictions,
+            aux_window_models,
+            datetime_col,
+        )
         valid_frame_for_window = add_price_disagreement_context(
             dataset.valid_frame,
             price_result.valid_predictions,
             best_price.model_names,
+            datetime_col,
+        )
+        valid_frame_for_window = add_aux_price_signal_context(
+            valid_frame_for_window,
+            aux_valid_predictions,
+            aux_window_models,
             datetime_col,
         )
         train_candidates = window_selector.build_candidates(
@@ -215,8 +280,16 @@ def run_profit_pipeline(config, algorithm: str) -> None:
             target_col=target_col,
         )
 
-        exporter.export_dataframe(train_candidates.head(2000), "reports", "window_train_candidates_sample.csv")
-        exporter.export_dataframe(valid_candidates, "reports", "window_valid_candidates.csv")
+        exporter.export_dataframe(
+            compact_window_candidate_report(config, train_candidates, sample_kind="train"),
+            "reports",
+            "window_train_candidates_sample.csv",
+        )
+        exporter.export_dataframe(
+            compact_window_candidate_report(config, valid_candidates, sample_kind="valid"),
+            "reports",
+            "window_valid_candidates.csv",
+        )
 
         window_selection = window_selector.fit_select(
             train_candidates=train_candidates,
@@ -260,6 +333,76 @@ def run_profit_pipeline(config, algorithm: str) -> None:
         save_dir=Path(config.paths.model_dir),
     )
 
+    daily_decision_enabled = bool(get_config(config, "daily_decision.enabled", False))
+    window_decision_enabled = bool(get_config(config, "window_decision.enabled", False))
+    window_utility_enabled = bool(get_config(config, "window_utility.enabled", False))
+    window_utility_apply_to_main = window_utility_enabled and bool(
+        get_config(config, "window_utility.apply_to_main", False)
+    )
+    window_quantile_enabled = bool(get_config(config, "window_quantile.enabled", False))
+    window_quantile_apply_to_main = window_quantile_enabled and bool(
+        get_config(config, "window_quantile.apply_to_main", False)
+    )
+    window_template_enabled = bool(get_config(config, "window_template.enabled", False))
+    window_template_apply_to_main = window_template_enabled and bool(
+        get_config(config, "window_template.apply_to_main", False)
+    )
+    holiday_template_enabled = bool(get_config(config, "holiday_template_strategy.enabled", False))
+    global_similar_day_enabled = bool(get_config(config, "global_similar_day.enabled", False))
+    global_similar_day_apply_to_main = global_similar_day_enabled and bool(
+        get_config(config, "global_similar_day.apply_to_main", False)
+    )
+    holiday_template_apply_to_main = holiday_template_enabled and bool(
+        get_config(config, "holiday_template_strategy.apply_to_main", True)
+    )
+    if daily_decision_enabled and window_decision_enabled:
+        raise ValueError("daily_decision 与 window_decision 不应同时启用；请一次只跑一个策略层实验。")
+    if window_utility_enabled and do_window:
+        raise ValueError("window_utility 当前只支持 v2_price_only；请关闭 v3/v3.1 后再运行 WU-A。")
+    if window_quantile_enabled and do_window:
+        raise ValueError("window_quantile 当前只支持 v2_price_only；请关闭 v3/v3.1 后再运行 WQ-A。")
+    if window_template_enabled and do_window:
+        raise ValueError("window_template 当前只支持 v2_price_only；请关闭 v3/v3.1 后再运行 TEMPLATE-A。")
+    enabled_window_experiments = [
+        name
+        for name, enabled in [
+            ("window_utility", window_utility_enabled),
+            ("window_quantile", window_quantile_enabled),
+            ("window_template", window_template_enabled),
+        ]
+        if enabled
+    ]
+    if len(enabled_window_experiments) > 1:
+        raise ValueError(f"窗口策略层实验一次只跑一个，当前同时启用: {enabled_window_experiments}")
+    if window_utility_apply_to_main and (
+        daily_decision_enabled
+        or window_decision_enabled
+        or window_quantile_apply_to_main
+        or window_template_apply_to_main
+        or holiday_template_apply_to_main
+        or global_similar_day_apply_to_main
+    ):
+        raise ValueError("window_utility.apply_to_main=true 时不应与其他会改写 output.csv 的策略层同时启用。")
+    if window_quantile_apply_to_main and (
+        daily_decision_enabled
+        or window_decision_enabled
+        or window_template_apply_to_main
+        or holiday_template_apply_to_main
+        or global_similar_day_apply_to_main
+    ):
+        raise ValueError("window_quantile.apply_to_main=true 时不应与其他会改写 output.csv 的策略层同时启用。")
+    if window_template_apply_to_main and (
+        daily_decision_enabled
+        or window_decision_enabled
+        or holiday_template_apply_to_main
+        or global_similar_day_apply_to_main
+    ):
+        raise ValueError("window_template.apply_to_main=true 时不应与其他会改写 output.csv 的策略层同时启用。")
+    if holiday_template_enabled and (daily_decision_enabled or window_decision_enabled or do_window):
+        raise ValueError("holiday_template_strategy 当前只支持 v2_price_only，且不应与 daily/window 决策层同时启用。")
+    if global_similar_day_apply_to_main and (daily_decision_enabled or window_decision_enabled or do_window or holiday_template_enabled):
+        raise ValueError("global_similar_day.apply_to_main=true 时不应与 daily/window/holiday/v3 策略层同时启用。")
+
     price_only_submission = export_price_and_price_only_submission(
         config=config,
         exporter=exporter,
@@ -267,8 +410,423 @@ def run_profit_pipeline(config, algorithm: str) -> None:
         test_pred=refit_price.test_prediction,
         threshold=best_price.best_threshold,
         price_filename="sklearn_baseline_output.csv",
-        submission_filename="output_price_only.csv" if do_window else "output.csv",
+        submission_filename=(
+            "output_price_only.csv"
+            if (
+                do_window
+                or daily_decision_enabled
+                or window_decision_enabled
+                or window_utility_apply_to_main
+                or window_quantile_apply_to_main
+                or window_template_apply_to_main
+                or holiday_template_apply_to_main
+                or global_similar_day_apply_to_main
+            )
+            else "output.csv"
+        ),
     )
+    export_calendar_regime_reports_if_enabled(
+        config=config,
+        exporter=exporter,
+        dataset=dataset,
+        valid_price_pred=price_result.valid_predictions[best_price.name],
+        full_bundle=full_bundle,
+        test_price_pred=refit_price.test_prediction,
+        price_threshold=float(best_price.best_threshold),
+        candidate_name=best_price.name,
+    )
+
+    if daily_decision_enabled and do_window:
+        logger.warning("daily_decision 当前只接入 v2_price_only；v3/v3.1 模式下暂不改写最终提交。")
+    elif daily_decision_enabled:
+        logger.info("运行 e16 daily_decision trade gate...")
+        use_oof_price = bool(get_config(config, "daily_decision.use_oof_train_price_predictions", True))
+        if use_oof_price:
+            logger.info("daily_decision 使用 OOF 价格预测构造训练日级诊断，避免 in-sample gate 过拟合。")
+            decision_train_price = price_selector.predict_oof_candidate(best_price, dataset)
+            full_oof_bundle = SimpleNamespace(
+                train_frame=full_bundle.train_frame,
+                X_train=full_bundle.X_train,
+                y_train=full_bundle.y_train,
+                datetime_col=datetime_col,
+            )
+            decision_full_train_price = price_selector.predict_oof_candidate(best_price, full_oof_bundle)
+        else:
+            logger.info("daily_decision 使用 in-sample 价格预测构造训练日级诊断。")
+            decision_train_price = price_result.train_predictions[best_price.name]
+            decision_full_train_price = refit_price.train_prediction
+
+        daily_decision_result = DailyDecisionGate(config).fit_select_apply(
+            dataset=dataset,
+            train_price_pred=decision_train_price,
+            valid_price_pred=price_result.valid_predictions[best_price.name],
+            full_bundle=full_bundle,
+            full_train_price_pred=decision_full_train_price,
+            test_price_pred=refit_price.test_prediction,
+            price_threshold=best_price.best_threshold,
+            price_only_submission=price_only_submission,
+        )
+        exporter.export_dataframe(
+            daily_decision_result.train_labels,
+            "reports",
+            "daily_decision_train_labels.csv",
+        )
+        exporter.export_dataframe(
+            daily_decision_result.valid_predictions,
+            "reports",
+            "daily_decision_valid_predictions.csv",
+        )
+        exporter.export_dataframe(
+            daily_decision_result.test_predictions,
+            "reports",
+            "daily_decision_test_predictions.csv",
+        )
+        exporter.export_dataframe(
+            daily_decision_result.threshold_report,
+            "reports",
+            "daily_decision_threshold_search.csv",
+        )
+        exporter.export_json(
+            daily_decision_result.summary,
+            "reports",
+            "daily_decision_summary.json",
+        )
+        exporter.export_power_submission(daily_decision_result.candidate_submission, "output_daily_decision_gate.csv")
+        exporter.export_power_submission(daily_decision_result.final_submission, "output.csv")
+        logger.info(
+            "daily_decision 完成: applied_to_main=%s, best_th=%.3f, selected_th=%s",
+            daily_decision_result.applied_to_main,
+            daily_decision_result.best_threshold,
+            daily_decision_result.selected_threshold,
+        )
+
+    if window_decision_enabled and do_window:
+        logger.warning("window_decision 当前只接入 v2_price_only；v3/v3.1 模式下暂不改写最终提交。")
+    elif window_decision_enabled:
+        window_experiment = str(get_config(config, "window_decision.experiment", "window_decision"))
+        logger.info("运行 %s window_decision candidate classifier...", window_experiment)
+        use_oof_price = bool(get_config(config, "window_decision.candidates.use_oof_train_candidates", True))
+        if use_oof_price:
+            logger.info("window_decision 使用 OOF 价格预测构造训练候选，避免候选分类器学习 in-sample 价格曲线。")
+            decision_train_price = price_selector.predict_oof_candidate(best_price, dataset)
+            full_oof_bundle = SimpleNamespace(
+                train_frame=full_bundle.train_frame,
+                X_train=full_bundle.X_train,
+                y_train=full_bundle.y_train,
+                datetime_col=datetime_col,
+            )
+            decision_full_train_price = price_selector.predict_oof_candidate(best_price, full_oof_bundle)
+        else:
+            logger.info("window_decision 使用 in-sample 价格预测构造训练候选。")
+            decision_train_price = price_result.train_predictions[best_price.name]
+            decision_full_train_price = refit_price.train_prediction
+
+        window_decision_result = WindowDecisionSelector(config).fit_select_apply(
+            dataset=dataset,
+            train_price_pred=decision_train_price,
+            valid_price_pred=price_result.valid_predictions[best_price.name],
+            full_bundle=full_bundle,
+            full_train_price_pred=decision_full_train_price,
+            test_price_pred=refit_price.test_prediction,
+            price_threshold=best_price.best_threshold,
+            price_only_submission=price_only_submission,
+            base_valid_mean_daily_profit=best_price.mean_daily_profit,
+            base_valid_trade_days=best_price.trade_days,
+            base_valid_negative_days=best_price.negative_profit_days,
+        )
+        exporter.export_dataframe(
+            window_decision_result.train_candidates,
+            "reports",
+            "window_decision_train_candidates.csv",
+        )
+        exporter.export_dataframe(
+            window_decision_result.valid_candidates,
+            "reports",
+            "window_decision_valid_candidates.csv",
+        )
+        exporter.export_dataframe(
+            window_decision_result.test_candidates,
+            "reports",
+            "window_decision_test_candidates.csv",
+        )
+        exporter.export_dataframe(
+            window_decision_result.selection_report,
+            "reports",
+            "window_decision_selection.csv",
+        )
+        exporter.export_json(
+            window_decision_result.summary,
+            "reports",
+            "window_decision_summary.json",
+        )
+        exporter.export_power_submission(window_decision_result.candidate_submission, "output_window_decision.csv")
+        exporter.export_power_submission(window_decision_result.final_submission, "output.csv")
+        logger.info(
+            "window_decision 完成: applied_to_main=%s, best_alpha=%.3f, selected_alpha=%s",
+            window_decision_result.applied_to_main,
+            window_decision_result.best_alpha,
+            window_decision_result.selected_alpha,
+        )
+
+    if window_utility_enabled:
+        experiment = str(get_config(config, "window_utility.experiment", "WU-A"))
+        logger.info("运行 %s window_utility 窗口均值/排序策略实验...", experiment)
+        utility_result = WindowUtilitySelector(config).fit_select_apply(
+            dataset=dataset,
+            full_bundle=full_bundle,
+            valid_price_pred=price_result.valid_predictions[best_price.name],
+            full_train_price_pred=refit_price.train_prediction,
+            test_price_pred=refit_price.test_prediction,
+            price_threshold=best_price.best_threshold,
+            base_candidate_name=best_price.name,
+        )
+        exporter.export_dataframe(
+            utility_result.validation_summary,
+            "reports",
+            "window_utility_validation_summary.csv",
+        )
+        exporter.export_dataframe(
+            utility_result.valid_daily,
+            "reports",
+            "window_utility_valid_daily.csv",
+        )
+        exporter.export_dataframe(
+            utility_result.test_daily,
+            "reports",
+            "window_utility_test_daily.csv",
+        )
+        exporter.export_json(
+            utility_result.summary,
+            "reports",
+            "window_utility_summary.json",
+        )
+        for filename, submission in utility_result.submissions.items():
+            exporter.export_power_submission(submission, filename)
+        if window_utility_apply_to_main:
+            best_filename = utility_result.summary["exported_files"][0] if utility_result.summary["exported_files"] else ""
+            if not best_filename:
+                raise RuntimeError("window_utility.apply_to_main=true，但没有生成候选提交。")
+            exporter.export_power_submission(utility_result.submissions[best_filename], "output.csv")
+        logger.info(
+            "window_utility 完成: best=%s, delta_vs_base=%.3f, exported=%s",
+            utility_result.summary["best_method"],
+            utility_result.summary["best_delta_vs_base"],
+            utility_result.summary["exported_files"],
+        )
+
+    if window_quantile_enabled:
+        experiment = str(get_config(config, "window_quantile.experiment", "WQ-A"))
+        logger.info("运行 %s window_quantile 充电低分位/放电高分位策略实验...", experiment)
+        quantile_result = WindowQuantileSelector(config).fit_select_apply(
+            dataset=dataset,
+            full_bundle=full_bundle,
+            valid_price_pred=price_result.valid_predictions[best_price.name],
+            full_train_price_pred=refit_price.train_prediction,
+            test_price_pred=refit_price.test_prediction,
+            price_threshold=best_price.best_threshold,
+            base_candidate_name=best_price.name,
+        )
+        exporter.export_dataframe(
+            quantile_result.validation_summary,
+            "reports",
+            "window_quantile_validation_summary.csv",
+        )
+        exporter.export_dataframe(
+            quantile_result.valid_daily,
+            "reports",
+            "window_quantile_valid_daily.csv",
+        )
+        exporter.export_dataframe(
+            quantile_result.test_daily,
+            "reports",
+            "window_quantile_test_daily.csv",
+        )
+        exporter.export_json(
+            quantile_result.summary,
+            "reports",
+            "window_quantile_summary.json",
+        )
+        for filename, submission in quantile_result.submissions.items():
+            exporter.export_power_submission(submission, filename)
+        if window_quantile_apply_to_main:
+            best_filename = (
+                quantile_result.summary["exported_files"][0]
+                if quantile_result.summary["exported_files"]
+                else ""
+            )
+            if not best_filename:
+                raise RuntimeError("window_quantile.apply_to_main=true，但没有生成候选提交。")
+            exporter.export_power_submission(quantile_result.submissions[best_filename], "output.csv")
+        logger.info(
+            "window_quantile 完成: best=%s, delta_vs_base=%.3f, exported=%s",
+            quantile_result.summary["best_method"],
+            quantile_result.summary["best_delta_vs_base"],
+            quantile_result.summary["exported_files"],
+        )
+
+    if window_template_enabled:
+        experiment = str(get_config(config, "window_template.experiment", "TEMPLATE-A"))
+        logger.info("运行 %s window_template oracle 窗口模板约束实验...", experiment)
+        template_result = WindowTemplateSelector(config).fit_select_apply(
+            dataset=dataset,
+            full_bundle=full_bundle,
+            valid_price_pred=price_result.valid_predictions[best_price.name],
+            test_price_pred=refit_price.test_prediction,
+            price_threshold=best_price.best_threshold,
+            base_candidate_name=best_price.name,
+        )
+        exporter.export_dataframe(
+            template_result.validation_summary,
+            "reports",
+            "window_template_validation_summary.csv",
+        )
+        exporter.export_dataframe(
+            template_result.template_pool,
+            "reports",
+            "window_template_pool.csv",
+        )
+        exporter.export_dataframe(
+            template_result.template_train_daily,
+            "reports",
+            "window_template_train_daily.csv",
+        )
+        exporter.export_dataframe(
+            template_result.valid_daily,
+            "reports",
+            "window_template_valid_daily.csv",
+        )
+        exporter.export_dataframe(
+            template_result.test_daily,
+            "reports",
+            "window_template_test_daily.csv",
+        )
+        exporter.export_json(
+            template_result.summary,
+            "reports",
+            "window_template_summary.json",
+        )
+        for filename, submission in template_result.submissions.items():
+            exporter.export_power_submission(submission, filename)
+        if window_template_apply_to_main:
+            best_filename = (
+                template_result.summary["exported_files"][0]
+                if template_result.summary["exported_files"]
+                else ""
+            )
+            if not best_filename:
+                raise RuntimeError("window_template.apply_to_main=true，但没有生成候选提交。")
+            exporter.export_power_submission(template_result.submissions[best_filename], "output.csv")
+        logger.info(
+            "window_template 完成: best=%s, delta_vs_base=%.3f, exported=%s",
+            template_result.summary["best_method"],
+            template_result.summary["best_delta_vs_base"],
+            template_result.summary["exported_files"],
+        )
+
+    if holiday_template_enabled:
+        holiday_experiment = str(get_config(config, "holiday_template_strategy.experiment", "HOL-T-A"))
+        logger.info("运行 %s holiday_template_strategy，按历史节假日真实价格覆盖测试节假日 power...", holiday_experiment)
+        holiday_result = HolidayTemplateStrategy(config).fit_apply(
+            train_frame=full_bundle.train_frame,
+            base_submission=price_only_submission,
+            test_frame=full_bundle.test_frame,
+        )
+        exporter.export_dataframe(
+            holiday_result.segment_report,
+            "reports",
+            "holiday_template_segment_report.csv",
+        )
+        exporter.export_dataframe(
+            holiday_result.day_report,
+            "reports",
+            "holiday_template_day_report.csv",
+        )
+        if holiday_result.candidate_report is not None:
+            exporter.export_dataframe(
+                holiday_result.candidate_report,
+                "reports",
+                "holiday_similarity_candidate_report.csv",
+            )
+        exporter.export_json(
+            holiday_result.summary,
+            "reports",
+            "holiday_template_summary.json",
+        )
+        holiday_output_filename = str(
+            get_config(config, "holiday_template_strategy.output_filename", "output_holiday_template.csv")
+        )
+        exporter.export_power_submission(holiday_result.submission, holiday_output_filename)
+        if holiday_template_apply_to_main:
+            exporter.export_power_submission(holiday_result.submission, "output.csv")
+        logger.info(
+            "holiday_template_strategy 完成: overridden_days=%s, changed_power_rows=%s, apply_to_main=%s",
+            holiday_result.summary["overridden_days"],
+            holiday_result.summary["changed_power_rows"],
+            holiday_result.summary["apply_to_main"],
+        )
+
+    if global_similar_day_enabled:
+        experiment = str(get_config(config, "global_similar_day.experiment", "GSD-A"))
+        logger.info("运行 %s global_similar_day，相似日只生成候选窗口和置信度信号...", experiment)
+        global_result = GlobalSimilarDayStrategy(config).fit_generate(
+            train_frame=full_bundle.train_frame,
+            test_frame=full_bundle.test_frame,
+            base_submission=price_only_submission,
+        )
+        exporter.export_dataframe(
+            global_result.daily_signals,
+            "reports",
+            "global_similar_day_daily_signals.csv",
+        )
+        exporter.export_dataframe(
+            global_result.candidate_report,
+            "reports",
+            "global_similar_day_candidates.csv",
+        )
+        exporter.export_dataframe(
+            global_result.gate_report,
+            "reports",
+            "global_similar_day_gate_report.csv",
+        )
+        exporter.export_dataframe(
+            global_result.confidence_report,
+            "reports",
+            "global_similar_day_confidence_report.csv",
+        )
+        if global_result.risk_gate_report is not None and not global_result.risk_gate_report.empty:
+            exporter.export_dataframe(
+                global_result.risk_gate_report,
+                "reports",
+                "global_similar_day_risk_gate_report.csv",
+            )
+        if global_result.profile_blend_report is not None and not global_result.profile_blend_report.empty:
+            exporter.export_dataframe(
+                global_result.profile_blend_report,
+                "reports",
+                "global_similar_day_profile_blend_report.csv",
+            )
+        exporter.export_json(
+            global_result.summary,
+            "reports",
+            "global_similar_day_summary.json",
+        )
+        if global_result.candidate_submissions:
+            for output_filename, submission in global_result.candidate_submissions.items():
+                exporter.export_power_submission(submission, output_filename)
+        if global_result.candidate_submission is not None:
+            output_filename = str(
+                get_config(config, "global_similar_day.output_filename", "output_global_similar_day.csv")
+            )
+            exporter.export_power_submission(global_result.candidate_submission, output_filename)
+            if global_similar_day_apply_to_main:
+                exporter.export_power_submission(global_result.candidate_submission, "output.csv")
+        logger.info(
+            "global_similar_day 完成: test_days=%s, candidate_rows=%s, replace_days=%s, apply_to_main=%s",
+            global_result.summary["test_days"],
+            global_result.summary["candidate_rows"],
+            global_result.summary["replace_days"],
+            global_result.summary["apply_to_main"],
+        )
 
     strategy_exports = run_strategy_experiment_exports(
         config=config,
@@ -295,16 +853,40 @@ def run_profit_pipeline(config, algorithm: str) -> None:
     # 4. 全量候选 + full/test rerank 推理
     # =========================
     logger.info("生成全量训练集与测试集 top-k window candidates...")
+    aux_window_models = get_window_aux_price_model_names(config)
+    aux_full_train_predictions: dict[str, np.ndarray] = {}
+    aux_test_predictions: dict[str, np.ndarray] = {}
+    if aux_window_models:
+        logger.info("全量重训深度模型窗口辅助信号: %s", aux_window_models)
+        aux_full_train_predictions, aux_test_predictions = fit_predict_aux_price_models(
+            config=config,
+            model_names=aux_window_models,
+            full_bundle=full_bundle,
+            logger=logger,
+        )
+
     full_train_frame_for_window = add_price_disagreement_context(
         full_bundle.train_frame,
         refit_price.component_train_predictions,
         best_price.model_names,
         datetime_col,
     )
+    full_train_frame_for_window = add_aux_price_signal_context(
+        full_train_frame_for_window,
+        aux_full_train_predictions,
+        aux_window_models,
+        datetime_col,
+    )
     test_frame_for_window = add_price_disagreement_context(
         full_bundle.test_frame,
         refit_price.component_test_predictions,
         best_price.model_names,
+        datetime_col,
+    )
+    test_frame_for_window = add_aux_price_signal_context(
+        test_frame_for_window,
+        aux_test_predictions,
+        aux_window_models,
         datetime_col,
     )
     full_train_candidates = window_selector.build_candidates(
@@ -426,6 +1008,40 @@ def export_feature_selection_reports_if_enabled(config, exporter: ExperimentExpo
     exporter.export_dataframe(reports.quality, "reports", "feature_quality_report.csv")
     exporter.export_dataframe(reports.correlations, "reports", "feature_correlation_report.csv")
     exporter.export_dataframe(reports.group_summary, "reports", "feature_group_summary.csv")
+
+
+def export_calendar_regime_reports_if_enabled(
+    config,
+    exporter: ExperimentExporter,
+    dataset,
+    valid_price_pred,
+    full_bundle,
+    test_price_pred,
+    price_threshold: float,
+    candidate_name: str,
+) -> None:
+    """导出 CAL-A 日期 regime 诊断报告，不改变提交文件。
+
+    CAL-A 只使用日期可推导字段，例如 month/dayofweek/month_start。
+    它不引入官方节假日表，也不训练模型，目标是在进入日级 gate 前先判断
+    052 price-only 的收益和 regret 是否存在明显日期分层。
+    """
+    if not bool(get_config(config, "calendar_regime.enabled", False)):
+        return
+    reports = build_calendar_regime_reports(
+        config=config,
+        valid_frame=dataset.valid_frame,
+        valid_price_pred=valid_price_pred,
+        test_frame=full_bundle.test_frame,
+        test_price_pred=test_price_pred,
+        price_threshold=float(price_threshold),
+        candidate_name=str(candidate_name),
+    )
+    exporter.export_dataframe(reports.valid_daily, "reports", "calendar_regime_valid_daily.csv")
+    exporter.export_dataframe(reports.valid_group_report, "reports", "calendar_regime_valid_group_report.csv")
+    exporter.export_dataframe(reports.test_daily, "reports", "calendar_regime_test_daily.csv")
+    exporter.export_dataframe(reports.test_group_profile, "reports", "calendar_regime_test_group_profile.csv")
+    exporter.export_json(reports.summary, "reports", "calendar_regime_summary.json")
 
 
 def run_strategy_experiment_exports(
@@ -865,6 +1481,143 @@ def export_price_and_price_only_submission(
     submission_df = strategy.generate_actions(strategy_input)
     exporter.export_power_submission(submission_df, filename=submission_filename)
     return submission_df
+
+
+def compact_window_candidate_report(config, candidates: pd.DataFrame, sample_kind: str) -> pd.DataFrame:
+    """生成轻量 window candidate 诊断报告。
+
+    NH-v4 之后，候选表会包含每条辅助价格曲线的窗口统计、天气统计、日内统计等
+    大量列；把完整 candidates 放进 submission experiment 目录会让一次实验膨胀
+    到几十 MB。训练和推理仍使用完整特征，这里只压缩归档报告，不改变模型输入。
+    """
+    if len(candidates) == 0:
+        return candidates.copy()
+
+    report_cfg_path = f"window_rerank.report.{sample_kind}"
+    max_rows = int(get_config(config, f"{report_cfg_path}.max_rows", 600 if sample_kind == "train" else 1200))
+    top_per_day = int(get_config(config, f"{report_cfg_path}.top_per_day", 10 if sample_kind == "valid" else 0))
+
+    core_cols = [
+        "date",
+        "tc",
+        "td",
+        "candidate_rank_by_price",
+        "candidate_rank_in_pool",
+        "gap_slots",
+        "charge_hour",
+        "discharge_hour",
+        "dayofweek",
+        "month",
+        "price_pred_profit",
+        "price_pred_profit_gap_to_best",
+        "price_pred_profit_ratio_to_best",
+        "target_profit",
+        "charge_pred_price_sum",
+        "discharge_pred_price_sum",
+        "charge_low_rank",
+        "discharge_high_rank",
+        "rank_combo_score",
+        "spread_zscore",
+        "recall_source_count",
+        "risk_model_disagreement",
+    ]
+    prefix_cols = [
+        "recall_from_",
+        "aux_price_",
+        "risk_",
+        "day_risk_",
+    ]
+    keep_cols = [
+        col
+        for col in candidates.columns
+        if col in core_cols or any(str(col).startswith(prefix) for prefix in prefix_cols)
+    ]
+    report = candidates[keep_cols].copy()
+
+    if top_per_day > 0 and "date" in report.columns and "candidate_rank_by_price" in report.columns:
+        report = (
+            report.sort_values(["date", "candidate_rank_by_price"], ascending=[True, True])
+            .groupby("date", group_keys=False)
+            .head(top_per_day)
+        )
+    elif "candidate_rank_by_price" in report.columns:
+        sort_cols = ["date", "candidate_rank_by_price"] if "date" in report.columns else ["candidate_rank_by_price"]
+        report = report.sort_values(sort_cols)
+
+    if max_rows > 0 and len(report) > max_rows:
+        report = report.head(max_rows)
+    return report.reset_index(drop=True)
+
+
+def get_window_aux_price_model_names(config) -> list[str]:
+    """读取 NH-v4 等窗口辅助价格信号模型。
+
+    这些模型必须在 `models` 中 enabled=true，先在 price selection 阶段产出
+    out-of-sample valid 预测；随后它们不会直接改变 price backbone，而是以
+    `aux_price_*` 曲线列进入 window candidate 特征，用于候选排序/置信度建模。
+    """
+    if not bool(get_config(config, "window_rerank.deep_window_signals.enabled", False)):
+        return []
+    names = list(get_config(config, "window_rerank.deep_window_signals.model_names", []))
+    return [str(name) for name in names if str(name).strip()]
+
+
+def aux_price_column_name(model_name: str) -> str:
+    safe_name = re.sub(r"[^0-9A-Za-z_]+", "_", str(model_name)).strip("_")
+    return f"aux_price_{safe_name}"
+
+
+def add_aux_price_signal_context(
+    frame: pd.DataFrame,
+    prediction_map: dict[str, np.ndarray],
+    model_names: list[str],
+    datetime_col: str,
+) -> pd.DataFrame:
+    """把深度模型价格预测作为 window rerank 辅助曲线注入 frame。
+
+    NH-v4 的原则是：N-HiTS 不直接参与最终价格曲线融合，不改变
+    `price_pred_profit` 的主排序基准；它只生成 `aux_price_*` 曲线，后续
+    `WindowRerankSelector` 会为同一候选窗口计算 N-HiTS 预测收益、与 ML
+    预测收益的差距、排名差异和方向一致性。
+    """
+    output = frame.copy()
+    if not model_names:
+        return output
+    output[datetime_col] = pd.to_datetime(output[datetime_col])
+    for model_name in model_names:
+        if model_name not in prediction_map:
+            raise KeyError(f"缺少窗口辅助模型预测: {model_name}")
+        pred = np.asarray(prediction_map[model_name], dtype=float)
+        if len(pred) != len(output):
+            raise ValueError(f"{model_name} 辅助预测长度不一致: {len(pred)} != {len(output)}")
+        output[aux_price_column_name(model_name)] = pred
+    return output
+
+
+def fit_predict_aux_price_models(
+    config,
+    model_names: list[str],
+    full_bundle,
+    logger,
+) -> tuple[dict[str, np.ndarray], dict[str, np.ndarray]]:
+    """全量重训窗口辅助价格模型，并预测 full/test。
+
+    这些预测只用于 window candidate 特征，不参与 price backbone refit，也不会
+    覆盖 `output_price_only.csv` 的实时价格列。
+    """
+    full_train_predictions: dict[str, np.ndarray] = {}
+    test_predictions: dict[str, np.ndarray] = {}
+    for model_name in model_names:
+        model_cfg = get_model_cfg_by_name(config, model_name, section="models")
+        if not getattr(model_cfg, "enabled", False):
+            raise ValueError(f"window_rerank.deep_window_signals 引用了 disabled 模型: {model_name}")
+        params = namespace_to_dict(getattr(model_cfg, "params", {})) or {}
+        logger.info("全量重训窗口辅助价格模型: %s", model_name)
+        model = ModelRegistry.create(model_cfg.class_key, f"{model_name}_window_aux_full", params=params)
+        model.fit(full_bundle.X_train, full_bundle.y_train)
+        full_train_predictions[model_name] = np.asarray(model.predict(full_bundle.X_train), dtype=float)
+        test_predictions[model_name] = np.asarray(model.predict(full_bundle.X_test), dtype=float)
+    return full_train_predictions, test_predictions
 
 
 def add_price_disagreement_context(

@@ -1,0 +1,6 @@
+name: selected_stable_top60
+description: >
+  Placeholder file. After stable top-60 features are generated from
+  feature_importance_stability.csv, they should be written to features in
+  stability order. It is intentionally empty for now.
+features: []

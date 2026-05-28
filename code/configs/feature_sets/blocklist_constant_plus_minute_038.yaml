@@ -1,0 +1,36 @@
+name: blocklist_constant_plus_minute_038
+description: >
+  G1.1 single-feature validation. Starts from the 040/F-S1a
+  blocklist_constant_both_splits_038 baseline and removes only the raw minute
+  feature. G1 removed hour/minute/dayofweek/month/day/is_weekend together and
+  dropped online to 5058, but that does not prove each time field is useful.
+  This test checks whether minute is redundant 15-minute remainder information
+  already absorbed by slot, slot_sin, slot_cos, and hour. slot and cyclical
+  encodings are kept because they encode core intraday position.
+features:
+  # 040 / F-S1a: 22 features constant on both train and validation.
+  - bidding_physical_minus_raw
+  - weather_ghi_cap_excess
+  - weather_ghi_over_cap_flag
+  - weather_t2m_hot_degree
+  - weather_wind100_speed_cap_excess
+  - weather_wind100_speed_over_cap_flag
+  - 光伏预测值_daylight_negative_flag
+  - 光伏预测值_negative_flag
+  - 光伏预测值_negative_magnitude
+  - 光伏预测值_night_negative_flag
+  - 光伏预测值_night_negative_magnitude
+  - 水电预测值_negative_flag
+  - 水电预测值_negative_magnitude
+  - 系统负荷预测值_negative_flag
+  - 系统负荷预测值_negative_magnitude
+  - 非市场化机组预测值_negative_flag
+  - 非市场化机组预测值_negative_magnitude
+  - 风光总加_分项不一致_flag
+  - 风光总加预测值_negative_flag
+  - 风光总加预测值_negative_magnitude
+  - 风电预测值_negative_flag
+  - 风电预测值_negative_magnitude
+
+  # G1.1: remove only minute; keep other time/intraday structure features.
+  - minute

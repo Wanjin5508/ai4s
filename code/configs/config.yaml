@@ -1,0 +1,740 @@
+# ============================================================
+# Energy storage arbitrage competition configuration
+# ============================================================
+# Run with: python run_pipeline.py
+# Key rules:
+# - models controls point-level price forecasting models;
+# - window_models controls window rerank / hybrid residual rerank models;
+# - profit_pipeline.algorithm selects the legacy, v2, v3, or v3.1 pipeline.
+
+paths:
+  # Official submission layout: compress and submit the code/ directory.
+  # Run from code/ and read official data from data/.
+  train_features_path: data/train/mengxi_boundary_anon_filtered.csv
+  train_labels_path: data/train/mengxi_node_price_selected.csv
+  test_features_path: data/test/test_in_feature_ori.csv
+  # Keep intermediate artifacts under artifacts/; main.py copies the checked
+  # final CSV to output/output.csv for official submission.
+  output_dir: artifacts
+  model_dir: artifacts/models
+  prediction_dir: artifacts/predictions
+  report_dir: artifacts/reports
+  backtest_dir: artifacts/backtests
+  submission_dir: artifacts/submissions
+
+data:
+  datetime_col: times
+  merge_on: times
+  target_col: A
+  drop_duplicate_timestamps: true
+  fill_method: ffill
+  complete_day_filter:
+    enabled: true
+    points_per_day: 96
+    train_policy: drop
+    test_policy: error
+  physical_cleaning:
+    enabled: true
+    # Experiment 024 weather anchor: keep raw forecast columns unchanged and
+    # add interpretable *_nonneg / *_flag / *_magnitude features only.
+    preserve_raw_columns: true
+    solar_daylight_hours: [6, 20]
+    wind_solar_consistency_ratio_threshold: 0.20
+    nonnegative_boundary_cols:
+      - 系统负荷预测值
+      - 风光总加预测值
+      - 风电预测值
+      - 光伏预测值
+      - 水电预测值
+      - 非市场化机组预测值
+
+weather:
+  # Weather feature switch. false keeps the original pipeline; true requires
+  # xarray/netCDF4.
+  enabled: true
+  nc_dir: data/all_nc
+  # 20250101.nc is treated as a 2025-01-01 forecast for 2025-01-02.
+  forecast_date_offset_days: 1
+  # The nc time coordinate is UTC; add 8 hours before merging to Beijing time.
+  timezone_offset_hours: 8
+  # Official nc layout: data(time, lead_time, channel, lat, lon). Channel order:
+  # ['ghi', 'sp', 't2m', 'tcc', 'tp', 'u100', 'v100']。
+  # The loader prefers the nc channel coordinate. channel_names is only a
+  # fallback when that coordinate is missing or cannot be parsed.
+  data_var: data
+  channel_names: [ghi, sp, t2m, tcc, tp, u100, v100]
+
+  # Keep the most physically meaningful variables:
+  # ghi: irradiance for PV;
+  # t2m: temperature for load;
+  # u100/v100: 100m wind components for wind generation.
+  # variables: [ghi, sp, t2m, tcc, tp, u100, v100]
+  variables: [ghi, t2m, u100, v100]
+
+  # Approximate West Inner Mongolia bounds, used to reduce broad-area weather
+  # noise. Experiment 024 anchor: base_spatial + [max, min] + saturation +
+  # data-driven renewable-region weights.
+  base_spatial:
+    enabled: true
+  lat_bounds: [37.0, 43.5]
+  lon_bounds: [97.0, 112.0]
+  spatial_stats: [max, min] # [mean, median, max, min]
+
+  # Disable daily summaries to keep weather features compact and reduce
+  # small-sample overfitting to whole-day weather shapes.
+  include_daily_summary: false
+  saturation:
+    enabled: true
+    wind_speed_cap: 25.0
+    ghi_cap: 1000.0
+    temperature_cold_c: -20.0
+    temperature_hot_c: 35.0
+
+  regional:
+    # Experiment 024 anchor: keep coarse regional weather and data-driven
+    # renewable weather; disable city-weighted load weather.
+    enabled: true
+
+    load_city_weighted:
+      # Load-side weather should not use a plain regional mean. Population and
+      # industrial load are concentrated, so representative city coordinates
+      # are Gaussian-weighted to better approximate load-sensitive weather.
+      enabled: false
+      gaussian_sigma_deg: 0.45
+      min_total_weight: 1.0e-12
+      features: [t2m, wind100_speed, ghi]
+      cities:
+        - {name: hohhot, lat: 40.82, lon: 111.67, weight: 1.0}
+        - {name: baotou, lat: 40.66, lon: 109.84, weight: 1.0}
+        - {name: ordos, lat: 39.61, lon: 109.78, weight: 1.0}
+        - {name: wuhai, lat: 39.66, lon: 106.79, weight: 1.0}
+        - {name: bayannur, lat: 40.74, lon: 107.39, weight: 1.0}
+        - {name: alxa_left_banner, lat: 38.84, lon: 105.67, weight: 1.0}
+
+    renewable_data_driven:
+      # Renewable-side weather does not use external plant coordinates. It
+      # correlates official wind/PV forecasts with nc grid weather during the
+      # training period to learn which grid cells best proxy system renewable
+      # output. DataPipeline fits these weights on each training fold only.
+      enabled: true
+      candidate_lat_bounds: [37.0, 43.5]
+      candidate_lon_bounds: [97.0, 112.0]
+      top_k: 120
+      min_samples: 240
+      min_abs_corr: 0.05
+      add_ramp_features: true
+      targets:
+        - name: wind
+          target_col: 风电预测值
+          source: wind100_speed
+          output_col: weather_renewable_wind_speed_weighted
+          corr_direction: positive
+        - name: pv
+          target_col: 光伏预测值
+          source: ghi
+          output_col: weather_renewable_pv_ghi_weighted
+          corr_direction: positive
+
+competition_features:
+  raw_feature_cols:
+    - 系统负荷预测值
+    - 风光总加预测值
+    - 联络线预测值
+    - 风电预测值
+    - 光伏预测值
+    - 水电预测值
+    - 非市场化机组预测值
+  forbidden_keywords:
+    - 实际值
+
+feature_engineering:
+  bidding_space_features:
+    # bidding_space_pred always uses the guide formula:
+    # load - wind_solar - hydro + tie - non_market。
+    # legacy_supply_demand_gap is a historical feature name with selectable
+    # semantics:
+    # - guide_alias: equals bidding_space_pred and follows the guide formula;
+    # - old: load - wind_solar - hydro - tie - non_market, matching the old
+    #   sign convention from experiment 002.
+    legacy_supply_demand_gap_mode: old  # guide_alias / old
+
+  tie_direction_features:
+    # Tie-line direction features are config-gated and disabled by default so
+    # archived experiments remain reproducible.
+    enabled: false
+    # Alternate sign convention: positive tie-line means external import. This
+    # is only a model comparison feature, not the bidding-space definition.
+    include_minus_bidding_space: true
+    # Difference between guide and alternate conventions, equal to 2 * tie-line
+    # forecast, preserving signed direction.
+    include_tie_effect: true
+    # Explicit transmission direction flags let the model distinguish export
+    # from import if negative tie-line values appear.
+    include_direction_flags: true
+    # Signed tie-line ratio relative to guide bidding space.
+    include_tie_bidding_ratio: true
+
+  market_derived_features:
+    # M2-only / experiment 052: master switch for market-derived features.
+    # This round only validates intraday ramp-pressure features.
+    enabled: true
+
+    supply_regime:
+      # Supply-tightness regime features based on training-set quantiles.
+      enabled: false
+      high_quantile: 0.80
+      low_quantile: 0.20
+      extreme_high_quantile: 0.90
+      # Thresholds must be fitted on train_part / train_full only, then applied
+      # to valid/test to avoid validation distribution leakage.
+      fit_on_train_only: true
+      include_quantile_features: true
+      include_flag_features: true
+      include_peak_interactions: true
+
+    ramp_pressure:
+      # M2-only: intraday ramp-pressure features. Diffs are computed within
+      # each day only, never across days.
+      enabled: true
+      ramp_1h_steps: 4
+      ramp_4h_steps: 16
+      include_abs_ramp: true
+      include_peak_interactions: true
+
+    weather_forecast_deviation:
+      # Used by M3. Keep disabled for M2-only so the experiment isolates
+      # ramp_pressure.
+      enabled: false
+
+# ============================================================
+# Feature pruning / selection
+# ============================================================
+feature_selection:
+  # Revert to the 040/F-S1a online anchor: only remove features that are
+  # constant in both train and validation. G1/G1.1/G2 did not beat 040, so
+  # grouped feature deletion is disabled. Set enabled=false to reproduce the
+  # full 024/038 191-feature anchor.
+  enabled: true
+  mode: blocklist  # none / allowlist / blocklist / topk
+  allowlist_path: configs/feature_sets/core_market_weather.yaml
+  blocklist_path: configs/feature_sets/blocklist_constant_both_splits_038.yaml
+  selected_features_path: configs/feature_sets/selected_stable_top60.yaml
+  top_k: 60
+
+  report:
+    # First stage: generate static diagnostics only, without changing X.
+    enabled: true
+    correlation_threshold: 0.98
+    near_zero_variance_threshold: 1.0e-8
+    max_missing_ratio: 0.2
+    psi_bins: 10
+
+  stability:
+    # Reserved for later multi-model feature-importance stability analysis.
+    enabled: false
+    models: [gbr_fast_current, extra_trees, catboost_price]
+    metrics: [val_profit, regret, rmse]
+
+split:
+  validation_ratio: 0.2
+  # The test set covers 2026-01-01 to 2026-02-28. Use Jan-Feb 2025 as the main
+  # validation fold to better match the online season. Final submission still
+  # retrains on all 2025 data.
+  validation_strategy: target_months  # tail_ratio / target_months
+  target_months: [1, 2]
+  target_month_train_policy: exclude_target_months  # exclude_target_months / exclude_validation_days
+  validation_complete_days_only: true
+  min_train_days: 180
+
+training:
+  save_models: true
+
+# Used by legacy_rmse; v2/v3/v3.1 use profit_pipeline.price_selection.select_by.
+evaluation:
+  metrics: [rmse, mae, mape]
+  select_by: rmse
+  lower_is_better: true
+
+backtest:
+  prediction_col: pred_price
+  strategy: fixed_window_daily_spread
+  strategy_params:
+    points_per_day: 96
+    charge_window_size: 8
+    discharge_window_size: 8
+    power_abs: 1000
+  battery:
+    capacity_mwh: 4000
+    max_power_mw: 1000
+    min_soc_mwh: 0
+    max_soc_mwh: 4000
+    initial_soc_mwh: 0
+    charge_efficiency: 1.0
+    discharge_efficiency: 1.0
+
+# ============================================================
+# Main pipeline selection
+# ============================================================
+profit_pipeline:
+  # Options:
+  # - legacy_rmse: original flow, select by RMSE/MAE, then search price-only threshold
+  # - v2_price_only: select price model/blend by validation arbitrage profit
+  # - v3_window_rerank: add pure window rerank on top of the v2 backbone
+  # - v3_1_hybrid_rerank: add residual hybrid rerank and auto-select the final submission
+  algorithm: v2_price_only
+  final_mode: auto  # auto / price_only / window_rerank / hybrid_residual
+
+  # A. Rolling / walk-forward validation. Disabled by default to save runtime.
+  validation:
+    rolling:
+      enabled: false
+      # Since the test set is Jan-Feb, model selection should use target_months
+      # holdout. Rolling validation is kept as a stability report only.
+      use_for_selection: false
+      n_folds: 3
+      validation_days: 14
+      min_train_days: 180
+      step_days: 14
+      std_penalty: 0.25
+      negative_day_penalty: 200.0
+
+  # B. Conservative final-mode selection. Rerank/hybrid must beat price-only by
+  # a meaningful margin because their effective sample size is closer to the
+  # number of days than the number of candidate rows.
+  final_selection:
+    conservative_enabled: true
+    min_improvement_abs: 150.0
+    min_improvement_ratio: 0.03
+    min_improvement_abs_by_mode:
+      window_rerank: 150.0
+      hybrid_residual: 250.0
+    min_improvement_ratio_by_mode:
+      window_rerank: 0.03
+      hybrid_residual: 0.05
+    max_negative_day_increase: 0
+    max_negative_day_increase_by_mode:
+      window_rerank: 0
+      hybrid_residual: 0
+    # Prevent complex strategies from winning only by increasing trade days.
+    max_trade_day_increase: 0
+    max_trade_day_increase_by_mode:
+      window_rerank: 0
+      hybrid_residual: 0
+
+  price_selection:
+    select_by: mean_daily_profit  # mean_daily_profit / rmse / mae
+    tie_break:
+      # When candidates are close, avoid over-trusting tiny validation profit
+      # differences. The tolerance is max(abs, ratio * best_profit).
+      enabled: false
+      profit_tie_tolerance_abs: 100.0
+      profit_tie_tolerance_ratio: 0.005
+      # Manual tie-break priority from online history and model simplicity.
+      preferred_candidates:
+        - blend_top2_70_30
+        - blend_top2_equal
+        - blend_gbr_nhits_95_05
+        - blend_gbr_nhits_90_10
+    include_blends: true
+    blend_candidates:
+      - blend_top2_equal
+      - blend_top2_70_30
+      - blend_top3_equal
+      - blend_top3_profit_weighted
+    # Explicit prediction-layer blends. Useful for fixed tree + lightweight
+    # sequence-model weights instead of relying only on top2/top3 auto blends.
+    custom_blends:
+      - name: blend_gbr_dlinear_80_20
+        enabled: false
+        model_names: [gbr_fast_current, dlinear_price]
+        weights: [0.8, 0.2]
+
+      # Small-weight DLinear blend experiments.
+      - name: blend_gbr_dlinear_95_05
+        enabled: false
+        model_names: [gbr_fast_current, dlinear_price]
+        weights: [0.95, 0.05]
+      - name: blend_gbr_dlinear_99_01
+        enabled: false
+        model_names: [gbr_fast_current, dlinear_price]
+        weights: [0.99, 0.01]
+      - name: blend_gbr_dlinear_97_03
+        enabled: false
+        model_names: [gbr_fast_current, dlinear_price]
+        weights: [0.97, 0.03]
+
+      #   model_names: [gbr_fast_current, dlinear_price]
+      #   weights: [0.95, 0.05]
+      # - name: blend_gbr_dlinear_90_10
+      #   enabled: true
+      #   model_names: [gbr_fast_current, dlinear_price]
+      #   weights: [0.90, 0.10]
+      - name: blend_gbr_dlinear_85_15
+        enabled: false
+        model_names: [gbr_fast_current, dlinear_price]
+        weights: [0.85, 0.15]
+
+      # Experiment C: N-HiTS plus low-dimensional weather prediction blends.
+      # DLinear had negative online gain; test N-HiTS single model and small
+      # 5%/10% blend weights only.
+      - name: blend_gbr_nhits_95_05
+        enabled: false
+        model_names: [gbr_fast_current, nhits_price]
+        weights: [0.95, 0.05]
+      - name: blend_gbr_nhits_90_10
+        enabled: false
+        model_names: [gbr_fast_current, nhits_price]
+        weights: [0.90, 0.10]
+      - name: blend_gbr_nhits_80_20
+        enabled: false
+        model_names: [gbr_fast_current, nhits_price]
+        weights: [0.8, 0.2]
+      - name: blend_gbr_dlinear_nhits_70_15_15
+        enabled: false
+        model_names: [gbr_fast_current, dlinear_price, nhits_price]
+        weights: [0.7, 0.15, 0.15]
+    threshold_max_profit_ratio: 0.95
+    threshold_num_linear: 45
+    threshold_percentiles: [10, 20, 30, 40, 50, 60, 70, 80, 85, 90, 95]
+
+window_rerank:
+  # Generate training candidates from OOF prices to reduce overfitting to
+  # in-sample price candidates. Set false to reproduce older experiments.
+  use_oof_train_candidates: true
+  oof:
+    n_folds: 5
+
+  # C. Multi-source candidate recall. topk_candidates keeps its old meaning;
+  # candidate_recall expands the pool from multiple ranking perspectives.
+  topk_candidates: 60
+  candidate_recall:
+    methods: [price_spread, charge_low, discharge_high, rank_combo, spread_zscore]
+    topk_per_method: 40
+    max_total_candidates: 100
+
+  enable_hybrid_residual: true
+
+  # E. Residual-hybrid refinement: finer alpha grid plus residual quantile
+  # clipping. Keep intervention strength limited until validated across folds.
+  residual_alpha_grid: [0.0, 0.01, 0.02, 0.03, 0.05, 0.08, 0.10, 0.12, 0.15, 0.20]
+  residual_clip:
+    enabled: true
+    quantiles: [0.01, 0.99]
+
+# D. Trade/no-trade gate. Disabled by default; validate trade_days and
+# negative_profit_days offline before enabling.
+trade_gate:
+  enabled: false
+  positive_profit_floor: 0.0
+  min_probability: 0.55
+  model_type: extra_trees
+  params:
+    n_estimators: 300
+    min_samples_leaf: 3
+    max_features: 0.85
+    random_state: 42
+    n_jobs: -1
+
+# Day-level risk control: decide whether a day is worth trading, distinct from
+# the candidate-level trade_gate. Validation searches both window profit
+# threshold and day_risk_threshold; low-confidence days can be skipped.
+risk_control:
+  enabled: true
+
+# ============================================================
+# Strategy-layer A/B/C experiments. Disabled by default so v2_price_only is
+# reproducible.
+# ============================================================
+strategy_experiments:
+  enabled: false
+
+  # A. Export multiple price-only backbones, mainly for baselines and B/C inputs.
+  multi_backbone:
+    include_best: false
+    include_profit_tie_candidates: false
+    top_k: 0
+    names:
+      - gbr_fast_current
+      - extra_trees
+      - lightgbm_price
+      - catboost_price
+      - xgboost_price
+      - blend_top2_equal
+      - blend_top2_70_30
+      # - nhits_price
+      # - blend_gbr_nhits_95_05
+      # - blend_gbr_nhits_90_10
+
+    export_submissions: true
+
+  # B. Trade only high-confidence days. Does not modify main output.csv.
+  top_percent:
+    enabled: false
+    metric: predicted_day_profit  # confidence_score / predicted_day_profit / top2_margin / margin_ratio
+    keep_percents: [ 80, 90, 100]
+
+  # C. Day-level ensemble: choose the most confident backbone strategy per day.
+  day_ensemble:
+    enabled: false
+    metric: confidence_score
+    keep_percents: [80, 90, 100]
+
+# ============================================================
+# Price forecasting candidates. To add a model:
+# 1. implement a BasePriceModel subclass;
+# 2. register its class_key in ModelRegistry;
+# 3. add a config block here and set enabled=true.
+# ============================================================
+models:
+  - name: gbr_fast_current
+    class_key: gradient_boosting
+    enabled: true
+    params:
+      n_estimators: 80
+      learning_rate: 0.05
+      max_depth: 3
+      random_state: 42
+
+  - name: gbr_strong
+    class_key: gradient_boosting
+    enabled: true
+    params:
+      loss: squared_error
+      n_estimators: 350
+      learning_rate: 0.035
+      max_depth: 4
+      min_samples_leaf: 20
+      subsample: 0.85
+      random_state: 42
+
+  - name: hgb
+    class_key: hist_gradient_boosting
+    enabled: false
+    params:
+      loss: squared_error
+      learning_rate: 0.035
+      max_iter: 700
+      max_leaf_nodes: 31
+      l2_regularization: 0.03
+      early_stopping: true
+      validation_fraction: 0.12
+      n_iter_no_change: 50
+      random_state: 42
+
+  - name: extra_trees
+    class_key: extra_trees
+    enabled: true
+    params:
+      n_estimators: 450
+      max_depth: null
+      min_samples_leaf: 3
+      max_features: 0.85
+      bootstrap: false
+      random_state: 42
+      n_jobs: -1
+
+  - name: random_forest
+    class_key: random_forest
+    enabled: false
+    params:
+      n_estimators: 200
+      max_depth: 16
+      min_samples_leaf: 3
+      max_features: 0.85
+      random_state: 42
+      n_jobs: -1
+
+  - name: safe_sklearn_voting
+    class_key: safe_sklearn_voting
+    enabled: false
+    params:
+      use_ensemble: true
+      hgb:
+        loss: squared_error
+        learning_rate: 0.035
+        max_iter: 700
+        max_leaf_nodes: 31
+        l2_regularization: 0.03
+        early_stopping: true
+        validation_fraction: 0.12
+        n_iter_no_change: 50
+        random_state: 42
+      gbr:
+        loss: squared_error
+        n_estimators: 350
+        learning_rate: 0.035
+        max_depth: 4
+        min_samples_leaf: 20
+        subsample: 0.85
+        random_state: 42
+      etr:
+        n_estimators: 450
+        max_depth: null
+        min_samples_leaf: 3
+        max_features: 0.85
+        bootstrap: false
+        random_state: 42
+        n_jobs: -1
+      weights:
+        hgb: 0.45
+        gbr: 0.25
+        etr: 0.30
+
+  # Optional dependency models. Keep enabled=false if the library is unavailable.
+  - name: lightgbm_price
+    class_key: lightgbm
+    enabled: true
+    params:
+      objective: regression
+      n_estimators: 1200
+      learning_rate: 0.025
+      num_leaves: 47
+      max_depth: -1
+      min_child_samples: 35
+      subsample: 0.85
+      colsample_bytree: 0.85
+      reg_alpha: 0.05
+      reg_lambda: 1.0
+      random_state: 42
+      n_jobs: -1
+      force_col_wise: true
+      verbosity: -1
+
+  - name: catboost_price
+    class_key: catboost
+    enabled: true
+    params:
+      loss_function: RMSE
+      iterations: 700
+      learning_rate: 0.035
+      depth: 6
+      l2_leaf_reg: 5.0
+      random_seed: 42
+      verbose: false
+      allow_writing_files: false
+
+  - name: xgboost_price
+    class_key: xgboost
+    enabled: true
+    params:
+      objective: reg:squarederror
+      n_estimators: 900
+      learning_rate: 0.025
+      max_depth: 4
+      min_child_weight: 8
+      subsample: 0.85
+      colsample_bytree: 0.85
+      reg_alpha: 0.05
+      reg_lambda: 1.0
+      random_state: 42
+      n_jobs: -1
+      tree_method: hist
+      eval_metric: rmse
+      verbosity: 0
+
+  # Lightweight deep sequence models. Disabled by default; enabling them
+  # requires torch. They keep the pipeline interface unchanged, reshape points
+  # into 96-slot days internally, and learn A - price_profile_blend residuals.
+  - name: dlinear_price
+    class_key: dlinear
+    enabled: false
+    params:
+      points_per_day: 96
+      target_mode: residual_profile_blend  # absolute / residual_profile_blend
+      residual_base_col: price_profile_blend
+      device: auto  # auto / cpu / cuda / mps
+      epochs: 60
+      batch_size: 32
+      lr: 0.001
+      weight_decay: 0.0001
+      loss: huber
+      huber_delta: 1.0
+      validation_fraction: 0.12
+      early_stopping_patience: 8
+      moving_avg_kernel: 25
+      dropout: 0.05
+      grad_clip: 1.0
+      random_state: 42
+
+  - name: nhits_price
+    class_key: nhits
+    enabled: false
+    params:
+      points_per_day: 96
+      target_mode: residual_profile_blend  # absolute / residual_profile_blend
+      residual_base_col: price_profile_blend
+      device: auto  # auto / cpu / cuda / mps
+      epochs: 100
+      batch_size: 32
+      lr: 0.001
+      weight_decay: 0.0001
+      loss: huber
+      huber_delta: 1.0
+      validation_fraction: 0.12
+      early_stopping_patience: 15
+      hidden_size: 256
+      num_blocks: 3
+      num_layers: 2
+      dropout: 0.10
+      grad_clip: 1.0
+      random_state: 42
+
+# ============================================================
+# Window-profit rerank models. They consume candidate-window features, not
+# point-level price features.
+# ============================================================
+window_models:
+  - name: window_extra_trees
+    class_key: extra_trees
+    enabled: true
+    params:
+      n_estimators: 500
+      max_depth: null
+      min_samples_leaf: 2
+      max_features: 0.85
+      random_state: 42
+      n_jobs: -1
+
+  - name: window_gbr
+    class_key: gradient_boosting
+    enabled: true
+    params:
+      loss: squared_error
+      n_estimators: 300
+      learning_rate: 0.035
+      max_depth: 4
+      min_samples_leaf: 20
+      subsample: 0.85
+      random_state: 42
+
+  - name: window_lightgbm
+    class_key: lightgbm
+    enabled: false
+    params:
+      objective: regression
+      n_estimators: 900
+      learning_rate: 0.03
+      num_leaves: 63
+      max_depth: -1
+      min_child_samples: 40
+      subsample: 0.85
+      colsample_bytree: 0.85
+      reg_alpha: 0.1
+      reg_lambda: 1.0
+      random_state: 42
+      n_jobs: -1
+      force_col_wise: true
+      verbosity: -1
+
+  - name: window_catboost
+    class_key: catboost
+    enabled: false
+    params:
+      loss_function: RMSE
+      iterations: 700
+      learning_rate: 0.035
+      depth: 7
+      l2_leaf_reg: 5.0
+      random_seed: 42
+      verbose: false
+      allow_writing_files: false

@@ -1,0 +1,34 @@
+name: blocklist_constant_plus_weather_extreme_flag_038
+description: >
+  F-S1d / experiment_043 candidate config. Starts from the 040/F-S1a baseline,
+  keeps wind_pv_consistency_gap from experiment 041, keeps the potentially
+  useful continuous winter temperature intensity feature weather_t2m_cold_degree,
+  and removes only weather_t2m_extreme_flag. This split test checks whether only
+  the binary extreme flag can be removed while continuous cold degree should stay.
+features:
+  # 040 / F-S1a: 22 features constant on both train and validation.
+  - bidding_physical_minus_raw
+  - weather_ghi_cap_excess
+  - weather_ghi_over_cap_flag
+  - weather_t2m_hot_degree
+  - weather_wind100_speed_cap_excess
+  - weather_wind100_speed_over_cap_flag
+  - 光伏预测值_daylight_negative_flag
+  - 光伏预测值_negative_flag
+  - 光伏预测值_negative_magnitude
+  - 光伏预测值_night_negative_flag
+  - 光伏预测值_night_negative_magnitude
+  - 水电预测值_negative_flag
+  - 水电预测值_negative_magnitude
+  - 系统负荷预测值_negative_flag
+  - 系统负荷预测值_negative_magnitude
+  - 非市场化机组预测值_negative_flag
+  - 非市场化机组预测值_negative_magnitude
+  - 风光总加_分项不一致_flag
+  - 风光总加预测值_negative_flag
+  - 风光总加预测值_negative_magnitude
+  - 风电预测值_negative_flag
+  - 风电预测值_negative_magnitude
+
+  # 043 / F-S1d: test only the binary winter extreme-temperature flag.
+  - weather_t2m_extreme_flag

@@ -1,0 +1,38 @@
+name: core_market_weather
+description: >
+  F-S3 initial feature set. Starts from core_market and adds only the
+  validated high-value data-driven renewable weather features. Coarse
+  weather_base / saturation features are decided later from feature_quality
+  and correlation reports, so they are not included in the first
+  core_market_weather version by default.
+features:
+  # core_market
+  - 系统负荷预测值
+  - 风光总加预测值
+  - 联络线预测值
+  - 风电预测值
+  - 光伏预测值
+  - 水电预测值
+  - 非市场化机组预测值
+  - net_load_pred
+  - bidding_space_pred
+  - supply_demand_gap
+  - renewable_ratio
+  - wind_ratio_in_renewable
+  - pv_ratio_in_renewable
+  - tie_load_ratio
+  - slot_sin
+  - slot_cos
+  - dow_sin
+  - dow_cos
+  - month_sin
+  - month_cos
+  - is_morning_peak
+  - is_evening_peak
+  - is_peak_hour
+
+  # Validated high-value renewable-region weather features.
+  - weather_renewable_wind_speed_weighted
+  - weather_renewable_wind_speed_weighted_hourly_diff
+  - weather_renewable_pv_ghi_weighted
+  - weather_renewable_pv_ghi_weighted_hourly_diff

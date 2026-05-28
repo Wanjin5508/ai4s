@@ -1,0 +1,39 @@
+name: blocklist_056_m2_no_pv_ramp
+description: >
+  056 / M2-no-pv-ramp experiment. Inherits the conservative constant-column
+  removal from F-S1a and additionally removes only pv_ramp_1h. Experiment 055
+  removed wind_ramp_1h, pv_ramp_1h, and renewable_ramp_1h together and dropped
+  online to 4846, so grouped deletion is too risky. This test isolates whether
+  the single PV ramp feature is noise while keeping wind_ramp_1h and
+  renewable_ramp_1h.
+features:
+  # power_system: physical/raw difference that is always zero.
+  - bidding_physical_minus_raw
+
+  # weather_base: saturation/extreme-weather features that are zero on both splits.
+  - weather_ghi_cap_excess
+  - weather_ghi_over_cap_flag
+  - weather_t2m_hot_degree
+  - weather_wind100_speed_cap_excess
+  - weather_wind100_speed_over_cap_flag
+
+  # physical_cleaning: negative/inconsistency flags absent on both splits.
+  - 光伏预测值_daylight_negative_flag
+  - 光伏预测值_negative_flag
+  - 光伏预测值_negative_magnitude
+  - 光伏预测值_night_negative_flag
+  - 光伏预测值_night_negative_magnitude
+  - 水电预测值_negative_flag
+  - 水电预测值_negative_magnitude
+  - 系统负荷预测值_negative_flag
+  - 系统负荷预测值_negative_magnitude
+  - 非市场化机组预测值_negative_flag
+  - 非市场化机组预测值_negative_magnitude
+  - 风光总加_分项不一致_flag
+  - 风光总加预测值_negative_flag
+  - 风光总加预测值_negative_magnitude
+  - 风电预测值_negative_flag
+  - 风电预测值_negative_magnitude
+
+  # 056: remove only PV ramp; keep wind and aggregate renewable ramp.
+  - pv_ramp_1h

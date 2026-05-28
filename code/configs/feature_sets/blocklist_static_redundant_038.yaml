@@ -1,0 +1,80 @@
+name: blocklist_static_redundant_038
+description: >
+  F-S1 first-round refined feature-engineering blocklist, sourced from
+  experiment_038 feature_quality_report.csv and feature_correlation_report.csv.
+  It removes only two low-risk feature groups:
+  1. constant or near-zero-variance features;
+  2. derived aliases that exactly duplicate main features or encode equivalent
+     business semantics. This file is applied by feature_selection.mode=blocklist
+     and does not change feature generation, so the 024/038 anchors can still be
+     reproduced by disabling feature_selection.
+features:
+  # 1. Constant or near-zero-variance features with static_drop_candidate=True in experiment_038.
+  - wind_pv_consistency_gap
+  - bidding_physical_minus_raw
+  - weather_ghi_cap_excess
+  - weather_ghi_over_cap_flag
+  - weather_t2m_cold_degree
+  - weather_t2m_extreme_flag
+  - weather_t2m_hot_degree
+  - weather_wind100_speed_cap_excess
+  - weather_wind100_speed_over_cap_flag
+  - 风光总加_分项合计_gap_abs
+  - 风光总加_分项合计_gap_ratio
+  - 风光总加_分项合计_gap
+  - 光伏预测值_daylight_negative_flag
+  - 光伏预测值_negative_flag
+  - 光伏预测值_negative_magnitude
+  - 光伏预测值_night_negative_flag
+  - 光伏预测值_night_negative_magnitude
+  - 水电预测值_negative_flag
+  - 水电预测值_negative_magnitude
+  - 系统负荷预测值_negative_flag
+  - 系统负荷预测值_negative_magnitude
+  - 非市场化机组预测值_negative_flag
+  - 非市场化机组预测值_negative_magnitude
+  - 风光总加_分项不一致_flag
+  - 风光总加预测值_negative_flag
+  - 风光总加预测值_negative_magnitude
+  - 风电预测值_negative_flag
+  - 风电预测值_negative_magnitude
+
+  # 2. Physical aliases that exactly duplicate the guide bidding-space features.
+  # With preserve_raw_columns=true in the 024/038 config, physical cleaning does
+  # not change the main formula values. Keep the historically stable
+  # bidding_space_* features and remove bidding_space_physical_*.
+  - bidding_space_physical_pred
+  - bidding_space_physical_load_ratio
+  - bidding_space_physical_pred_daily_mean
+  - bidding_space_physical_pred_daily_z
+  - bidding_space_physical_pred_daily_range_pos
+  - bidding_space_physical_pred_diff1
+  - bidding_space_physical_pred_diff4
+  - bidding_space_physical_pred_diff8
+  - bidding_space_physical_pred_diff16
+  - bidding_space_physical_pred_daily_rank_pct
+  - bidding_space_physical_pred_is_daily_top8
+  - bidding_space_physical_pred_is_daily_bottom8
+  - bidding_physical_x_slot_sin
+  - bidding_physical_x_slot_cos
+  - bidding_physical_x_is_peak_hour
+
+  # 3. When the legacy-compatible name is equivalent, keep the clearer supply_demand_gap.
+  - legacy_supply_demand_gap
+
+  # 4. Raw boundary columns and *_nonneg are equivalent here; keep official raw columns.
+  - 系统负荷预测值_nonneg
+  - 风光总加预测值_nonneg
+  - 风电预测值_nonneg
+  - 光伏预测值_nonneg
+  - 水电预测值_nonneg
+  - 非市场化机组预测值_nonneg
+  - 风光分项合计预测值_nonneg
+  - 风光总加_reconciled_pred
+
+  # 5. Exact duplicates from weather saturation and profiles; keep the more direct version.
+  - weather_wind100_speed_capped
+  - price_profile_slot_minus_global
+
+  # 6. Wind/PV ratios are linear complements; keep wind ratio and derive PV ratio if needed.
+  - pv_ratio_in_renewable

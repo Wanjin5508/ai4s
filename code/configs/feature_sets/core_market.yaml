@@ -1,0 +1,35 @@
+name: core_market
+description: >
+  Minimal market-physics feature set for F-S2. It excludes weather,
+  price_profile, and daily context/rank features. The goal is to test whether
+  raw boundary forecasts, core supply-demand structure, and intraday cycles are
+  enough for price ordering.
+features:
+  # Raw boundary forecasts.
+  - 系统负荷预测值
+  - 风光总加预测值
+  - 联络线预测值
+  - 风电预测值
+  - 光伏预测值
+  - 水电预测值
+  - 非市场化机组预测值
+
+  # Core supply-demand structure.
+  - net_load_pred
+  - bidding_space_pred
+  - supply_demand_gap
+  - renewable_ratio
+  - wind_ratio_in_renewable
+  - pv_ratio_in_renewable
+  - tie_load_ratio
+
+  # Intraday / weekly / monthly cycles.
+  - slot_sin
+  - slot_cos
+  - dow_sin
+  - dow_cos
+  - month_sin
+  - month_cos
+  - is_morning_peak
+  - is_evening_peak
+  - is_peak_hour

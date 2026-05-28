@@ -1,0 +1,54 @@
+name: blocklist_constant_plus_intraday_rank_038
+description: >
+  G3 group-level ablation. Starts from the 040/F-S1a
+  blocklist_constant_both_splits_038 baseline and additionally removes intraday
+  rank/top-bottom features. This tests whether features based on within-day
+  forecast-curve ordering overfit the training price distribution. This group
+  directly affects charge/discharge window ranking and is riskier than G1/G2.
+features:
+  # 040 / F-S1a: 22 features constant on both train and validation.
+  - bidding_physical_minus_raw
+  - weather_ghi_cap_excess
+  - weather_ghi_over_cap_flag
+  - weather_t2m_hot_degree
+  - weather_wind100_speed_cap_excess
+  - weather_wind100_speed_over_cap_flag
+  - 光伏预测值_daylight_negative_flag
+  - 光伏预测值_negative_flag
+  - 光伏预测值_negative_magnitude
+  - 光伏预测值_night_negative_flag
+  - 光伏预测值_night_negative_magnitude
+  - 水电预测值_negative_flag
+  - 水电预测值_negative_magnitude
+  - 系统负荷预测值_negative_flag
+  - 系统负荷预测值_negative_magnitude
+  - 非市场化机组预测值_negative_flag
+  - 非市场化机组预测值_negative_magnitude
+  - 风光总加_分项不一致_flag
+  - 风光总加预测值_negative_flag
+  - 风光总加预测值_negative_magnitude
+  - 风电预测值_negative_flag
+  - 风电预测值_negative_magnitude
+
+  # G3: intraday_rank group.
+  - 系统负荷预测值_daily_rank_pct
+  - 系统负荷预测值_is_daily_top8
+  - 系统负荷预测值_is_daily_bottom8
+  - 风光总加预测值_daily_rank_pct
+  - 风光总加预测值_is_daily_top8
+  - 风光总加预测值_is_daily_bottom8
+  - net_load_pred_daily_rank_pct
+  - net_load_pred_is_daily_top8
+  - net_load_pred_is_daily_bottom8
+  - bidding_space_pred_daily_rank_pct
+  - bidding_space_pred_is_daily_top8
+  - bidding_space_pred_is_daily_bottom8
+  - bidding_space_physical_pred_daily_rank_pct
+  - bidding_space_physical_pred_is_daily_top8
+  - bidding_space_physical_pred_is_daily_bottom8
+  - supply_demand_gap_daily_rank_pct
+  - supply_demand_gap_is_daily_top8
+  - supply_demand_gap_is_daily_bottom8
+  - renewable_ratio_daily_rank_pct
+  - renewable_ratio_is_daily_top8
+  - renewable_ratio_is_daily_bottom8

@@ -1,0 +1,37 @@
+name: blocklist_constant_plus_price_profile_slot_minus_global_038
+description: >
+  F-S2b / experiment_046 candidate config. Experiment 045 removed
+  wind_solar_component_sum_gap and dropped online to 5261, suggesting physical
+  cleaning residual features should not be removed by near-zero variance alone.
+  This config returns to the 040/F-S1a blocklist_constant_both_splits_038
+  baseline and removes only one non-weather, exactly duplicated price-profile
+  feature: price_profile_slot_minus_global. Its correlation with
+  price_profile_slot is 1.0 in the 040 report, with identical target
+  correlation and PSI.
+features:
+  # 040 / F-S1a: 22 features constant on both train and validation.
+  - bidding_physical_minus_raw
+  - weather_ghi_cap_excess
+  - weather_ghi_over_cap_flag
+  - weather_t2m_hot_degree
+  - weather_wind100_speed_cap_excess
+  - weather_wind100_speed_over_cap_flag
+  - 光伏预测值_daylight_negative_flag
+  - 光伏预测值_negative_flag
+  - 光伏预测值_negative_magnitude
+  - 光伏预测值_night_negative_flag
+  - 光伏预测值_night_negative_magnitude
+  - 水电预测值_negative_flag
+  - 水电预测值_negative_magnitude
+  - 系统负荷预测值_negative_flag
+  - 系统负荷预测值_negative_magnitude
+  - 非市场化机组预测值_negative_flag
+  - 非市场化机组预测值_negative_magnitude
+  - 风光总加_分项不一致_flag
+  - 风光总加预测值_negative_flag
+  - 风光总加预测值_negative_magnitude
+  - 风电预测值_negative_flag
+  - 风电预测值_negative_magnitude
+
+  # 046 / F-S2b: non-weather exact duplicate profile alias.
+  - price_profile_slot_minus_global

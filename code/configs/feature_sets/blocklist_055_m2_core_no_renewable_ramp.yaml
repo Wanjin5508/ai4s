@@ -1,0 +1,41 @@
+name: blocklist_055_m2_core_no_renewable_ramp
+description: >
+  055 / M2-core experiment. Inherits the conservative constant-column removal
+  from F-S1a and additionally removes wind_ramp_1h, pv_ramp_1h, and
+  renewable_ramp_1h. The goal is not to reject ramp features in general, but
+  to test whether the experiment 052 gain mainly comes from net-load /
+  bidding-space ramps and peak-hour interactions rather than separate wind/PV
+  ramps.
+features:
+  # power_system: physical/raw difference that is always zero.
+  - bidding_physical_minus_raw
+
+  # weather_base: saturation/extreme-weather features that are zero on both splits.
+  - weather_ghi_cap_excess
+  - weather_ghi_over_cap_flag
+  - weather_t2m_hot_degree
+  - weather_wind100_speed_cap_excess
+  - weather_wind100_speed_over_cap_flag
+
+  # physical_cleaning: negative/inconsistency flags absent on both splits.
+  - 光伏预测值_daylight_negative_flag
+  - 光伏预测值_negative_flag
+  - 光伏预测值_negative_magnitude
+  - 光伏预测值_night_negative_flag
+  - 光伏预测值_night_negative_magnitude
+  - 水电预测值_negative_flag
+  - 水电预测值_negative_magnitude
+  - 系统负荷预测值_negative_flag
+  - 系统负荷预测值_negative_magnitude
+  - 非市场化机组预测值_negative_flag
+  - 非市场化机组预测值_negative_magnitude
+  - 风光总加_分项不一致_flag
+  - 风光总加预测值_negative_flag
+  - 风光总加预测值_negative_magnitude
+  - 风电预测值_negative_flag
+  - 风电预测值_negative_magnitude
+
+  # 055: remove renewable component ramp, keep net-load/bidding-space ramp.
+  - wind_ramp_1h
+  - pv_ramp_1h
+  - renewable_ramp_1h
